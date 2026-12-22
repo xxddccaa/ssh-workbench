@@ -90,6 +90,16 @@ func NewVerifier(repository TrustRepository) *Verifier {
 	return &Verifier{repository: repository}
 }
 
+// Lookup returns the previously trusted key for address, or nil when none is
+// recorded. It never modifies the trust store.
+func (verifier *Verifier) Lookup(ctx context.Context, address string) (*KnownKey, error) {
+	known, err := verifier.repository.GetKnownKey(ctx, address)
+	if err != nil {
+		return nil, fault.New(503, "trust_store_unavailable", "无法读取主机信任记录，已停止连接。")
+	}
+	return known, nil
+}
+
 // Check returns true for a previously trusted identical key, false for an
 // unknown address, and an error for changed keys or an unreadable store. It
 // never records trust; Accept does that after explicit confirmation.

@@ -4,15 +4,19 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"errors"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 
 	"sshworkbench/internal/adapters/sqlite"
 	"sshworkbench/internal/connections"
@@ -204,6 +208,174 @@ func TestAutoTrustNewHostAndProxyCommand(test *testing.T) {
 		test.Fatalf("TOFU auto-trust dial failed: %v", err)
 	}
 	transport.Close()
+}
+
+func newRSASigner(test *testing.T) ssh.Signer {
+	test.Helper()
+	private, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		test.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(private)
+	if err != nil {
+		test.Fatal(err)
+	}
+	return signer
+}
+
+func writeTestKnownHosts(test *testing.T, address string, keys ...ssh.PublicKey) {
+	test.Helper()
+	home := test.TempDir()
+	test.Setenv("HOME", home)
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0700); err != nil {
+		test.Fatal(err)
+	}
+	var lines []byte
+	for _, key := range keys {
+		lines = append(lines, knownhosts.Line([]string{knownhosts.Normalize(address)}, key)...)
+		lines = append(lines, '\n')
+	}
+	if err := os.WriteFile(filepath.Join(sshDir, "known_hosts"), lines, 0600); err != nil {
+		test.Fatal(err)
+	}
+}
+
+func TestOrderHostKeyAlgorithms(test *testing.T) {
+	supported := ssh.SupportedAlgorithms().HostKeys
+	defaultOrder := orderHostKeyAlgorithms(supported, nil)
+	if len(defaultOrder) != len(supported) {
+		test.Fatalf("expected %d algorithms, got %d", len(supported), len(defaultOrder))
+	}
+	if slices.Index(defaultOrder, ssh.KeyAlgoED25519) >= slices.Index(defaultOrder, ssh.KeyAlgoRSASHA256) {
+		test.Fatalf("expected ed25519 before rsa-sha2-256 in %v", defaultOrder)
+	}
+	if slices.Contains(defaultOrder, ssh.KeyAlgoRSA) {
+		test.Fatalf("unexpected insecure ssh-rsa in %v", defaultOrder)
+	}
+
+	rsaPreferred := orderHostKeyAlgorithms(supported, []string{ssh.KeyAlgoRSA})
+	if rsaPreferred[0] != ssh.KeyAlgoRSASHA256 || rsaPreferred[1] != ssh.KeyAlgoRSASHA512 {
+		test.Fatalf("expected rsa-sha2 algorithms first, got %v", rsaPreferred[:4])
+	}
+	if len(rsaPreferred) != len(supported) {
+		test.Fatalf("expected %d algorithms, got %d", len(supported), len(rsaPreferred))
+	}
+
+	bothPreferred := orderHostKeyAlgorithms(supported, []string{ssh.KeyAlgoRSA, ssh.KeyAlgoED25519})
+	if bothPreferred[0] != ssh.KeyAlgoED25519 {
+		test.Fatalf("expected ed25519 ahead of rsa when both are pinned, got %v", bothPreferred[:4])
+	}
+}
+
+func TestHostKeyNegotiationMatchesKnownHostsAndStoredTrust(test *testing.T) {
+	edSigner := newSigner(test)
+	rsaSigner := newRSASigner(test)
+
+	test.Run("fresh host prefers ed25519 over rsa", func(test *testing.T) {
+		address := rekeyingServer(test, 0, rsaSigner, edSigner)
+		store, err := sqlite.Open(filepath.Join(test.TempDir(), "private"))
+		if err != nil {
+			test.Fatal(err)
+		}
+		defer store.Close()
+		connector := New(connections.NewVerifier(store), Options{LocalFiles: false, StrictHostKeyConfirm: false})
+		transport, err := connector.dial(context.Background(), targetFor(address, trustEverything{}))
+		if err != nil {
+			test.Fatalf("dial failed: %v", err)
+		}
+		transport.Close()
+		known, err := store.GetKnownKey(context.Background(), address)
+		if err != nil || known == nil {
+			test.Fatalf("expected trusted key to be recorded, err=%v", err)
+		}
+		if known.Algorithm != ssh.KeyAlgoED25519 {
+			test.Fatalf("expected negotiated algorithm %s, got %s", ssh.KeyAlgoED25519, known.Algorithm)
+		}
+	})
+
+	test.Run("stored rsa key stays compatible", func(test *testing.T) {
+		address := rekeyingServer(test, 0, edSigner, rsaSigner)
+		store, err := sqlite.Open(filepath.Join(test.TempDir(), "private"))
+		if err != nil {
+			test.Fatal(err)
+		}
+		defer store.Close()
+		rsaPub := rsaSigner.PublicKey()
+		if err := store.AddKnownKey(context.Background(), connections.KnownKey{
+			Address:     address,
+			Algorithm:   rsaPub.Type(),
+			Fingerprint: ssh.FingerprintSHA256(rsaPub),
+			PublicKey:   rsaPub.Marshal(),
+			TrustedAt:   time.Now().UTC(),
+		}); err != nil {
+			test.Fatal(err)
+		}
+		connector := New(connections.NewVerifier(store), Options{LocalFiles: false, StrictHostKeyConfirm: true})
+		transport, err := connector.dial(context.Background(), targetFor(address, nil))
+		if err != nil {
+			test.Fatalf("dial with stored rsa host key failed: %v", err)
+		}
+		transport.Close()
+	})
+
+	test.Run("known_hosts ed25519 only auto-matches without mismatch", func(test *testing.T) {
+		address := rekeyingServer(test, 0, rsaSigner, edSigner)
+		writeTestKnownHosts(test, address, edSigner.PublicKey())
+		store, err := sqlite.Open(filepath.Join(test.TempDir(), "private"))
+		if err != nil {
+			test.Fatal(err)
+		}
+		defer store.Close()
+		connector := New(connections.NewVerifier(store), Options{LocalFiles: true, StrictHostKeyConfirm: false})
+		transport, err := connector.dial(context.Background(), targetFor(address, nil))
+		if err != nil {
+			test.Fatalf("dial matching known_hosts ed25519 failed: %v", err)
+		}
+		transport.Close()
+		known, err := store.GetKnownKey(context.Background(), address)
+		if err != nil || known == nil || known.Algorithm != ssh.KeyAlgoED25519 {
+			test.Fatalf("expected stored %s key, got %+v err=%v", ssh.KeyAlgoED25519, known, err)
+		}
+	})
+
+	test.Run("known_hosts rsa only promotes rsa negotiation", func(test *testing.T) {
+		address := rekeyingServer(test, 0, edSigner, rsaSigner)
+		writeTestKnownHosts(test, address, rsaSigner.PublicKey())
+		store, err := sqlite.Open(filepath.Join(test.TempDir(), "private"))
+		if err != nil {
+			test.Fatal(err)
+		}
+		defer store.Close()
+		connector := New(connections.NewVerifier(store), Options{LocalFiles: true, StrictHostKeyConfirm: false})
+		transport, err := connector.dial(context.Background(), targetFor(address, nil))
+		if err != nil {
+			test.Fatalf("dial matching known_hosts rsa failed: %v", err)
+		}
+		transport.Close()
+		known, err := store.GetKnownKey(context.Background(), address)
+		if err != nil || known == nil || known.Algorithm != ssh.KeyAlgoRSA {
+			test.Fatalf("expected stored %s key, got %+v err=%v", ssh.KeyAlgoRSA, known, err)
+		}
+	})
+
+	test.Run("different algorithm than known_hosts still fails closed", func(test *testing.T) {
+		address := rekeyingServer(test, 0, rsaSigner)
+		writeTestKnownHosts(test, address, edSigner.PublicKey())
+		store, err := sqlite.Open(filepath.Join(test.TempDir(), "private"))
+		if err != nil {
+			test.Fatal(err)
+		}
+		defer store.Close()
+		connector := New(connections.NewVerifier(store), Options{LocalFiles: true, StrictHostKeyConfirm: false})
+		transport, err := connector.dial(context.Background(), targetFor(address, nil))
+		if transport != nil {
+			transport.Close()
+		}
+		if err == nil {
+			test.Fatal("expected mismatch when server only presents an unpinned algorithm")
+		}
+	})
 }
 
 func TestPlainPasswordPromptsOnly(test *testing.T) {

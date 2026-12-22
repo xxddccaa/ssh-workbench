@@ -215,9 +215,10 @@ func (connector *Connector) handshake(ctx context.Context, role string, connecti
 	var verifiedMu sync.Mutex
 	var verified []byte
 	algorithms := ssh.SupportedAlgorithms()
+	hostKeyAlgorithms := connector.preferredHostKeyAlgorithms(ctx, hop, connection.RemoteAddr(), algorithms.HostKeys)
 	config := &ssh.ClientConfig{
 		Config:            ssh.Config{KeyExchanges: algorithms.KeyExchanges, Ciphers: algorithms.Ciphers, MACs: algorithms.MACs},
-		HostKeyAlgorithms: algorithms.HostKeys,
+		HostKeyAlgorithms: hostKeyAlgorithms,
 		User:              hop.Host.Username,
 		Auth:              methods,
 		HostKeyCallback: func(_ string, remote net.Addr, publicKey ssh.PublicKey) error {
@@ -454,6 +455,91 @@ func (connector *Connector) authMethods(ctx context.Context, role string, hop co
 	default:
 		return nil, false, fault.New(400, "unsupported_auth", "不支持此认证方式。")
 	}
+}
+
+func (connector *Connector) preferredHostKeyAlgorithms(ctx context.Context, hop connections.Hop, remote net.Addr, supported []string) []string {
+	var preferredFormats []string
+	if known, err := connector.verifier.Lookup(ctx, hop.Host.Address()); err == nil && known != nil && known.Algorithm != "" {
+		preferredFormats = []string{known.Algorithm}
+	} else if connector.options.LocalFiles {
+		preferredFormats = systemKnownHostKeyFormats(hop.Host, remote)
+	}
+	return orderHostKeyAlgorithms(supported, preferredFormats)
+}
+
+// defaultHostKeyPreference aligns negotiation order with OpenSSH (ed25519
+// ahead of ecdsa and rsa-sha2), instead of x/crypto's RSA-first slice.
+var defaultHostKeyPreference = []string{
+	ssh.CertAlgoED25519v01,
+	ssh.CertAlgoECDSA256v01,
+	ssh.CertAlgoECDSA384v01,
+	ssh.CertAlgoECDSA521v01,
+	ssh.CertAlgoRSASHA256v01,
+	ssh.CertAlgoRSASHA512v01,
+	ssh.KeyAlgoED25519,
+	ssh.KeyAlgoECDSA256,
+	ssh.KeyAlgoECDSA384,
+	ssh.KeyAlgoECDSA521,
+	ssh.KeyAlgoRSASHA256,
+	ssh.KeyAlgoRSASHA512,
+}
+
+func hostKeyAlgorithmsForFormat(format string) []string {
+	switch format {
+	case ssh.KeyAlgoRSA:
+		return []string{ssh.KeyAlgoRSASHA256, ssh.KeyAlgoRSASHA512}
+	case ssh.CertAlgoRSAv01:
+		return []string{ssh.CertAlgoRSASHA256v01, ssh.CertAlgoRSASHA512v01}
+	default:
+		return []string{format}
+	}
+}
+
+func orderHostKeyAlgorithms(supported []string, preferredFormats []string) []string {
+	allowed := make(map[string]bool, len(supported))
+	for _, alg := range supported {
+		allowed[alg] = true
+	}
+	baseline := make([]string, 0, len(supported))
+	seenBaseline := make(map[string]bool, len(supported))
+	for _, alg := range defaultHostKeyPreference {
+		if allowed[alg] && !seenBaseline[alg] {
+			seenBaseline[alg] = true
+			baseline = append(baseline, alg)
+		}
+	}
+	for _, alg := range supported {
+		if !seenBaseline[alg] {
+			seenBaseline[alg] = true
+			baseline = append(baseline, alg)
+		}
+	}
+	if len(preferredFormats) == 0 {
+		return baseline
+	}
+	wanted := make(map[string]bool, len(preferredFormats))
+	for _, format := range preferredFormats {
+		for _, alg := range hostKeyAlgorithmsForFormat(format) {
+			if allowed[alg] {
+				wanted[alg] = true
+			}
+		}
+	}
+	if len(wanted) == 0 {
+		return baseline
+	}
+	ordered := make([]string, 0, len(baseline))
+	for _, alg := range baseline {
+		if wanted[alg] {
+			ordered = append(ordered, alg)
+		}
+	}
+	for _, alg := range baseline {
+		if !wanted[alg] {
+			ordered = append(ordered, alg)
+		}
+	}
+	return ordered
 }
 
 func collectIdentityPaths(profile hosts.Profile) []string {

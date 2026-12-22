@@ -70,27 +70,74 @@ func readIdentityFile(configured string) ([]byte, error) {
 	return material, nil
 }
 
+// openSystemKnownHosts loads the user's OpenSSH known_hosts callback when it
+// exists as a regular file within the size limit.
+func openSystemKnownHosts() (ssh.HostKeyCallback, bool) {
+	directory, err := sshDirectory()
+	if err != nil {
+		return nil, false
+	}
+	filename := filepath.Join(directory, "known_hosts")
+	if info, err := os.Stat(filename); err != nil || !info.Mode().IsRegular() || info.Size() > 8*1024*1024 {
+		return nil, false
+	}
+	callback, err := knownhosts.New(filename)
+	if err != nil {
+		return nil, false
+	}
+	return callback, true
+}
+
+type probePublicKey struct{}
+
+func (probePublicKey) Type() string                              { return "invalid-probe" }
+func (probePublicKey) Marshal() []byte                           { return []byte("sshw-known-hosts-probe") }
+func (probePublicKey) Verify([]byte, *ssh.Signature) error       { return errors.New("probe key") }
+
+// systemKnownHostKeyFormats returns the host key formats recorded for profile
+// in the user's OpenSSH known_hosts file (for example "ssh-ed25519" or
+// "ssh-rsa"), so KEX negotiation prefers matching pinned key types.
+func systemKnownHostKeyFormats(profile hosts.Profile, remote net.Addr) []string {
+	callback, ok := openSystemKnownHosts()
+	if !ok {
+		return nil
+	}
+	if remote == nil {
+		remote = &net.TCPAddr{IP: net.IPv4zero}
+	}
+	err := callback(profile.Address(), remote, probePublicKey{})
+	var keyError *knownhosts.KeyError
+	if !errors.As(err, &keyError) || len(keyError.Want) == 0 {
+		return nil
+	}
+	formats := make([]string, 0, len(keyError.Want))
+	seen := make(map[string]bool, len(keyError.Want))
+	for _, wanted := range keyError.Want {
+		if wanted.Key == nil {
+			continue
+		}
+		keyType := wanted.Key.Type()
+		if keyType != "" && !seen[keyType] {
+			seen[keyType] = true
+			formats = append(formats, keyType)
+		}
+	}
+	return formats
+}
+
 // systemKnownHosts compares a presented key with the user's OpenSSH
 // known_hosts. The result is only a hint shown next to the fingerprint; trust
 // is still recorded exclusively in the application's own store after the
 // user confirms.
 func systemKnownHosts(profile hosts.Profile, remote net.Addr, key ssh.PublicKey) string {
-	directory, err := sshDirectory()
-	if err != nil {
-		return ""
-	}
-	filename := filepath.Join(directory, "known_hosts")
-	if info, err := os.Stat(filename); err != nil || !info.Mode().IsRegular() || info.Size() > 8*1024*1024 {
-		return ""
-	}
-	callback, err := knownhosts.New(filename)
-	if err != nil {
+	callback, ok := openSystemKnownHosts()
+	if !ok {
 		return ""
 	}
 	if remote == nil {
 		remote = &net.TCPAddr{IP: net.IPv4zero}
 	}
-	err = callback(profile.Address(), remote, key)
+	err := callback(profile.Address(), remote, key)
 	if err == nil {
 		return "match"
 	}
