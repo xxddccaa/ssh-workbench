@@ -60,6 +60,7 @@ export function FilePanel({
   hostLabel,
   initialPath,
   cwd,
+  revealRequest,
   onDirectory,
   onUpload,
   onEdit,
@@ -69,6 +70,7 @@ export function FilePanel({
   hostLabel: string
   initialPath: string
   cwd?: string
+  revealRequest?: { path: string; serial: number }
   onDirectory: (path: string) => void
   onUpload: (items: UploadItem[], directory: string) => void
   onEdit: (path: string) => void
@@ -107,6 +109,12 @@ export function FilePanel({
   useEffect(() => {
     if (follow && cwd) setDirectory(cwd)
   }, [follow, cwd])
+  useEffect(() => {
+    if (revealRequest?.path) {
+      setDirectory(revealRequest.path)
+      setFollow(false)
+    }
+  }, [revealRequest?.serial, revealRequest?.path])
   useEffect(() => {
     folderPicker.current?.setAttribute('webkitdirectory', '')
   }, [])

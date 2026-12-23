@@ -81,6 +81,7 @@ type SSHConfigHost struct {
 	UseAgent       bool                   `json:"useAgent"`
 	ProxyCommand   string                 `json:"proxyCommand,omitempty"`
 	Jump           *sshconfig.Jump        `json:"jump,omitempty"`
+	Jumps          []sshconfig.Jump       `json:"jumps,omitempty"`
 	Importable     bool                   `json:"importable"`
 	Diagnostics    []sshconfig.Diagnostic `json:"diagnostics"`
 }
@@ -124,6 +125,7 @@ func (service *Service) ListHosts() (SSHConfigHosts, error) {
 			UseAgent:       candidate.UseAgent,
 			ProxyCommand:   candidate.ProxyCommand,
 			Jump:           candidate.Jump,
+			Jumps:          candidate.Jumps,
 			Importable:     candidate.Importable,
 			Diagnostics:    candidate.Diagnostics,
 		})
@@ -131,9 +133,10 @@ func (service *Service) ListHosts() (SSHConfigHosts, error) {
 	return list, nil
 }
 
-// ResolveHost builds an ephemeral target profile (and optional jump profile)
-// directly from ~/.ssh/config for an "sshcfg:<alias>" ID.
-func (service *Service) ResolveHost(alias string) (hosts.Profile, *hosts.Profile, error) {
+// ResolveHost builds an ephemeral target profile and optional jump chain (in
+// dial order, outermost hop first) directly from ~/.ssh/config for an
+// "sshcfg:<alias>" ID.
+func (service *Service) ResolveHost(alias string) (hosts.Profile, []hosts.Profile, error) {
 	result, _, err := service.parse(Source{Local: true})
 	if err != nil {
 		return hosts.Profile{}, nil, err
@@ -148,42 +151,48 @@ func (service *Service) ResolveHost(alias string) (hosts.Profile, *hosts.Profile
 	}
 	userFallback := localUsername(true)
 	profile := candidateToProfile("sshcfg:"+candidate.Alias, candidate, userFallback)
-	var jumpProfile *hosts.Profile
-	if candidate.Jump != nil {
-		if candidate.Jump.Alias != "" {
-			if jumpCandidate, exists := byAlias[candidate.Jump.Alias]; exists {
-				jp := candidateToProfile("sshcfg:"+jumpCandidate.Alias, jumpCandidate, userFallback)
-				if candidate.Jump.User != "" {
-					jp.Username = candidate.Jump.User
+	jumps := candidate.Jumps
+	if len(jumps) == 0 && candidate.Jump != nil {
+		jumps = []sshconfig.Jump{*candidate.Jump}
+	}
+	var jumpProfiles []hosts.Profile
+	for _, jump := range jumps {
+		var jp hosts.Profile
+		matched := false
+		if jump.Alias != "" {
+			if jumpCandidate, exists := byAlias[jump.Alias]; exists {
+				jp = candidateToProfile("sshcfg:"+jumpCandidate.Alias, jumpCandidate, userFallback)
+				if jump.User != "" {
+					jp.Username = jump.User
 				}
-				if candidate.Jump.Port != 0 {
-					jp.Port = candidate.Jump.Port
+				if jump.Port != 0 {
+					jp.Port = jump.Port
 				}
-				jumpProfile = &jp
+				matched = true
 			}
 		}
-		if jumpProfile == nil {
-			jumpUser := candidate.Jump.User
+		if !matched {
+			jumpUser := jump.User
 			if jumpUser == "" {
 				jumpUser = profile.Username
 			}
-			jumpPort := candidate.Jump.Port
+			jumpPort := jump.Port
 			if jumpPort == 0 {
 				jumpPort = 22
 			}
-			jp := hosts.Profile{
-				ID:       "sshcfg-jump:" + candidate.Jump.Hostname,
-				Name:     candidate.Jump.Hostname,
-				Hostname: candidate.Jump.Hostname,
+			jp = hosts.Profile{
+				ID:       "sshcfg-jump:" + jump.Hostname,
+				Name:     jump.Hostname,
+				Hostname: jump.Hostname,
 				Port:     jumpPort,
 				Username: jumpUser,
 				AuthMode: hosts.AuthAuto,
 				Color:    "amber",
 			}
-			jumpProfile = &jp
 		}
+		jumpProfiles = append(jumpProfiles, jp)
 	}
-	return profile, jumpProfile, nil
+	return profile, jumpProfiles, nil
 }
 
 func candidateToProfile(id string, candidate sshconfig.Candidate, userFallback string) hosts.Profile {
@@ -335,15 +344,26 @@ func (run *application) importAlias(alias string, asJump bool) string {
 	}
 	profile := hosts.Profile{Name: truncate(candidate.Alias, 80), Hostname: candidate.Hostname, Port: candidate.Port, Username: username, Group: run.group, Color: "teal", ProxyCommand: candidate.ProxyCommand}
 	profile.AuthMode, profile.IdentityFile = run.authentication(candidate)
-	if candidate.Jump != nil {
+	jumps := candidate.Jumps
+	if len(jumps) == 0 && candidate.Jump != nil {
+		jumps = []sshconfig.Jump{*candidate.Jump}
+	}
+	if len(jumps) > hosts.MaxJumpHops {
+		return run.skip(alias, "跳板级数超过上限（最多 4 级）。")
+	}
+	if len(jumps) > 0 {
 		if asJump {
-			return run.skip(alias, "它本身还需要跳板；当前只支持单级跳板。")
+			// Still allow multi-hop aliases to be imported recursively.
 		}
-		jumpID := run.jump(candidate)
-		if jumpID == "" {
-			return run.skip(alias, "跳板机未能导入。")
+		prevID := ""
+		for _, hop := range jumps {
+			jumpID := run.jumpHop(candidate, hop, prevID)
+			if jumpID == "" {
+				return run.skip(alias, "跳板机未能导入。")
+			}
+			prevID = jumpID
 		}
-		profile.JumpHostID = jumpID
+		profile.JumpHostID = prevID
 	}
 	saved, err := run.service.hosts.Save(run.ctx, "", profile)
 	if err != nil {
@@ -354,8 +374,7 @@ func (run *application) importAlias(alias string, asJump bool) string {
 	return saved.ID
 }
 
-func (run *application) jump(candidate sshconfig.Candidate) string {
-	jump := candidate.Jump
+func (run *application) jumpHop(candidate sshconfig.Candidate, jump sshconfig.Jump, parentJumpID string) string {
 	if jump.Alias != "" {
 		return run.importAlias(jump.Alias, true)
 	}
@@ -377,7 +396,7 @@ func (run *application) jump(candidate sshconfig.Candidate) string {
 	if identifier := run.created[key]; identifier != "" {
 		return identifier
 	}
-	profile := hosts.Profile{Name: truncate("跳板 "+jump.Hostname, 80), Hostname: jump.Hostname, Port: jump.Port, Username: username, Group: run.group, Color: "amber", AuthMode: hosts.AuthPassword}
+	profile := hosts.Profile{Name: truncate("跳板 "+jump.Hostname, 80), Hostname: jump.Hostname, Port: jump.Port, Username: username, Group: run.group, Color: "amber", AuthMode: hosts.AuthPassword, JumpHostID: parentJumpID}
 	if run.service.allowAgent {
 		profile.AuthMode = hosts.AuthAgent
 	}

@@ -72,7 +72,9 @@ func TestKeyboardInteractiveThroughJumpHostExitStatusAndTunnel(test *testing.T) 
 	fixture.authorize()
 	jumpHost := fixture.createHost(hostRequest("跳板", jump.Address(), sshserver.Username, "password", nil))
 	targetHost := fixture.createHost(hostRequest("MFA 目标", target.Address(), sshserver.MFAUsername, "keyboard-interactive", map[string]any{"jumpHostId": jumpHost.ID}))
-	fixture.call("POST", "/api/v1/hosts", hostRequest("嵌套", target.Address(), "x", "password", map[string]any{"jumpHostId": targetHost.ID}), 400)
+	nestedHost := fixture.createHost(hostRequest("嵌套", target.Address(), "x", "password", map[string]any{"jumpHostId": targetHost.ID}))
+	fixture.call("PUT", "/api/v1/hosts/"+jumpHost.ID, hostRequest("跳板", jump.Address(), sshserver.Username, "password", map[string]any{"jumpHostId": nestedHost.ID}), 400)
+	fixture.call("DELETE", "/api/v1/hosts/"+nestedHost.ID, nil, 204)
 	fixture.call("DELETE", "/api/v1/hosts/"+jumpHost.ID, nil, 409)
 	request := map[string]any{"purpose": "terminal", "hostId": targetHost.ID, "rows": 24, "cols": 80, "credentials": map[string]string{}, "jumpCredentials": map[string]string{"password": sshserver.Password}}
 	var seen []string

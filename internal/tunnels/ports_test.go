@@ -1,0 +1,189 @@
+package tunnels
+
+import (
+	"context"
+	"io"
+	"net"
+	"strconv"
+	"testing"
+
+	"sshworkbench/internal/connections"
+	"sshworkbench/internal/hosts"
+)
+
+func TestParseSSOutput(test *testing.T) {
+	raw := `LISTEN 0 4096 127.0.0.1:5173 0.0.0.0:* users:(("node",pid=1234,fd=21))
+LISTEN 0 128 0.0.0.0:8080 0.0.0.0:* users:(("python3",pid=42,fd=3))
+LISTEN 0 128 [::1]:5173 [::]:*
+LISTEN 0 128 127.0.0.53%lo:53 0.0.0.0:*
+`
+	ports, supported := ParsePortDiscovery(raw)
+	if !supported {
+		test.Fatal("expected supported")
+	}
+	if len(ports) != 3 {
+		test.Fatalf("expected 3 deduplicated ports, got %+v", ports)
+	}
+	if ports[0].Port != 53 || !ports[0].LocalOnly {
+		test.Fatalf("unexpected port 53: %+v", ports[0])
+	}
+	if ports[1].Port != 5173 || ports[1].Process != "node" || !ports[1].LocalOnly {
+		test.Fatalf("unexpected port 5173: %+v", ports[1])
+	}
+	if ports[2].Port != 8080 || ports[2].Process != "python3" || ports[2].LocalOnly {
+		test.Fatalf("unexpected port 8080: %+v", ports[2])
+	}
+}
+
+func TestParseProcNetTCP(test *testing.T) {
+	raw := `__PROC_TCP__
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12345
+   1: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 23456
+   2: 0100007F:1F90 0100007F:ABCD 01 00000000:00000000 00:00000000 00000000  1000        0 34567
+__PROC_TCP6__
+   0: 00000000000000000000000001000000:1435 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 99
+`
+	ports, supported := ParsePortDiscovery(raw)
+	if !supported || len(ports) != 3 {
+		test.Fatalf("unexpected ports: supported=%v ports=%+v", supported, ports)
+	}
+	if ports[0].Port != 22 || ports[0].LocalOnly {
+		test.Fatalf("expected 22 non-loopback: %+v", ports[0])
+	}
+	if ports[1].Port != 3000 || ports[1].BindAddr != "127.0.0.1" || !ports[1].LocalOnly {
+		test.Fatalf("expected 3000 loopback: %+v", ports[1])
+	}
+	if ports[2].Port != 5173 || ports[2].BindAddr != "::1" || !ports[2].LocalOnly {
+		test.Fatalf("expected 5173 IPv6 loopback: %+v", ports[2])
+	}
+}
+
+func TestParseLsofOutputAndUnsupported(test *testing.T) {
+	raw := `__LSOF__
+COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME
+node    12345   xd   21u  IPv6  0x123      0t0  TCP [::1]:3000 (LISTEN)
+python3  9999   xd    3u  IPv4  0x456      0t0  TCP *:8000 (LISTEN)
+`
+	ports, supported := ParsePortDiscovery(raw)
+	if !supported || len(ports) != 2 {
+		test.Fatalf("unexpected lsof result: supported=%v ports=%+v", supported, ports)
+	}
+	if ports[0].Port != 3000 || ports[0].Process != "node" || !ports[0].LocalOnly {
+		test.Fatalf("unexpected 3000: %+v", ports[0])
+	}
+	if ports[1].Port != 8000 || ports[1].Process != "python3" || ports[1].LocalOnly {
+		test.Fatalf("unexpected 8000: %+v", ports[1])
+	}
+	if _, supported := ParsePortDiscovery("__UNSUPPORTED__"); supported {
+		test.Fatal("expected unsupported")
+	}
+}
+
+type stubTargets struct {
+	target connections.Target
+}
+
+func (s stubTargets) Target(owner, _ string) (connections.Target, error) {
+	t := s.target
+	t.Owner = owner
+	return t, nil
+}
+
+type stubTransport struct{}
+
+func (stubTransport) Alive() bool { return true }
+
+type stubSharedAdapter struct {
+	ports  []ListeningPort
+	target string
+	done   chan struct{}
+}
+
+func (a *stubSharedAdapter) DiscoverPorts(context.Context, connections.Target) ([]ListeningPort, bool, error) {
+	return append([]ListeningPort(nil), a.ports...), true, nil
+}
+
+func (a *stubSharedAdapter) OpenSharedForwarder(connections.Target) (Forwarder, error) {
+	return &stubForwarder{addr: a.target, done: a.done}, nil
+}
+
+type stubForwarder struct {
+	addr string
+	done chan struct{}
+}
+
+func (f *stubForwarder) DialContext(ctx context.Context, network, _ string) (net.Conn, error) {
+	return (&net.Dialer{}).DialContext(ctx, network, f.addr)
+}
+func (f *stubForwarder) Done() <-chan struct{} { return f.done }
+func (f *stubForwarder) Close() error          { return nil }
+
+func TestSessionForwardsAutoFallbackAndRelay(test *testing.T) {
+	echo, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		test.Fatal(err)
+	}
+	defer echo.Close()
+	go func() {
+		for {
+			conn, err := echo.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}()
+		}
+	}()
+	echoPort := echo.Addr().(*net.TCPAddr).Port
+
+	// Occupy echoPort locally? It already is occupied by `echo`, so Start with
+	// localPort=0 must automatically fall back to another free loopback port!
+	done := make(chan struct{})
+	adapter := &stubSharedAdapter{
+		ports:  []ListeningPort{{Port: echoPort, BindAddr: "127.0.0.1", Process: "echo", LocalOnly: true}},
+		target: echo.Addr().String(),
+		done:   done,
+	}
+	sf := NewSessionForwards(context.Background(), stubTargets{
+		target: connections.Target{Host: hosts.Profile{ID: "h1", Name: "dev"}, Shared: stubTransport{}},
+	}, adapter)
+	defer sf.Close()
+
+	started, err := sf.Start(context.Background(), "owner", "t1", echoPort, 0)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if started.ListenPort == echoPort {
+		test.Fatalf("expected fallback local port when %d is busy", echoPort)
+	}
+	client, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", "0"))
+	if err == nil {
+		client.Close()
+	}
+	conn, err := net.Dial("tcp", net.JoinHostPort(started.ListenHost, strconv.Itoa(started.ListenPort)))
+	if err != nil {
+		test.Fatal(err)
+	}
+	_, _ = conn.Write([]byte("ping-forward"))
+	buf := make([]byte, 12)
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		test.Fatal(err)
+	}
+	conn.Close()
+	if string(buf) != "ping-forward" {
+		test.Fatalf("unexpected echo payload: %q", buf)
+	}
+	discovered, err := sf.Discover(context.Background(), "owner", "t1")
+	if err != nil {
+		test.Fatal(err)
+	}
+	if len(discovered.Ports) != 1 || discovered.Ports[0].ForwardID != started.ID || discovered.Ports[0].LocalPort != started.ListenPort {
+		test.Fatalf("expected forward merged into discovery: %+v", discovered)
+	}
+	// Closing the shared SSH transport stops the session forward automatically.
+	close(done)
+	_ = sf.Stop("owner", "t1", started.ID)
+}

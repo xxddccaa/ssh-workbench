@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { binaryInput, inputFrames, isComposing, outputFrame, reportedDirectory } from './terminal'
+import {
+  binaryInput,
+  inputFrames,
+  isComposing,
+  outputFrame,
+  parseOsc52,
+  reportedDirectory,
+  serverFrame,
+} from './terminal'
 
 describe('terminal byte protocol', () => {
   it('preserves Unicode at every frame boundary', () => {
@@ -43,6 +51,28 @@ describe('terminal byte protocol', () => {
     expect(() => outputFrame(new ArrayBuffer(8))).toThrow()
     expect(() => outputFrame(new ArrayBuffer(10))).toThrow()
   })
+  it('parses backend VT snapshot frames including empty payloads', () => {
+    const payload = new TextEncoder().encode('\x1b[?1049hVIM')
+    const frame = new ArrayBuffer(9 + payload.length)
+    const view = new DataView(frame)
+    view.setUint8(0, 3)
+    view.setBigUint64(1, 12345n)
+    new Uint8Array(frame, 9).set(payload)
+    const parsed = serverFrame(frame)
+    expect(parsed.kind).toBe('snapshot')
+    expect(parsed.offset).toBe(12345n)
+    expect(new TextDecoder().decode(parsed.bytes)).toBe('\x1b[?1049hVIM')
+
+    const empty = new ArrayBuffer(9)
+    const emptyView = new DataView(empty)
+    emptyView.setUint8(0, 3)
+    emptyView.setBigUint64(1, 0n)
+    expect(serverFrame(empty)).toEqual({
+      kind: 'snapshot',
+      offset: 0n,
+      bytes: new Uint8Array(0),
+    })
+  })
 })
 
 describe('terminal safety boundaries', () => {
@@ -69,5 +99,27 @@ describe('terminal safety boundaries', () => {
     )
     expect(isComposing({ isComposing: false, key: 'a', keyCode: 229 } as KeyboardEvent)).toBe(true)
     expect(isComposing({ isComposing: false, key: 'c', keyCode: 67 } as KeyboardEvent)).toBe(false)
+  })
+  it('decodes write-only OSC 52 clipboard payloads safely', () => {
+    const toBase64 = (text: string) =>
+      btoa(String.fromCharCode(...new TextEncoder().encode(text)))
+    const sample = 'zellij 复制😀\nline2'
+    const encoded = toBase64(sample)
+    expect(parseOsc52(`c;${encoded}`)).toBe(sample)
+    expect(parseOsc52(`;${encoded}`)).toBe(sample)
+    expect(parseOsc52(`p;${encoded.replace(/=+$/, '')}`)).toBe(sample)
+    expect(parseOsc52(`c;${encoded.slice(0, 6)}\r\n${encoded.slice(6)}`)).toBe(sample)
+    for (const invalid of [
+      'c;?',
+      'c;',
+      's;' + encoded,
+      '0;' + encoded,
+      'no-semicolon',
+      'c;***invalid***',
+      'c;a',
+      'c;' + 'A'.repeat(1_400_000),
+    ]) {
+      expect(parseOsc52(invalid)).toBeNull()
+    }
   })
 })

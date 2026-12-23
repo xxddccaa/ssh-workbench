@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from 'react'
+import { useEffect, useRef, type CSSProperties, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { X } from 'lucide-react'
 
@@ -8,12 +8,18 @@ export function Modal({
   children,
   onClose,
   wide = false,
+  className = '',
+  style,
+  overlay,
 }: {
   title: string
   description?: string
   children: ReactNode
   onClose: () => void
   wide?: boolean
+  className?: string
+  style?: CSSProperties
+  overlay?: ReactNode
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const composing = useRef(false)
@@ -25,7 +31,8 @@ export function Modal({
   return createPortal(
     <dialog
       ref={dialog}
-      className={`modal ${wide ? 'modal-wide' : ''}`}
+      className={`modal ${wide ? 'modal-wide' : ''} ${className}`.trim()}
+      style={style}
       aria-label={title}
       onCompositionStart={() => {
         composing.current = true
@@ -53,6 +60,7 @@ export function Modal({
         </header>
         {children}
       </div>
+      {overlay}
     </dialog>,
     document.body,
   )

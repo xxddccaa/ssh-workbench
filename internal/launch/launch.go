@@ -32,6 +32,7 @@ type Request struct {
 	Cols            int
 	Credentials     connections.Credentials
 	JumpCredentials connections.Credentials
+	HopCredentials  map[string]connections.Credentials
 	UseSaved        bool
 	RememberLabel   string
 }
@@ -57,7 +58,7 @@ type Vault interface {
 }
 
 type SSHConfigResolver interface {
-	ResolveHost(alias string) (hosts.Profile, *hosts.Profile, error)
+	ResolveHost(alias string) (hosts.Profile, []hosts.Profile, error)
 }
 
 type Service struct {
@@ -149,13 +150,22 @@ func (service *Service) target(ctx context.Context, owner string, request Reques
 			return connections.Target{}, hosts.Profile{}, false, fault.New(404, "ssh_config_disabled", "未启用本机 ~/.ssh/config 读取。")
 		}
 		alias := strings.TrimPrefix(request.HostID, "sshcfg:")
-		profile, jump, err := service.sshConfig.ResolveHost(alias)
+		profile, jumpProfiles, err := service.sshConfig.ResolveHost(alias)
 		if err != nil {
 			return connections.Target{}, hosts.Profile{}, false, err
 		}
 		target := connections.Target{Owner: owner, Host: profile, Credentials: request.Credentials}
-		if jump != nil {
-			target.Jump = &connections.Hop{Host: *jump, Credentials: request.JumpCredentials}
+		if len(jumpProfiles) > 0 {
+			hops := make([]connections.Hop, 0, len(jumpProfiles))
+			for _, jp := range jumpProfiles {
+				creds := request.HopCredentials[jp.ID]
+				if creds.Empty() && len(jumpProfiles) == 1 {
+					creds = request.JumpCredentials
+				}
+				hops = append(hops, connections.Hop{Host: jp, Credentials: creds})
+			}
+			target.Jumps = hops
+			target.Jump = &hops[0]
 		}
 		return target, profile, false, nil
 	}
@@ -169,18 +179,40 @@ func (service *Service) target(ctx context.Context, owner string, request Reques
 	}
 	target := connections.Target{Owner: owner, Host: profile, Credentials: credentials}
 	if profile.JumpHostID != "" {
-		jump, err := service.hosts.Get(ctx, profile.JumpHostID)
-		if err != nil {
-			return connections.Target{}, hosts.Profile{}, false, fault.New(409, "jump_host_missing", "此主机配置的跳板机已不存在，请编辑主机。")
+		var chain []hosts.Profile
+		seen := map[string]bool{profile.ID: true}
+		currentID := profile.JumpHostID
+		for currentID != "" {
+			if seen[currentID] {
+				return connections.Target{}, hosts.Profile{}, false, fault.New(409, "jump_cycle", "此主机的跳板链路存在循环，请编辑主机。")
+			}
+			if len(chain) >= hosts.MaxJumpHops {
+				return connections.Target{}, hosts.Profile{}, false, fault.New(409, "jump_depth_exceeded", "跳板级数超过上限（最多 4 级）。")
+			}
+			seen[currentID] = true
+			jump, err := service.hosts.Get(ctx, currentID)
+			if err != nil {
+				return connections.Target{}, hosts.Profile{}, false, fault.New(409, "jump_host_missing", "此主机配置的跳板机已不存在，请编辑主机。")
+			}
+			chain = append(chain, jump)
+			currentID = jump.JumpHostID
 		}
-		if jump.JumpHostID != "" {
-			return connections.Target{}, hosts.Profile{}, false, fault.New(409, "nested_jump_host", "当前只支持单级跳板。")
+		// Reverse so the outermost jump host is dialed first.
+		hops := make([]connections.Hop, 0, len(chain))
+		for index := len(chain) - 1; index >= 0; index-- {
+			jump := chain[index]
+			provided := request.HopCredentials[jump.ID]
+			if provided.Empty() && len(chain) == 1 {
+				provided = request.JumpCredentials
+			}
+			jumpCredentials, err := service.credentialsFor(ctx, jump, provided, request.UseSaved)
+			if err != nil {
+				return connections.Target{}, hosts.Profile{}, false, err
+			}
+			hops = append(hops, connections.Hop{Host: jump, Credentials: jumpCredentials})
 		}
-		jumpCredentials, err := service.credentialsFor(ctx, jump, request.JumpCredentials, request.UseSaved)
-		if err != nil {
-			return connections.Target{}, hosts.Profile{}, false, err
-		}
-		target.Jump = &connections.Hop{Host: jump, Credentials: jumpCredentials}
+		target.Jumps = hops
+		target.Jump = &hops[0]
 	}
 	return target, profile, true, nil
 }

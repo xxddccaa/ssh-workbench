@@ -697,6 +697,171 @@
         ]
       }
     },
+    "/api/v1/terminals/{terminalID}/ports": {
+      "parameters": [
+        {
+          "name": "terminalID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "listSessionPorts",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionPorts"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        }
+      }
+    },
+    "/api/v1/terminals/{terminalID}/forwards": {
+      "parameters": [
+        {
+          "name": "terminalID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "createSessionForward",
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionForward"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ForwardRequest"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CSRF"
+          }
+        ]
+      }
+    },
+    "/api/v1/terminals/{terminalID}/forwards/{forwardID}": {
+      "parameters": [
+        {
+          "name": "terminalID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "forwardID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "delete": {
+        "operationId": "stopSessionForward",
+        "responses": {
+          "204": {
+            "description": "Success; no response body"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CSRF"
+          }
+        ]
+      }
+    },
+    "/api/v1/terminals/{terminalID}/peek": {
+      "parameters": [
+        {
+          "name": "terminalID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "path",
+          "in": "query",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "base",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "alt",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "peekPath",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PathPeek"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        }
+      }
+    },
     "/api/v1/terminals/{terminalID}/archive": {
       "parameters": [
         {
@@ -1757,6 +1922,22 @@
           },
           "exitSignal": {
             "type": "string"
+          },
+          "attached": {
+            "type": "boolean"
+          },
+          "resumable": {
+            "type": "boolean"
+          },
+          "rows": {
+            "type": "integer"
+          },
+          "cols": {
+            "type": "integer"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
           }
         },
         "required": [
@@ -2044,6 +2225,12 @@
           },
           "jumpCredentials": {
             "$ref": "#/components/schemas/Credentials"
+          },
+          "hopCredentials": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Credentials"
+            }
           },
           "useSaved": {
             "type": "boolean"
@@ -2589,7 +2776,7 @@
                     "hostId"
                   ]
                 },
-                "maxItems": 8
+                "maxItems": 32
               },
               "sizes": {
                 "type": "array",
@@ -2633,6 +2820,12 @@
                   "type": "string",
                   "maxLength": 40
                 }
+              },
+              "passthroughDefault": {
+                "type": "boolean"
+              },
+              "macOptionIsMeta": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -2756,6 +2949,12 @@
           "jump": {
             "$ref": "#/components/schemas/ImportJump"
           },
+          "jumps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ImportJump"
+            }
+          },
           "proxyCommand": {
             "type": "string"
           },
@@ -2820,6 +3019,12 @@
           },
           "jump": {
             "$ref": "#/components/schemas/ImportJump"
+          },
+          "jumps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ImportJump"
+            }
           },
           "importable": {
             "type": "boolean"
@@ -2954,6 +3159,209 @@
         "required": [
           "created",
           "skipped"
+        ]
+      },
+      "ListeningPort": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "port": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "bindAddr": {
+            "type": "string"
+          },
+          "process": {
+            "type": "string"
+          },
+          "localOnly": {
+            "type": "boolean"
+          },
+          "forwardId": {
+            "type": "string"
+          },
+          "localPort": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          }
+        },
+        "required": [
+          "port",
+          "bindAddr",
+          "localOnly"
+        ]
+      },
+      "SessionForward": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "terminalId": {
+            "type": "string"
+          },
+          "remotePort": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "listenHost": {
+            "type": "string"
+          },
+          "listenPort": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "activeConnections": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "totalConnections": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "bytesSent": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "bytesReceived": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "terminalId",
+          "remotePort",
+          "listenHost",
+          "listenPort",
+          "activeConnections",
+          "totalConnections",
+          "bytesSent",
+          "bytesReceived",
+          "startedAt"
+        ]
+      },
+      "SessionPorts": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "supported": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ListeningPort"
+            }
+          },
+          "forwards": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionForward"
+            }
+          }
+        },
+        "required": [
+          "supported",
+          "ports",
+          "forwards"
+        ]
+      },
+      "ForwardRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "remotePort": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "localPort": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          }
+        },
+        "required": [
+          "remotePort"
+        ]
+      },
+      "PathPeek": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "file",
+              "directory"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "modifiedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "local": {
+            "type": "boolean"
+          },
+          "content": {
+            "type": "string"
+          },
+          "lineEnding": {
+            "type": "string",
+            "enum": [
+              "lf",
+              "crlf",
+              "mixed"
+            ]
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FileEntry"
+            }
+          }
+        },
+        "required": [
+          "kind",
+          "path",
+          "name",
+          "size",
+          "mode",
+          "modifiedAt",
+          "local"
         ]
       },
       "LocalDocument": {

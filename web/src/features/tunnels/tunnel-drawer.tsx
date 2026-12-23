@@ -4,18 +4,27 @@ import {
   Activity,
   CircleAlert,
   CircleStop,
+  ClipboardCopy,
+  ExternalLink,
   LoaderCircle,
   MapPin,
   Pencil,
   Play,
   Plus,
+  RefreshCw,
   Square,
   Trash2,
   Waypoints,
   X,
 } from 'lucide-react'
 import { api, messageOf } from '../../shared/api/client'
-import type { AuthState, HostProfile, LaunchResult, Tunnel } from '../../shared/api/types'
+import type {
+  AuthState,
+  HostProfile,
+  LaunchResult,
+  ListeningPort,
+  Tunnel,
+} from '../../shared/api/types'
 import { formatBytes } from '../../shared/lib/format'
 import { useNotice } from '../../shared/ui/notices'
 import { ConnectionDialog } from '../connect/connection-dialog'
@@ -28,38 +37,111 @@ const stateLabel = { running: '运行中', stopped: '已停止', failed: '失败
 interface Launch {
   tunnel: Tunnel
   host: HostProfile
-  jumpHost?: HostProfile
+  jumpChain: HostProfile[]
 }
 
 function resolveHosts(tunnel: Tunnel, hosts: readonly HostProfile[]) {
   const host = hosts.find((item) => item.id === tunnel.hostId)
-  const jumpHost = host?.jumpHostId ? hosts.find((item) => item.id === host.jumpHostId) : undefined
-  const problem = !host
-    ? '找不到此隧道使用的 SSH 主机，请编辑隧道重新选择。'
-    : host.jumpHostId && !jumpHost
-      ? `找不到 ${host.name} 配置的跳板机，请先修正主机设置。`
-      : undefined
-  return { host, jumpHost, problem }
+  const jumpChain: HostProfile[] = []
+  let problem: string | undefined
+  if (!host) {
+    problem = '找不到此隧道使用的 SSH 主机，请编辑隧道重新选择。'
+  } else if (host.jumpHostId) {
+    const seen = new Set<string>([host.id])
+    let currentID: string | undefined = host.jumpHostId
+    while (currentID && jumpChain.length < 4) {
+      if (seen.has(currentID)) {
+        problem = `主机 ${host.name} 的跳板链路存在循环，请先修正主机设置。`
+        break
+      }
+      seen.add(currentID)
+      const hop = hosts.find((item) => item.id === currentID)
+      if (!hop) {
+        problem = `找不到 ${host.name} 配置的跳板机，请先修正主机设置。`
+        break
+      }
+      jumpChain.unshift(hop)
+      currentID = hop.jumpHostId
+    }
+  }
+  return { host, jumpChain, problem }
 }
 
 export function TunnelDrawer({
   auth,
   hosts,
+  activeTerminalID,
+  activeHostName,
   onClose,
 }: {
   auth: AuthState
   hosts: HostProfile[]
+  activeTerminalID?: string
+  activeHostName?: string
   onClose: () => void
 }) {
   const tunnels = useQuery({ queryKey: ['tunnels'], queryFn: api.tunnels, refetchInterval: 3000 })
+  const sessionPorts = useQuery({
+    queryKey: ['sessionPorts', activeTerminalID],
+    queryFn: ({ signal }) => api.sessionPorts(activeTerminalID!, signal),
+    enabled: !!activeTerminalID,
+    refetchInterval: 8000,
+    retry: false,
+  })
   const queries = useQueryClient()
   const notice = useNotice()
   const [editing, setEditing] = useState<Tunnel | 'new' | null>(null)
   const [launch, setLaunch] = useState<Launch | null>(null)
   const [pending, setPending] = useState<ReadonlySet<string>>(new Set())
+  const [forwardingPort, setForwardingPort] = useState<number | null>(null)
+  const [showSystemPorts, setShowSystemPorts] = useState(false)
   const inflight = useRef(new Set<string>())
   const list = tunnels.data ?? []
   const side = auth.remote ? '服务器' : '本地'
+  const discoveredPorts = (sessionPorts.data?.ports ?? []).filter(
+    (item) => showSystemPorts || item.port !== 22 || !!item.forwardId,
+  )
+  const activeForwards = sessionPorts.data?.forwards ?? []
+
+  async function forwardPort(port: ListeningPort) {
+    if (!activeTerminalID || forwardingPort !== null) return
+    setForwardingPort(port.port)
+    try {
+      const created = await api.createSessionForward(activeTerminalID, port.port)
+      await queries.invalidateQueries({ queryKey: ['sessionPorts', activeTerminalID] })
+      notice(
+        `已转发远端端口 ${port.port} → ${created.listenHost}:${created.listenPort}${
+          created.listenPort !== port.port ? '（原端口已占用，已自动顺延）' : ''
+        }`,
+      )
+    } catch (problem) {
+      notice(messageOf(problem))
+    } finally {
+      setForwardingPort(null)
+    }
+  }
+
+  async function stopForward(forwardID: string, remotePort: number) {
+    if (!activeTerminalID || forwardingPort !== null) return
+    setForwardingPort(remotePort)
+    try {
+      await api.stopSessionForward(activeTerminalID, forwardID)
+      await queries.invalidateQueries({ queryKey: ['sessionPorts', activeTerminalID] })
+    } catch (problem) {
+      notice(messageOf(problem))
+    } finally {
+      setForwardingPort(null)
+    }
+  }
+
+  async function copyURL(url: string) {
+    try {
+      await navigator.clipboard.writeText(url)
+      notice(`已复制 ${url}`)
+    } catch {
+      notice(`地址：${url}`)
+    }
+  }
 
   // The ref blocks a second request from a fast double click before React re-renders.
   async function act(tunnel: Tunnel, action: () => Promise<void>) {
@@ -133,6 +215,124 @@ export function TunnelDrawer({
         {listenLocationNote(auth.remote)}
       </p>
       <div className="transfer-list">
+        {activeTerminalID && (
+          <div className="discovered-section" aria-label="自动发现的远端端口">
+            <div className="discovered-heading">
+              <div className="discovered-heading-left">
+                <strong>当前会话端口 · {activeHostName ?? 'SSH'}</strong>
+                <span className="subtle-badge">{discoveredPorts.length}</span>
+                {activeForwards.length > 0 && (
+                  <span className="config-badge">{activeForwards.length} 已转发</span>
+                )}
+              </div>
+              <div className="discovered-heading-right">
+                <label className="checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={showSystemPorts}
+                    onChange={(event) => setShowSystemPorts(event.target.checked)}
+                  />
+                  显示 22
+                </label>
+                <button
+                  type="button"
+                  className="icon-button"
+                  title="重新探测远端监听端口"
+                  aria-label="重新探测远端监听端口"
+                  onClick={() => void sessionPorts.refetch()}
+                >
+                  <RefreshCw size={13} className={sessionPorts.isFetching ? 'spin' : ''} />
+                </button>
+              </div>
+            </div>
+            {sessionPorts.isPending ? (
+              <div className="discovered-empty">正在探测远端监听端口…</div>
+            ) : sessionPorts.isError ? (
+              <div className="discovered-empty">{messageOf(sessionPorts.error)}</div>
+            ) : !sessionPorts.data?.supported ? (
+              <div className="discovered-empty">
+                {sessionPorts.data?.reason ?? '暂不支持自动探测远端监听端口。'}
+              </div>
+            ) : discoveredPorts.length === 0 ? (
+              <div className="discovered-empty">
+                未发现其他监听端口。启动服务（如 dev server）后点刷新即可一键映射到本地。
+              </div>
+            ) : (
+              <div className="discovered-list">
+                {discoveredPorts.map((item) => {
+                  const localURL = item.localPort ? `http://127.0.0.1:${item.localPort}` : ''
+                  const busyPort = forwardingPort === item.port
+                  return (
+                    <div className="discovered-row" key={item.port}>
+                      <div className="discovered-main">
+                        <span className="discovered-port">:{item.port}</span>
+                        {item.process && <span className="config-badge">{item.process}</span>}
+                        <span className="discovered-meta">
+                          {item.bindAddr}
+                          {item.localOnly ? ' · 仅远端回环' : ''}
+                        </span>
+                        {item.localPort && (
+                          <a
+                            className="discovered-link"
+                            href={localURL}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            {localURL}
+                            <ExternalLink size={11} />
+                          </a>
+                        )}
+                      </div>
+                      <div className="tunnel-actions">
+                        {item.forwardId && item.localPort ? (
+                          <>
+                            <button
+                              type="button"
+                              className="icon-button"
+                              title="复制本地地址"
+                              aria-label={`复制 ${localURL}`}
+                              onClick={() => void copyURL(localURL)}
+                            >
+                              <ClipboardCopy size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="button small secondary"
+                              disabled={busyPort}
+                              onClick={() => void stopForward(item.forwardId!, item.port)}
+                            >
+                              {busyPort ? (
+                                <LoaderCircle size={13} className="spin" />
+                              ) : (
+                                <Square size={13} />
+                              )}
+                              停止
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="button small primary"
+                            disabled={busyPort}
+                            onClick={() => void forwardPort(item)}
+                          >
+                            {busyPort ? (
+                              <LoaderCircle size={13} className="spin" />
+                            ) : (
+                              <Play size={13} />
+                            )}
+                            转发
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        )}
+        {list.length > 0 && <div className="saved-tunnels-heading">已保存的隧道 (-L)</div>}
         {tunnels.isPending ? (
           <div className="transfer-empty" role="status">
             <LoaderCircle size={15} className="spin" />
@@ -152,12 +352,12 @@ export function TunnelDrawer({
           </div>
         ) : (
           list.map((tunnel) => {
-            const { host, jumpHost, problem } = resolveHosts(tunnel, hosts)
+            const { host, jumpChain, problem } = resolveHosts(tunnel, hosts)
             const { status } = tunnel
             const running = status.state === 'running'
             const busy = pending.has(tunnel.id)
             const via = host
-              ? `${host.name}${jumpHost ? `（跳板 ${jumpHost.name}）` : ''}`
+              ? `${host.name}${jumpChain.length > 0 ? `（跳板 ${jumpChain.map((item) => item.name).join(' → ')}）` : ''}`
               : '未知主机'
             const route = `${side} ${endpoint(tunnel.listenHost, tunnel.listenPort)} → 经 ${via} → 目标 ${endpoint(tunnel.targetHost, tunnel.targetPort)}`
             return (
@@ -208,7 +408,7 @@ export function TunnelDrawer({
                       title={problem}
                       aria-label={`启动隧道 ${tunnel.name}`}
                       onClick={() => {
-                        if (host) setLaunch({ tunnel, host, jumpHost })
+                        if (host) setLaunch({ tunnel, host, jumpChain })
                       }}
                     >
                       <Play size={13} />
@@ -251,7 +451,7 @@ export function TunnelDrawer({
         <ConnectionDialog
           auth={auth}
           host={launch.host}
-          jumpHost={launch.jumpHost}
+          jumpChain={launch.jumpChain}
           purpose={{ kind: 'tunnel', tunnelID: launch.tunnel.id, label: launch.tunnel.name }}
           onClose={() => setLaunch(null)}
           onConnected={(result) => started(launch, result)}

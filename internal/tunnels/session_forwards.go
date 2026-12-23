@@ -1,0 +1,375 @@
+package tunnels
+
+import (
+	"context"
+	"io"
+	"net"
+	"sort"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"sshworkbench/internal/connections"
+	"sshworkbench/internal/fault"
+	"sshworkbench/internal/ident"
+)
+
+// SessionForward is an ephemeral local TCP forward (-L) riding on an existing
+// terminal's authenticated SSH connection. Stopping it never closes the
+// terminal; closing the terminal stops the forward automatically.
+type SessionForward struct {
+	ID                string    `json:"id"`
+	TerminalID        string    `json:"terminalId"`
+	RemotePort        int       `json:"remotePort"`
+	ListenHost        string    `json:"listenHost"`
+	ListenPort        int       `json:"listenPort"`
+	ActiveConnections int64     `json:"activeConnections"`
+	TotalConnections  int64     `json:"totalConnections"`
+	BytesSent         int64     `json:"bytesSent"`
+	BytesReceived     int64     `json:"bytesReceived"`
+	StartedAt         time.Time `json:"startedAt"`
+}
+
+// SessionPorts combines discovered remote listening ports with currently
+// active session-scoped forwards.
+type SessionPorts struct {
+	Supported bool             `json:"supported"`
+	Reason    string           `json:"reason,omitempty"`
+	Ports     []ListeningPort  `json:"ports"`
+	Forwards  []SessionForward `json:"forwards"`
+}
+
+// TargetLookup fetches an existing terminal's authenticated target without an
+// Interaction (matching files.Service).
+type TargetLookup interface {
+	Target(owner, sessionID string) (connections.Target, error)
+}
+
+// SessionPortAdapter runs read-only port discovery and opens non-owning
+// forwarders over a terminal's shared SSH transport.
+type SessionPortAdapter interface {
+	DiscoverPorts(ctx context.Context, target connections.Target) ([]ListeningPort, bool, error)
+	OpenSharedForwarder(target connections.Target) (Forwarder, error)
+}
+
+type sessionForwardRuntime struct {
+	owner      string
+	terminalID string
+	id         string
+	remotePort int
+	listenHost string
+	listenPort int
+	listener   net.Listener
+	forwarder  Forwarder
+	cancel     context.CancelFunc
+	started    time.Time
+	active     atomic.Int64
+	total      atomic.Int64
+	sent       atomic.Int64
+	received   atomic.Int64
+	stopOnce   sync.Once
+}
+
+func (r *sessionForwardRuntime) snapshot() SessionForward {
+	return SessionForward{
+		ID:                r.id,
+		TerminalID:        r.terminalID,
+		RemotePort:        r.remotePort,
+		ListenHost:        r.listenHost,
+		ListenPort:        r.listenPort,
+		ActiveConnections: r.active.Load(),
+		TotalConnections:  r.total.Load(),
+		BytesSent:         r.sent.Load(),
+		BytesReceived:     r.received.Load(),
+		StartedAt:         r.started,
+	}
+}
+
+// SessionForwards owns VS Code-style one-click local forwards attached to live
+// SSH terminals.
+type SessionForwards struct {
+	mu       sync.Mutex
+	ctx      context.Context
+	targets  TargetLookup
+	adapter  SessionPortAdapter
+	runtimes map[string]*sessionForwardRuntime
+	closed   bool
+}
+
+func NewSessionForwards(ctx context.Context, targets TargetLookup, adapter SessionPortAdapter) *SessionForwards {
+	return &SessionForwards{
+		ctx:      ctx,
+		targets:  targets,
+		adapter:  adapter,
+		runtimes: make(map[string]*sessionForwardRuntime),
+	}
+}
+
+func (sf *SessionForwards) Discover(ctx context.Context, owner, terminalID string) (SessionPorts, error) {
+	target, err := sf.targets.Target(owner, terminalID)
+	if err != nil {
+		return SessionPorts{}, err
+	}
+	if target.Local || target.Shared == nil {
+		return SessionPorts{
+			Supported: false,
+			Reason:    "本地终端无需远端端口发现。",
+			Ports:     []ListeningPort{},
+			Forwards:  sf.listLockedCopy(owner, terminalID),
+		}, nil
+	}
+	ports, supported, err := sf.adapter.DiscoverPorts(ctx, target)
+	if err != nil {
+		return SessionPorts{
+			Supported: false,
+			Reason:    fault.As(err).Message,
+			Ports:     []ListeningPort{},
+			Forwards:  sf.listLockedCopy(owner, terminalID),
+		}, nil
+	}
+	forwards := sf.listLockedCopy(owner, terminalID)
+	byRemote := make(map[int]SessionForward, len(forwards))
+	for _, f := range forwards {
+		byRemote[f.RemotePort] = f
+	}
+	if !supported {
+		return SessionPorts{
+			Supported: false,
+			Reason:    "远端系统缺少 ss、/proc/net/tcp 或 lsof，暂不支持自动发现端口；仍可手动添加 -L 隧道。",
+			Ports:     []ListeningPort{},
+			Forwards:  forwards,
+		}, nil
+	}
+	for i := range ports {
+		if f, ok := byRemote[ports[i].Port]; ok {
+			ports[i].ForwardID = f.ID
+			ports[i].LocalPort = f.ListenPort
+		}
+	}
+	return SessionPorts{
+		Supported: true,
+		Ports:     ports,
+		Forwards:  forwards,
+	}, nil
+}
+
+func (sf *SessionForwards) listLockedCopy(owner, terminalID string) []SessionForward {
+	sf.mu.Lock()
+	defer sf.mu.Unlock()
+	result := make([]SessionForward, 0)
+	for _, r := range sf.runtimes {
+		if r.owner == owner && r.terminalID == terminalID {
+			result = append(result, r.snapshot())
+		}
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].RemotePort < result[j].RemotePort })
+	return result
+}
+
+func (sf *SessionForwards) Start(ctx context.Context, owner, terminalID string, remotePort, requestedLocalPort int) (SessionForward, error) {
+	if remotePort < 1 || remotePort > 65535 {
+		return SessionForward{}, fault.New(400, "invalid_tunnel_port", "远端端口范围为 1–65535。")
+	}
+	if requestedLocalPort < 0 || requestedLocalPort > 65535 {
+		return SessionForward{}, fault.New(400, "invalid_tunnel_port", "本地端口范围为 1–65535。")
+	}
+	target, err := sf.targets.Target(owner, terminalID)
+	if err != nil {
+		return SessionForward{}, err
+	}
+	if target.Local || target.Shared == nil {
+		return SessionForward{}, fault.New(400, "forward_unsupported", "本地终端不支持端口转发。")
+	}
+	sf.mu.Lock()
+	if sf.closed {
+		sf.mu.Unlock()
+		return SessionForward{}, fault.New(409, "service_closed", "服务正在退出。")
+	}
+	for _, existing := range sf.runtimes {
+		if existing.owner == owner && existing.terminalID == terminalID && existing.remotePort == remotePort {
+			view := existing.snapshot()
+			sf.mu.Unlock()
+			return view, nil
+		}
+	}
+	sf.mu.Unlock()
+
+	forwarder, err := sf.adapter.OpenSharedForwarder(target)
+	if err != nil {
+		return SessionForward{}, err
+	}
+	listener, listenPort, err := listenLocalWithFallback(remotePort, requestedLocalPort)
+	if err != nil {
+		_ = forwarder.Close()
+		return SessionForward{}, err
+	}
+	runtimeCtx, cancel := context.WithCancel(sf.ctx)
+	runtime := &sessionForwardRuntime{
+		owner:      owner,
+		terminalID: terminalID,
+		id:         ident.New(),
+		remotePort: remotePort,
+		listenHost: "127.0.0.1",
+		listenPort: listenPort,
+		listener:   listener,
+		forwarder:  forwarder,
+		cancel:     cancel,
+		started:    time.Now().UTC(),
+	}
+	sf.mu.Lock()
+	if sf.closed || ctx.Err() != nil {
+		sf.mu.Unlock()
+		cancel()
+		_ = listener.Close()
+		_ = forwarder.Close()
+		return SessionForward{}, fault.New(409, "service_closed", "服务正在退出。")
+	}
+	for _, existing := range sf.runtimes {
+		if existing.owner == owner && existing.terminalID == terminalID && existing.remotePort == remotePort {
+			view := existing.snapshot()
+			sf.mu.Unlock()
+			cancel()
+			_ = listener.Close()
+			_ = forwarder.Close()
+			return view, nil
+		}
+	}
+	sf.runtimes[runtime.id] = runtime
+	sf.mu.Unlock()
+
+	remoteAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(remotePort))
+	go sf.accept(runtimeCtx, runtime, remoteAddr)
+	go func() {
+		select {
+		case <-forwarder.Done():
+			sf.stopRuntime(runtime)
+		case <-runtimeCtx.Done():
+		}
+	}()
+	return runtime.snapshot(), nil
+}
+
+func listenLocalWithFallback(remotePort, requestedLocalPort int) (net.Listener, int, error) {
+	if requestedLocalPort > 0 {
+		listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(requestedLocalPort)))
+		if err != nil {
+			if isAddrInUse(err) {
+				return nil, 0, fault.New(409, "port_in_use", "本机端口 "+strconv.Itoa(requestedLocalPort)+" 已被占用。")
+			}
+			return nil, 0, fault.New(502, "listen_failed", "无法监听本机端口。")
+		}
+		return listener, listener.Addr().(*net.TCPAddr).Port, nil
+	}
+	// VS Code style: prefer matching remotePort when free, otherwise allocate
+	// an ephemeral loopback port automatically.
+	listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(remotePort)))
+	if err != nil {
+		listener, err = net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return nil, 0, fault.New(502, "listen_failed", "无法分配本地转发端口。")
+		}
+	}
+	return listener, listener.Addr().(*net.TCPAddr).Port, nil
+}
+
+func (sf *SessionForwards) accept(ctx context.Context, r *sessionForwardRuntime, remoteAddr string) {
+	for {
+		conn, err := r.listener.Accept()
+		if err != nil {
+			if ctx.Err() == nil {
+				sf.stopRuntime(r)
+			}
+			return
+		}
+		if r.active.Load() >= connectionLimit {
+			_ = conn.Close()
+			continue
+		}
+		r.active.Add(1)
+		r.total.Add(1)
+		go func() {
+			defer r.active.Add(-1)
+			defer conn.Close()
+			dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			remote, err := r.forwarder.DialContext(dialCtx, "tcp", remoteAddr)
+			cancel()
+			if err != nil {
+				return
+			}
+			defer remote.Close()
+			stop := context.AfterFunc(ctx, func() {
+				_ = conn.Close()
+				_ = remote.Close()
+			})
+			defer stop()
+			var wg sync.WaitGroup
+			wg.Add(2)
+			pipe := func(dst, src net.Conn, counter *atomic.Int64) {
+				defer wg.Done()
+				n, _ := io.Copy(dst, src)
+				counter.Add(n)
+				if hc, ok := dst.(interface{ CloseWrite() error }); ok {
+					_ = hc.CloseWrite()
+				} else {
+					_ = dst.Close()
+				}
+			}
+			go pipe(remote, conn, &r.sent)
+			go pipe(conn, remote, &r.received)
+			wg.Wait()
+		}()
+	}
+}
+
+func (sf *SessionForwards) stopRuntime(r *sessionForwardRuntime) {
+	r.stopOnce.Do(func() {
+		sf.mu.Lock()
+		if sf.runtimes[r.id] == r {
+			delete(sf.runtimes, r.id)
+		}
+		sf.mu.Unlock()
+		r.cancel()
+		_ = r.listener.Close()
+		_ = r.forwarder.Close()
+	})
+}
+
+func (sf *SessionForwards) Stop(owner, terminalID, forwardID string) error {
+	sf.mu.Lock()
+	r := sf.runtimes[forwardID]
+	if r == nil || r.owner != owner || r.terminalID != terminalID {
+		sf.mu.Unlock()
+		return fault.New(404, "forward_not_found", "转发不存在或已停止。")
+	}
+	sf.mu.Unlock()
+	sf.stopRuntime(r)
+	return nil
+}
+
+func (sf *SessionForwards) CloseOwner(owner string) {
+	sf.mu.Lock()
+	var owned []*sessionForwardRuntime
+	for _, r := range sf.runtimes {
+		if r.owner == owner {
+			owned = append(owned, r)
+		}
+	}
+	sf.mu.Unlock()
+	for _, r := range owned {
+		sf.stopRuntime(r)
+	}
+}
+
+func (sf *SessionForwards) Close() {
+	sf.mu.Lock()
+	sf.closed = true
+	all := make([]*sessionForwardRuntime, 0, len(sf.runtimes))
+	for _, r := range sf.runtimes {
+		all = append(all, r)
+	}
+	sf.mu.Unlock()
+	for _, r := range all {
+		sf.stopRuntime(r)
+	}
+}

@@ -347,6 +347,18 @@ func TestDirectOpenAndSSHConfigAutoConnect(test *testing.T) {
 	if resp.StatusCode != 200 {
 		test.Fatalf("direct-open localhost Host rejected: %d", resp.StatusCode)
 	}
+	for _, badOrigin := range []string{"https://evil.example", "null"} {
+		badReq, _ := http.NewRequest("GET", fixture.server.URL+"/api/v1/hosts", nil)
+		badReq.Header.Set("Origin", badOrigin)
+		badResp, err := fixture.client.Do(badReq)
+		if err != nil {
+			test.Fatal(err)
+		}
+		badResp.Body.Close()
+		if badResp.StatusCode != 403 {
+			test.Fatalf("direct-open cross-origin %q not rejected: %d", badOrigin, badResp.StatusCode)
+		}
+	}
 
 	// Write ~/.ssh/config + default ~/.ssh/id_ed25519 inside the isolated test HOME.
 	home := os.Getenv("HOME")
@@ -382,6 +394,16 @@ func TestDirectOpenAndSSHConfigAutoConnect(test *testing.T) {
 		fixture.call("GET", "/api/v1/terminals/"+localTerm.ID+"/files?path=.", nil, 400)
 		wsCtx, wsCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer wsCancel()
+		badWSURL := "ws" + strings.TrimPrefix(fixture.server.URL, "http") + "/ws/terminals/" + localTerm.ID + "?offset=0"
+		if badConn, badWSResp, wsErr := websocket.Dial(wsCtx, badWSURL, &websocket.DialOptions{HTTPClient: fixture.client, HTTPHeader: http.Header{"Origin": {"https://evil.example"}}}); wsErr == nil {
+			badConn.CloseNow()
+			test.Fatal("direct-open cross-origin WebSocket was allowed")
+		} else if badWSResp != nil {
+			badWSResp.Body.Close()
+			if badWSResp.StatusCode != 403 {
+				test.Fatalf("direct-open cross-origin WebSocket wanted 403, got %d", badWSResp.StatusCode)
+			}
+		}
 		var cursor uint64
 		ws := fixture.connectSocket(wsCtx, localTerm.ID, cursor)
 		if err := ws.Write(wsCtx, websocket.MessageBinary, append([]byte{2}, []byte("echo local-ws-ok\r")...)); err != nil {

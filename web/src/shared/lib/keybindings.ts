@@ -3,10 +3,12 @@ import { matchKeybindingPress, parseKeybinding } from 'tinykeys'
 export type ActionID =
   | 'hosts.search'
   | 'connect.quick'
+  | 'palette.open'
   | 'tab.next'
   | 'tab.previous'
   | 'tab.close'
   | 'pane.next'
+  | 'pane.zoom'
   | 'layout.single'
   | 'layout.columns'
   | 'layout.rows'
@@ -19,6 +21,7 @@ export type ActionID =
   | 'broadcast.open'
   | 'font.larger'
   | 'font.smaller'
+  | 'input.passthrough'
 
 export interface Action {
   id: ActionID
@@ -34,10 +37,12 @@ export interface Action {
 export const actions: Action[] = [
   { id: 'hosts.search', label: '搜索主机', defaultKeys: 'Alt+Shift+KeyK' },
   { id: 'connect.quick', label: '新建主机连接', defaultKeys: 'Alt+Shift+KeyN' },
+  { id: 'palette.open', label: '命令面板', defaultKeys: 'Alt+Shift+Space' },
   { id: 'tab.next', label: '下一个标签', defaultKeys: 'Alt+Shift+ArrowRight' },
   { id: 'tab.previous', label: '上一个标签', defaultKeys: 'Alt+Shift+ArrowLeft' },
   { id: 'tab.close', label: '关闭当前标签', defaultKeys: 'Alt+Shift+KeyW' },
   { id: 'pane.next', label: '切换到下一个分屏', defaultKeys: 'Alt+Shift+KeyO' },
+  { id: 'pane.zoom', label: '放大/还原当前分屏', defaultKeys: 'Alt+Shift+KeyZ' },
   { id: 'layout.single', label: '单屏', defaultKeys: 'Alt+Shift+Digit1' },
   { id: 'layout.columns', label: '左右分屏', defaultKeys: 'Alt+Shift+Digit2' },
   { id: 'layout.rows', label: '上下分屏', defaultKeys: 'Alt+Shift+Digit3' },
@@ -50,6 +55,7 @@ export const actions: Action[] = [
   { id: 'broadcast.open', label: '多主机广播', defaultKeys: 'Alt+Shift+KeyB' },
   { id: 'font.larger', label: '增大字号', defaultKeys: 'Alt+Shift+Equal' },
   { id: 'font.smaller', label: '减小字号', defaultKeys: 'Alt+Shift+Minus' },
+  { id: 'input.passthrough', label: '按键直通模式（锁定/解锁工作台快捷键）', defaultKeys: 'Alt+Shift+KeyG' },
 ]
 
 export const keyPattern = /^(\$mod\+|Control\+|Meta\+|Alt\+|Shift\+){1,3}[A-Za-z0-9]{1,12}$/
@@ -103,6 +109,7 @@ export function describe(keys: string): string {
         .replace('ArrowDown', '↓')
         .replace('Equal', '=')
         .replace('Minus', '-')
+        .replace('Space', 'Space')
     })
     .join(isApple ? '' : '+')
 }

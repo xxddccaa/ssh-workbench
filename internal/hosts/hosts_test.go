@@ -45,39 +45,67 @@ func TestIdentityFileValidation(test *testing.T) {
 	}
 }
 
-func TestJumpHostsAreSingleLevelAndProtected(test *testing.T) {
+func TestJumpHostsAllowMultiHopUpToLimitAndPreventCycles(test *testing.T) {
 	ctx := context.Background()
 	service := New(memoryRepository{})
 	base := Profile{Hostname: "example.test", Username: "ops", AuthMode: AuthKeyboardInteractive}
-	jump, err := service.Save(ctx, "", withName(base, "jump"))
+	hop1, err := service.Save(ctx, "", withName(base, "hop1"))
+	if err != nil {
+		test.Fatal(err)
+	}
+	hop2 := withName(base, "hop2")
+	hop2.JumpHostID = hop1.ID
+	saved2, err := service.Save(ctx, "", hop2)
+	if err != nil {
+		test.Fatal(err)
+	}
+	hop3 := withName(base, "hop3")
+	hop3.JumpHostID = saved2.ID
+	saved3, err := service.Save(ctx, "", hop3)
+	if err != nil {
+		test.Fatal(err)
+	}
+	hop4 := withName(base, "hop4")
+	hop4.JumpHostID = saved3.ID
+	saved4, err := service.Save(ctx, "", hop4)
 	if err != nil {
 		test.Fatal(err)
 	}
 	target := withName(base, "target")
-	target.JumpHostID = jump.ID
-	saved, err := service.Save(ctx, "", target)
+	target.JumpHostID = saved4.ID
+	savedTarget, err := service.Save(ctx, "", target)
 	if err != nil {
 		test.Fatal(err)
 	}
-	nested := withName(base, "nested")
-	nested.JumpHostID = saved.ID
-	if _, err := service.Save(ctx, "", nested); fault.As(err).Code != "nested_jump_host" {
-		test.Fatalf("nested jump accepted: %v", err)
+	tooDeep := withName(base, "too-deep")
+	tooDeep.JumpHostID = savedTarget.ID
+	if _, err := service.Save(ctx, "", tooDeep); fault.As(err).Code != "jump_depth_exceeded" {
+		test.Fatalf("expected jump_depth_exceeded for 5 hops, got %v", err)
 	}
-	jump.JumpHostID = saved.ID
-	if _, err := service.Save(ctx, jump.ID, jump); err == nil {
-		test.Fatal("jump host got its own jump while in use")
+	// Editing root bastion to point at leaf must fail with cycle.
+	hop1.JumpHostID = savedTarget.ID
+	if _, err := service.Save(ctx, hop1.ID, hop1); fault.As(err).Code != "jump_cycle" {
+		test.Fatalf("expected jump_cycle, got %v", err)
 	}
-	self := saved
-	self.JumpHostID = saved.ID
-	if _, err := service.Save(ctx, saved.ID, self); fault.As(err).Code != "invalid_jump_host" {
+	// Editing root bastion to add an unrelated hop would push target to 5 hops.
+	extra, err := service.Save(ctx, "", withName(base, "extra"))
+	if err != nil {
+		test.Fatal(err)
+	}
+	hop1.JumpHostID = extra.ID
+	if _, err := service.Save(ctx, hop1.ID, hop1); fault.As(err).Code != "jump_depth_exceeded" {
+		test.Fatalf("expected jump_depth_exceeded when shifting chain depth, got %v", err)
+	}
+	self := saved2
+	self.JumpHostID = saved2.ID
+	if _, err := service.Save(ctx, saved2.ID, self); fault.As(err).Code != "invalid_jump_host" {
 		test.Fatal("self jump accepted")
 	}
-	if err := service.Delete(ctx, jump.ID); fault.As(err).Code != "host_in_use" {
+	if err := service.Delete(ctx, hop1.ID); fault.As(err).Code != "host_in_use" {
 		test.Fatal("deleted a jump host in use")
 	}
-	service.MarkUsed(ctx, saved.ID)
-	if refreshed, _ := service.Get(ctx, saved.ID); refreshed.LastUsedAt == nil {
+	service.MarkUsed(ctx, savedTarget.ID)
+	if refreshed, _ := service.Get(ctx, savedTarget.ID); refreshed.LastUsedAt == nil {
 		test.Fatal("last use not recorded")
 	}
 }

@@ -125,9 +125,40 @@ export function KeybindingsSection({
         点击“修改”后按下新的组合键，Esc 取消。设置保存在工作区。
       </SettingsHeading>
       <p className="form-hint">
-        浏览器会保留部分快捷键（如
-        Ctrl/⌘+W、⌘+T），网页无法拦截，也无法在这里录制；输入法组字期间快捷键不会触发。
+        在 Chrome/Edge 中可将本页面「安装为应用（PWA 独立窗口）」，或在安全上下文进入全屏键盘锁以释放部分标签页快捷键。输入法组字期间快捷键不会触发。
       </p>
+      <div className="settings-field">
+        <div>
+          <strong>启动时默认进入直通模式</strong>
+          <span>类似 Zellij 的 unlock-first：启动后将非退出键全部交给终端内程序（如 agy / Vim / Zellij）。</span>
+        </div>
+        <label className="checkbox-label">
+          <input
+            type="checkbox"
+            checked={!!preferences.passthroughDefault}
+            onChange={(event) =>
+              onPreferences({ ...preferences, passthroughDefault: event.target.checked })
+            }
+          />
+          默认直通
+        </label>
+      </div>
+      <div className="settings-field">
+        <div>
+          <strong>macOS 将 Option 键作为 Meta (Alt)</strong>
+          <span>用于向终端发送 Alt+组合键；若希望 Option 键仅输入特殊字符或避免冲突，可关闭此项。</span>
+        </div>
+        <label className="checkbox-label">
+          <input
+            type="checkbox"
+            checked={preferences.macOptionIsMeta !== false}
+            onChange={(event) =>
+              onPreferences({ ...preferences, macOptionIsMeta: event.target.checked })
+            }
+          />
+          启用 Meta
+        </label>
+      </div>
       <div className="settings-keys-toolbar">
         <button
           type="button"

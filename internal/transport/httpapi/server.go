@@ -52,8 +52,9 @@ type Services struct {
 	Launch      *launch.Service
 	Vault       *vault.Vault
 	Credentials *credentials.Service
-	Tunnels     *tunnels.Service
-	Snippets    *snippets.Service
+	Tunnels         *tunnels.Service
+	SessionForwards *tunnels.SessionForwards
+	Snippets        *snippets.Service
 	Workspaces  *workspaces.Service
 	Imports     *imports.Service
 	Documents   *localdocs.Service
@@ -107,11 +108,15 @@ func New(config Config, services Services, assets fs.FS) (http.Handler, error) {
 	protected("GET /api/v1/terminals", server.listTerminals)
 	protected("DELETE /api/v1/terminals/{terminalID}", server.closeTerminal)
 	protected("GET /api/v1/terminals/{terminalID}/files", server.listFiles)
+	protected("GET /api/v1/terminals/{terminalID}/peek", server.peekPath)
 	protected("POST /api/v1/terminals/{terminalID}/files", server.mutateFile)
 	protected("GET /api/v1/terminals/{terminalID}/usage", server.treeUsage)
 	protected("POST /api/v1/terminals/{terminalID}/upload", server.upload)
 	protected("GET /api/v1/terminals/{terminalID}/download", server.download)
 	protected("GET /api/v1/terminals/{terminalID}/archive", server.archive)
+	protected("GET /api/v1/terminals/{terminalID}/ports", server.listSessionPorts)
+	protected("POST /api/v1/terminals/{terminalID}/forwards", server.createSessionForward)
+	protected("DELETE /api/v1/terminals/{terminalID}/forwards/{forwardID}", server.stopSessionForward)
 	protected("GET /api/v1/terminals/{terminalID}/document", server.readDocument)
 	protected("PUT /api/v1/terminals/{terminalID}/document", server.saveDocument)
 	protected("GET /api/v1/vault", server.vaultStatus)
@@ -179,9 +184,23 @@ func (server *Server) boundary(next http.Handler) http.Handler {
 				writeError(response, fault.New(403, "https_required", "远程访问必须使用 HTTPS。"))
 				return
 			}
+		} else if origin := request.Header.Get("Origin"); origin != "" && !server.origins[origin] && !sameHostOrigin(origin, request.Host) {
+			writeError(response, fault.New(403, "invalid_origin", "已拒绝来自其他网页的请求。"))
+			return
 		}
 		next.ServeHTTP(response, request)
 	})
+}
+
+func sameHostOrigin(rawOrigin, requestHost string) bool {
+	parsed, err := url.Parse(rawOrigin)
+	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return false
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return false
+	}
+	return strings.EqualFold(parsed.Host, requestHost)
 }
 
 func (server *Server) protect(next http.Handler) http.Handler {
@@ -330,6 +349,9 @@ func (server *Server) static(response http.ResponseWriter, request *http.Request
 	}
 	if strings.HasPrefix(filename, "assets/") {
 		response.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	}
+	if strings.HasSuffix(filename, ".webmanifest") {
+		response.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
 	}
 	http.FileServerFS(server.assets).ServeHTTP(response, clone)
 }

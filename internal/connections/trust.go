@@ -41,6 +41,9 @@ type Target struct {
 	Host        hosts.Profile
 	Credentials Credentials
 	Jump        *Hop
+	// Jumps holds multi-hop jump endpoints in dial order (outermost first).
+	// When non-empty it supersedes Jump.
+	Jumps []Hop
 	// Local indicates a local OS shell session rather than an SSH target.
 	Local bool
 	// Interaction is set only while a user is present in a connection
@@ -51,6 +54,11 @@ type Target struct {
 }
 
 func (target Target) Hops() []Hop {
+	if len(target.Jumps) > 0 {
+		hops := make([]Hop, 0, len(target.Jumps)+1)
+		hops = append(hops, target.Jumps...)
+		return append(hops, Hop{Host: target.Host, Credentials: target.Credentials})
+	}
 	hops := make([]Hop, 0, 2)
 	if target.Jump != nil {
 		hops = append(hops, *target.Jump)

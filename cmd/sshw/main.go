@@ -22,6 +22,7 @@ import (
 	"sshworkbench/internal/bootstrap"
 	"sshworkbench/internal/control"
 	"sshworkbench/internal/logging"
+	"sshworkbench/internal/terminals"
 )
 
 var version = "0.4.1"
@@ -77,6 +78,9 @@ func run(arguments []string) error {
 	flags.StringVar(&config.TLSKey, "tls-key", "", "TLS private key PEM")
 	flags.BoolVar(&config.AllowAgent, "allow-agent", false, "explicitly allow server-side SSH agent in remote mode")
 	flags.BoolVar(&config.DisableLocalSSH, "no-local-ssh", false, "disable reading ~/.ssh/config, ~/.ssh keys, and SSH agent")
+	flags.IntVar(&config.MaxTerminals, "max-terminals", terminals.DefaultMaxSessions, "maximum concurrent terminals (0 for unlimited)")
+	flags.DurationVar(&config.SessionTTL, "session-ttl", 0, "idle detach retention duration before closing terminals (0 keeps them alive until closed)")
+	flags.IntVar(&config.VTScrollback, "vt-scrollback", terminals.DefaultVTScrollback, "scrollback lines retained per backend VT screen (older lines evicted silently)")
 	flags.BoolVar(&noBrowser, "no-browser", false, "do not open the browser")
 	flags.BoolVar(&foreground, "foreground", false, "run server in the foreground instead of detaching")
 	if err := flags.Parse(arguments); err != nil {

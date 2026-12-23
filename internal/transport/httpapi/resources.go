@@ -76,6 +76,24 @@ func (server *Server) listFiles(response http.ResponseWriter, request *http.Requ
 	writeJSON(response, 200, listing)
 }
 
+func (server *Server) peekPath(response http.ResponseWriter, request *http.Request) {
+	query := request.URL.Query()
+	result, err := server.Files.Peek(
+		request.Context(),
+		owner(request),
+		request.PathValue("terminalID"),
+		query.Get("path"),
+		query.Get("base"),
+		query.Get("alt"),
+		server.config.LocalFiles,
+	)
+	if err != nil {
+		writeError(response, err)
+		return
+	}
+	writeJSON(response, 200, result)
+}
+
 func (server *Server) mutateFile(response http.ResponseWriter, request *http.Request) {
 	var input contract.Mutation
 	if !decode(response, request, &input, 16*1024) {
@@ -183,4 +201,46 @@ func (server *Server) archive(response http.ResponseWriter, request *http.Reques
 		return writer
 	})
 	server.finishAttachment(response, writer, err)
+}
+
+func (server *Server) listSessionPorts(response http.ResponseWriter, request *http.Request) {
+	if server.SessionForwards == nil {
+		writeError(response, fault.New(503, "port_discovery_unavailable", "端口探测服务不可用。"))
+		return
+	}
+	result, err := server.SessionForwards.Discover(request.Context(), owner(request), request.PathValue("terminalID"))
+	if err != nil {
+		writeError(response, err)
+		return
+	}
+	writeJSON(response, 200, result)
+}
+
+func (server *Server) createSessionForward(response http.ResponseWriter, request *http.Request) {
+	if server.SessionForwards == nil {
+		writeError(response, fault.New(503, "port_discovery_unavailable", "端口转发服务不可用。"))
+		return
+	}
+	var input contract.ForwardRequest
+	if !decode(response, request, &input, 4096) {
+		return
+	}
+	forward, err := server.SessionForwards.Start(request.Context(), owner(request), request.PathValue("terminalID"), input.RemotePort, valueOf(input.LocalPort))
+	if err != nil {
+		writeError(response, err)
+		return
+	}
+	writeJSON(response, 201, forward)
+}
+
+func (server *Server) stopSessionForward(response http.ResponseWriter, request *http.Request) {
+	if server.SessionForwards == nil {
+		writeError(response, fault.New(503, "port_discovery_unavailable", "端口转发服务不可用。"))
+		return
+	}
+	if err := server.SessionForwards.Stop(owner(request), request.PathValue("terminalID"), request.PathValue("forwardID")); err != nil {
+		writeError(response, err)
+		return
+	}
+	response.WriteHeader(204)
 }

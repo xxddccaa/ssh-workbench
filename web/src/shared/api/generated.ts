@@ -389,6 +389,83 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/terminals/{terminalID}/forwards": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                terminalID: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["createSessionForward"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/terminals/{terminalID}/forwards/{forwardID}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                forwardID: string;
+                terminalID: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["stopSessionForward"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/terminals/{terminalID}/peek": {
+        parameters: {
+            query: {
+                alt?: string;
+                base?: string;
+                path: string;
+            };
+            header?: never;
+            path: {
+                terminalID: string;
+            };
+            cookie?: never;
+        };
+        get: operations["peekPath"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/terminals/{terminalID}/ports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                terminalID: string;
+            };
+            cookie?: never;
+        };
+        get: operations["listSessionPorts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/terminals/{terminalID}/upload": {
         parameters: {
             query?: never;
@@ -594,6 +671,9 @@ export interface components {
         AttemptRequest: {
             cols?: number;
             credentials: components["schemas"]["Credentials"];
+            hopCredentials?: {
+                [key: string]: components["schemas"]["Credentials"];
+            };
             hostId?: string;
             jumpCredentials?: components["schemas"]["Credentials"];
             purpose: "terminal" | "tunnel";
@@ -663,6 +743,10 @@ export interface components {
             entries: components["schemas"]["FileEntry"][];
             path: string;
         };
+        ForwardRequest: {
+            localPort?: number;
+            remotePort: number;
+        };
         HostInput: {
             authMode: "auto" | "password" | "key" | "agent" | "keyboard-interactive";
             color: "teal" | "blue" | "amber" | "rose";
@@ -712,6 +796,7 @@ export interface components {
             identityFiles?: string[];
             importable: boolean;
             jump?: components["schemas"]["ImportJump"];
+            jumps?: components["schemas"]["ImportJump"][];
             port: number;
             proxyCommand?: string;
             useAgent: boolean;
@@ -750,6 +835,14 @@ export interface components {
             tunnel?: components["schemas"]["Tunnel"];
             warning?: string;
         };
+        ListeningPort: {
+            bindAddr: string;
+            forwardId?: string;
+            localOnly: boolean;
+            localPort?: number;
+            port: number;
+            process?: string;
+        };
         LocalDocument: {
             bom: boolean;
             content: string;
@@ -769,6 +862,20 @@ export interface components {
             operation: "mkdir" | "rename" | "delete" | "chmod";
             path: string;
             recursive?: boolean;
+        };
+        PathPeek: {
+            content?: string;
+            entries?: components["schemas"]["FileEntry"][];
+            kind: "file" | "directory";
+            lineEnding?: "lf" | "crlf" | "mixed";
+            local: boolean;
+            mode: string;
+            modifiedAt: string;
+            name: string;
+            path: string;
+            reason?: string;
+            size: number;
+            truncated?: boolean;
         };
         Prompt: {
             address?: string;
@@ -796,6 +903,24 @@ export interface components {
             proxyCommand?: string;
             username?: string;
         };
+        SessionForward: {
+            activeConnections: number;
+            bytesReceived: number;
+            bytesSent: number;
+            id: string;
+            listenHost: string;
+            listenPort: number;
+            remotePort: number;
+            startedAt: string;
+            terminalId: string;
+            totalConnections: number;
+        };
+        SessionPorts: {
+            forwards: components["schemas"]["SessionForward"][];
+            ports: components["schemas"]["ListeningPort"][];
+            reason?: string;
+            supported: boolean;
+        };
         Snippet: {
             command: string;
             createdAt: string;
@@ -818,6 +943,7 @@ export interface components {
             identityFiles?: string[];
             importable: boolean;
             jump?: components["schemas"]["ImportJump"];
+            jumps?: components["schemas"]["ImportJump"][];
             port: number;
             proxyCommand?: string;
             useAgent: boolean;
@@ -828,12 +954,17 @@ export interface components {
             hosts: components["schemas"]["SSHConfigHost"][];
         };
         TerminalInfo: {
+            attached?: boolean;
+            cols?: number;
             createdAt: string;
             exitCode?: number;
             exitSignal?: string;
+            expiresAt?: string;
             hostId: string;
             id: string;
             name: string;
+            resumable?: boolean;
+            rows?: number;
             status: "running" | "closed" | "exited" | "disconnected";
         };
         TreeUsage: {
@@ -903,6 +1034,8 @@ export interface components {
                 keybindings: {
                     [key: string]: string;
                 };
+                macOptionIsMeta?: boolean;
+                passthroughDefault?: boolean;
                 scrollback: number;
             };
             updatedAt?: string;
@@ -1683,6 +1816,105 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            default: components["responses"]["Failure"];
+        };
+    };
+    createSessionForward: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": components["parameters"]["CSRF"];
+            };
+            path: {
+                terminalID: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ForwardRequest"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionForward"];
+                };
+            };
+            default: components["responses"]["Failure"];
+        };
+    };
+    stopSessionForward: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": components["parameters"]["CSRF"];
+            };
+            path: {
+                forwardID: string;
+                terminalID: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            default: components["responses"]["Failure"];
+        };
+    };
+    peekPath: {
+        parameters: {
+            query: {
+                alt?: string;
+                base?: string;
+                path: string;
+            };
+            header?: never;
+            path: {
+                terminalID: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PathPeek"];
+                };
+            };
+            default: components["responses"]["Failure"];
+        };
+    };
+    listSessionPorts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                terminalID: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionPorts"];
+                };
             };
             default: components["responses"]["Failure"];
         };

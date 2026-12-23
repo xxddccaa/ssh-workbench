@@ -19,6 +19,8 @@ const (
 	AuthKey                 = "key"
 	AuthAgent               = "agent"
 	AuthKeyboardInteractive = "keyboard-interactive"
+
+	MaxJumpHops = 4
 )
 
 type Profile struct {
@@ -143,19 +145,65 @@ func (service *Service) validateJump(ctx context.Context, profile Profile) error
 	if profile.JumpHostID == profile.ID {
 		return fault.New(400, "invalid_jump_host", "跳板机不能是主机自身。")
 	}
-	jump, err := service.Get(ctx, profile.JumpHostID)
-	if err != nil {
-		return fault.New(400, "invalid_jump_host", "所选跳板机不存在。")
-	}
-	if jump.JumpHostID != "" {
-		return fault.New(400, "nested_jump_host", "当前只支持单级跳板：所选跳板机本身不能再经过其他跳板。")
-	}
-	dependents, err := service.jumpDependents(ctx, profile.ID)
+	profiles, err := service.repository.ListHosts(ctx)
 	if err != nil {
 		return err
 	}
-	if dependents > 0 {
-		return fault.New(400, "nested_jump_host", "此主机已被其他主机用作跳板，不能再为它设置跳板。")
+	byID := make(map[string]Profile, len(profiles))
+	children := make(map[string][]string, len(profiles))
+	for _, candidate := range profiles {
+		byID[candidate.ID] = candidate
+		if candidate.ID != profile.ID && candidate.JumpHostID != "" {
+			children[candidate.JumpHostID] = append(children[candidate.JumpHostID], candidate.ID)
+		}
+	}
+	if _, exists := byID[profile.JumpHostID]; !exists {
+		return fault.New(400, "invalid_jump_host", "所选跳板机不存在。")
+	}
+	// Walk upward from the chosen jump host to detect cycles and count hops.
+	visited := map[string]bool{}
+	if profile.ID != "" {
+		visited[profile.ID] = true
+	}
+	upstreamHops := 0
+	currentID := profile.JumpHostID
+	for currentID != "" {
+		if visited[currentID] {
+			return fault.New(400, "jump_cycle", "跳板机链路存在循环，请重新选择。")
+		}
+		visited[currentID] = true
+		upstreamHops++
+		if upstreamHops > MaxJumpHops {
+			return fault.New(400, "jump_depth_exceeded", "跳板级数超过上限（最多 4 级）。")
+		}
+		current, exists := byID[currentID]
+		if !exists {
+			return fault.New(400, "invalid_jump_host", "跳板链路中有主机不存在。")
+		}
+		currentID = current.JumpHostID
+	}
+	// Also ensure hosts that depend on this host will not exceed MaxJumpHops.
+	if profile.ID != "" {
+		var maxDownstream func(id string, seen map[string]bool) int
+		maxDownstream = func(id string, seen map[string]bool) int {
+			best := 0
+			for _, childID := range children[id] {
+				if seen[childID] {
+					continue
+				}
+				seen[childID] = true
+				depth := 1 + maxDownstream(childID, seen)
+				delete(seen, childID)
+				if depth > best {
+					best = depth
+				}
+			}
+			return best
+		}
+		downstream := maxDownstream(profile.ID, map[string]bool{profile.ID: true})
+		if upstreamHops+downstream > MaxJumpHops {
+			return fault.New(400, "jump_depth_exceeded", "修改后部分主机的跳板级数会超过上限（最多 4 级）。")
+		}
 	}
 	return nil
 }

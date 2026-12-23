@@ -22,14 +22,28 @@ func (server *Server) terminalSocket(response http.ResponseWriter, request *http
 		writeError(response, err)
 		return
 	}
-	offset, err := strconv.ParseUint(request.URL.Query().Get("offset"), 10, 64)
-	if err != nil {
-		writeError(response, fault.New(400, "invalid_offset", "终端偏移无效。"))
-		return
-	}
-	if err := session.Attach(offset); err != nil {
-		writeError(response, err)
-		return
+	resume := request.URL.Query().Get("resume") == "1"
+	var offset uint64
+	var snapshot *terminals.Snapshot
+	if resume {
+		captured, attachErr := session.AttachWithSnapshot()
+		if attachErr != nil {
+			writeError(response, attachErr)
+			return
+		}
+		offset = captured.Offset
+		snapshot = &captured
+	} else {
+		parsedOffset, parseErr := strconv.ParseUint(request.URL.Query().Get("offset"), 10, 64)
+		if parseErr != nil {
+			writeError(response, fault.New(400, "invalid_offset", "终端偏移无效。"))
+			return
+		}
+		if attachErr := session.Attach(parsedOffset); attachErr != nil {
+			writeError(response, attachErr)
+			return
+		}
+		offset = parsedOffset
 	}
 	defer session.Detach()
 	connection, err := websocket.Accept(response, request, &websocket.AcceptOptions{OriginPatterns: server.originPatterns(), CompressionMode: websocket.CompressionDisabled})
@@ -86,7 +100,10 @@ func (server *Server) terminalSocket(response http.ResponseWriter, request *http
 				default:
 				}
 			case "resize":
-				if err := session.Resize(control.Rows, control.Cols); err != nil {
+				if err := terminals.ValidateSize(control.Rows, control.Cols); err != nil {
+					return
+				}
+				if err := session.Resize(control.Rows, control.Cols); err != nil && session.Info().Status == "closed" {
 					return
 				}
 			default:
@@ -112,9 +129,27 @@ func (server *Server) terminalSocket(response http.ResponseWriter, request *http
 			}
 		}
 	}()
-	hello, _ := json.Marshal(map[string]any{"type": "hello", "version": 1, "offset": strconv.FormatUint(offset, 10)})
+	helloPayload := map[string]any{"type": "hello", "version": 1, "offset": strconv.FormatUint(offset, 10)}
+	if snapshot != nil {
+		helloPayload["rows"] = snapshot.Rows
+		helloPayload["cols"] = snapshot.Cols
+		helloPayload["snapshot"] = true
+	}
+	hello, _ := json.Marshal(helloPayload)
 	if err := connection.Write(ctx, websocket.MessageText, hello); err != nil {
 		return
+	}
+	if snapshot != nil {
+		frame := make([]byte, 9+len(snapshot.Data))
+		frame[0] = 3
+		binary.BigEndian.PutUint64(frame[1:9], snapshot.Offset)
+		copy(frame[9:], snapshot.Data)
+		writeContext, cancelWrite := context.WithTimeout(ctx, 15*time.Second)
+		err = connection.Write(writeContext, websocket.MessageBinary, frame)
+		cancelWrite()
+		if err != nil {
+			return
+		}
 	}
 	for {
 		outstanding := offset - acknowledged.Load()
@@ -162,6 +197,9 @@ func (server *Server) terminalSocket(response http.ResponseWriter, request *http
 
 func (server *Server) originPatterns() []string {
 	if !server.config.RequireAuth {
+		// boundary() already validates any Origin header against server.origins
+		// and the request Host in direct-open mode (allowing same-host reverse
+		// proxies while blocking cross-site WebSocket hijacking).
 		return []string{"*"}
 	}
 	patterns := []string{server.origin.Host}

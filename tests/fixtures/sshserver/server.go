@@ -55,6 +55,7 @@ type Server struct {
 	handlers        sftp.Handlers
 	mu              sync.Mutex
 	connections     map[net.Conn]bool
+	mockPorts       []int
 	closed          bool
 }
 
@@ -119,6 +120,14 @@ func loopbackAddress(address string) (string, error) {
 
 func (server *Server) Address() string          { return server.listener.Addr().String() }
 func (server *Server) PublicKey() ssh.PublicKey { return server.signer.PublicKey() }
+
+// SetMockListeningPorts configures loopback ports returned to the fixed
+// read-only port-discovery exec request (never executes host commands).
+func (server *Server) SetMockListeningPorts(ports []int) {
+	server.mu.Lock()
+	server.mockPorts = append([]int(nil), ports...)
+	server.mu.Unlock()
+}
 
 // ClientKeyPEM returns the unencrypted OpenSSH private key accepted for
 // KeyUsername. The key is generated per server and never written to disk here.
@@ -317,11 +326,39 @@ func (server *Server) session(channel ssh.Channel, requests <-chan *ssh.Request)
 			started = true
 			request.Reply(true, nil)
 			go serveShell(channel)
+		case "exec":
+			if started {
+				request.Reply(false, nil)
+				continue
+			}
+			var payload struct{ Command string }
+			if ssh.Unmarshal(request.Payload, &payload) != nil || !strings.Contains(payload.Command, "__PROC_TCP__") {
+				request.Reply(false, nil)
+				continue
+			}
+			started = true
+			request.Reply(true, nil)
+			go server.serveMockPorts(channel)
 		default:
 			request.Reply(false, nil)
 		}
 	}
 	channel.Close()
+}
+
+func (server *Server) serveMockPorts(channel ssh.Channel) {
+	defer channel.Close()
+	server.mu.Lock()
+	ports := append([]int(nil), server.mockPorts...)
+	server.mu.Unlock()
+	if len(ports) == 0 {
+		_, _ = io.WriteString(channel, "__UNSUPPORTED__\n")
+	} else {
+		for _, port := range ports {
+			_, _ = fmt.Fprintf(channel, "LISTEN 0 128 127.0.0.1:%d 0.0.0.0:* users:((\"fixture\",pid=1,fd=3))\n", port)
+		}
+	}
+	sendExitStatus(channel, 0)
 }
 
 func serveShell(channel ssh.Channel) {

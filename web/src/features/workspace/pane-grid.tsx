@@ -13,15 +13,20 @@ function percent(value: number | undefined, fallback: number) {
 export function PaneGrid({
   split,
   sizes,
+  zoomedSlot = null,
   onSizes,
   render,
 }: {
   split: Split
   sizes: number[]
+  zoomedSlot?: number | null
   onSizes: (sizes: number[]) => void
   render: (slot: number) => ReactNode
 }) {
   if (split === 'single') return <div className="pane-single">{render(0)}</div>
+  if (zoomedSlot !== null && zoomedSlot >= 0) {
+    return <div className="pane-single zoomed">{render(zoomedSlot)}</div>
+  }
   const pair = (
     id: string,
     orientation: 'horizontal' | 'vertical',

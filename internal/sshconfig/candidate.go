@@ -154,7 +154,11 @@ func (builder *candidateBuilder) build(evaluation *evaluation) Candidate {
 	candidate.IdentityFiles = builder.identityFiles(evaluation, draft)
 	candidate.IdentitiesOnly = identitiesOnly(evaluation, draft)
 	candidate.UseAgent = useAgent(evaluation, draft, candidate.IdentitiesOnly, len(candidate.IdentityFiles) > 0)
-	candidate.Jump, candidate.ProxyCommand = builder.routing(evaluation, draft)
+	candidate.Jumps, candidate.ProxyCommand = builder.routing(evaluation, draft)
+	if len(candidate.Jumps) > 0 {
+		first := candidate.Jumps[0]
+		candidate.Jump = &first
+	}
 	for _, rule := range advisories {
 		if origin, ok := evaluation.first(rule.key); ok && rule.applies(origin.value) {
 			draft.note(rule.level, origin, rule.message)
@@ -306,9 +310,14 @@ func useAgent(evaluation *evaluation, draft *draft, identitiesOnly bool, hasIden
 	return !(identitiesOnly && hasIdentityFiles)
 }
 
+const maximumJumpHops = 4
+
 // routing follows OpenSSH precedence: whichever of ProxyJump and ProxyCommand
 // is obtained first wins, and "none" on either means a direct connection.
-func (builder *candidateBuilder) routing(evaluation *evaluation, draft *draft) (*Jump, string) {
+// Multi-hop ProxyJump lists (a,b,c) and nested alias jumps are expanded in
+// dial order (outermost hop first), bounded to maximumJumpHops with cycle
+// detection.
+func (builder *candidateBuilder) routing(evaluation *evaluation, draft *draft) ([]Jump, string) {
 	origin, ok := evaluation.firstOf("proxyjump", "proxycommand")
 	if !ok || strings.EqualFold(origin.value, "none") {
 		return nil, ""
@@ -316,42 +325,63 @@ func (builder *candidateBuilder) routing(evaluation *evaluation, draft *draft) (
 	if origin.key == "proxycommand" {
 		return nil, origin.value
 	}
-	if strings.Contains(origin.value, ",") {
-		draft.reject(LevelWarning, origin, "只支持单级跳板，多级 ProxyJump 未导入。")
+	jumps, problem := builder.expandProxyJump(origin.value, map[string]bool{evaluation.alias: true}, 0)
+	if problem != "" {
+		draft.reject(LevelWarning, origin, problem)
 		return nil, ""
 	}
-	hop, ok := parseHop(origin.value)
-	if !ok {
-		draft.reject(LevelWarning, origin, "ProxyJump 格式无法识别。")
-		return nil, ""
-	}
-	hopEvaluation := builder.evaluation(hop.host)
-	if routed(hopEvaluation) {
-		draft.reject(LevelWarning, origin, "只支持单级跳板：跳板机本身不能再经过其他跳板。")
-		return nil, ""
-	}
-	hopDraft := newDraft(hop.host)
-	hostname, port, user := resolveTarget(hopEvaluation, hopDraft)
-	if !hopDraft.candidate.Importable {
-		draft.reject(LevelWarning, origin, "跳板机的地址、端口或用户名无效。")
-		return nil, ""
-	}
-	jump := &Jump{Hostname: hostname, Port: port, User: user}
-	if builder.aliases[hop.host] {
-		jump.Alias = hop.host
-	}
-	if hop.user != "" {
-		jump.User = hop.user
-	}
-	if hop.port != 0 {
-		jump.Port = hop.port
-	}
-	return jump, ""
+	return jumps, ""
 }
 
-func routed(evaluation *evaluation) bool {
-	origin, ok := evaluation.firstOf("proxyjump", "proxycommand")
-	return ok && !strings.EqualFold(origin.value, "none")
+func (builder *candidateBuilder) expandProxyJump(raw string, seen map[string]bool, depth int) ([]Jump, string) {
+	parts := strings.Split(raw, ",")
+	var result []Jump
+	for _, part := range parts {
+		token := strings.TrimSpace(part)
+		if token == "" {
+			return nil, "ProxyJump 格式无法识别。"
+		}
+		parsed, ok := parseHop(token)
+		if !ok {
+			return nil, "ProxyJump 格式无法识别。"
+		}
+		if seen[parsed.host] {
+			return nil, "ProxyJump 跳板链路存在循环。"
+		}
+		hopEvaluation := builder.evaluation(parsed.host)
+		if hopOrigin, hasRouting := hopEvaluation.firstOf("proxyjump", "proxycommand"); hasRouting && !strings.EqualFold(hopOrigin.value, "none") {
+			if hopOrigin.key == "proxycommand" {
+				return nil, "跳板机本身使用了 ProxyCommand，暂不支持嵌套 ProxyCommand。"
+			}
+			seen[parsed.host] = true
+			nested, problem := builder.expandProxyJump(hopOrigin.value, seen, depth+len(result))
+			delete(seen, parsed.host)
+			if problem != "" {
+				return nil, problem
+			}
+			result = append(result, nested...)
+		}
+		if depth+len(result)+1 > maximumJumpHops {
+			return nil, "ProxyJump 跳板级数超过上限（最多 4 级）。"
+		}
+		hopDraft := newDraft(parsed.host)
+		hostname, port, user := resolveTarget(hopEvaluation, hopDraft)
+		if !hopDraft.candidate.Importable {
+			return nil, "跳板机的地址、端口或用户名无效。"
+		}
+		jump := Jump{Hostname: hostname, Port: port, User: user}
+		if builder.aliases[parsed.host] {
+			jump.Alias = parsed.host
+		}
+		if parsed.user != "" {
+			jump.User = parsed.user
+		}
+		if parsed.port != 0 {
+			jump.Port = parsed.port
+		}
+		result = append(result, jump)
+	}
+	return result, ""
 }
 
 type hop struct {

@@ -1,6 +1,84 @@
 .transfer-drawer.tunnel-drawer {
-  height: 248px;
-  max-height: 42vh;
+  height: 292px;
+  max-height: 48vh;
+}
+.discovered-section {
+  border-bottom: 1px solid var(--border-soft);
+  background: var(--surface);
+}
+.discovered-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 14px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.discovered-heading-left,
+.discovered-heading-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.discovered-heading strong {
+  color: var(--strong);
+  font-weight: 600;
+}
+.discovered-list {
+  display: flex;
+  flex-direction: column;
+}
+.discovered-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 14px;
+  border-top: 1px solid var(--border-soft);
+}
+.discovered-main {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.discovered-port {
+  font:
+    600 12px/1 'SFMono-Regular',
+    Consolas,
+    monospace;
+  color: var(--strong);
+}
+.discovered-meta {
+  font-size: 11px;
+  color: var(--muted);
+}
+.discovered-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--accent);
+  font:
+    11.5px/1 'SFMono-Regular',
+    Consolas,
+    monospace;
+  text-decoration: none;
+}
+.discovered-link:hover {
+  text-decoration: underline;
+}
+.discovered-empty {
+  padding: 8px 14px;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.saved-tunnels-heading {
+  padding: 6px 14px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--dim);
 }
 .tunnel-new {
   display: inline-flex;

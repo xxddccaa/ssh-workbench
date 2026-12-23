@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { ArrowDown, ArrowUp, RotateCcw, Search, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, Maximize2, Minimize2, RotateCcw, Search, X } from 'lucide-react'
 import type { TerminalController } from '../controller/terminal-controller'
 import { useNotice } from '../../../shared/ui/notices'
 import { fromDataTransfer, type UploadItem } from '../../../shared/lib/upload-items'
@@ -18,6 +18,9 @@ export function TerminalPane({
   protocol = 'SSH',
   production,
   focused,
+  canZoom = false,
+  zoomed = false,
+  onToggleZoom,
   searchRequest,
   onFocus,
   onDrop,
@@ -28,6 +31,9 @@ export function TerminalPane({
   protocol?: string
   production: boolean
   focused: boolean
+  canZoom?: boolean
+  zoomed?: boolean
+  onToggleZoom?: () => void
   searchRequest: number
   onFocus: () => void
   onDrop?: (items: UploadItem[]) => void
@@ -98,6 +104,17 @@ export function TerminalPane({
             onClick={onReconnect}
           >
             <RotateCcw size={14} />
+          </button>
+        )}
+        {canZoom && onToggleZoom && (
+          <button
+            className="icon-button"
+            title={zoomed ? '还原分屏' : '放大此分屏'}
+            aria-label={zoomed ? `还原分屏 ${title}` : `放大分屏 ${title}`}
+            aria-pressed={zoomed}
+            onClick={onToggleZoom}
+          >
+            {zoomed ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
           </button>
         )}
         <button

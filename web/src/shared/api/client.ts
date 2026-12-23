@@ -11,8 +11,11 @@ import type {
   ImportResult,
   LocalDocument,
   Mutation,
+  PathPeek,
   RemoteDocument,
   SSHConfigHosts,
+  SessionForward,
+  SessionPorts,
   Snippet,
   SnippetInput,
   TerminalInfo,
@@ -150,6 +153,18 @@ export const api = {
     request<FileListing>(`/terminals/${encoded(terminalID)}/files?path=${encoded(directory)}`, {
       signal,
     }),
+  peekPath: (
+    terminalID: string,
+    path: string,
+    options?: { base?: string; alt?: string; signal?: AbortSignal },
+  ) => {
+    const params = new URLSearchParams({ path })
+    if (options?.base) params.set('base', options.base)
+    if (options?.alt) params.set('alt', options.alt)
+    return request<PathPeek>(`/terminals/${encoded(terminalID)}/peek?${params.toString()}`, {
+      signal: options?.signal,
+    })
+  },
   mutateFile: (terminalID: string, mutation: Mutation) =>
     request<void>(`/terminals/${encoded(terminalID)}/files`, json('POST', mutation)),
   usage: (terminalID: string, path: string) =>
@@ -191,6 +206,17 @@ export const api = {
     request<void>(`/tunnels/${encoded(tunnelID)}`, { method: 'DELETE' }),
   stopTunnel: (tunnelID: string) =>
     request<void>(`/tunnels/${encoded(tunnelID)}/stop`, { method: 'POST' }),
+  sessionPorts: (terminalID: string, signal?: AbortSignal) =>
+    request<SessionPorts>(`/terminals/${encoded(terminalID)}/ports`, { signal }),
+  createSessionForward: (terminalID: string, remotePort: number, localPort?: number) =>
+    request<SessionForward>(
+      `/terminals/${encoded(terminalID)}/forwards`,
+      json('POST', { remotePort, localPort }),
+    ),
+  stopSessionForward: (terminalID: string, forwardID: string) =>
+    request<void>(`/terminals/${encoded(terminalID)}/forwards/${encoded(forwardID)}`, {
+      method: 'DELETE',
+    }),
   snippets: () => request<Snippet[]>('/snippets'),
   saveSnippet: (input: SnippetInput, snippetID?: string) =>
     request<Snippet>(

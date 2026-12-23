@@ -16,10 +16,10 @@ const setting = "workspace"
 
 var (
 	actions = map[string]bool{
-		"hosts.search": true, "connect.quick": true, "tab.next": true, "tab.previous": true, "tab.close": true,
-		"pane.next": true, "layout.single": true, "layout.columns": true, "layout.rows": true, "layout.grid": true,
+		"hosts.search": true, "connect.quick": true, "palette.open": true, "tab.next": true, "tab.previous": true, "tab.close": true,
+		"pane.next": true, "pane.zoom": true, "layout.single": true, "layout.columns": true, "layout.rows": true, "layout.grid": true,
 		"files.toggle": true, "transfers.toggle": true, "tunnels.toggle": true, "terminal.search": true,
-		"snippets.open": true, "broadcast.open": true, "font.larger": true, "font.smaller": true,
+		"snippets.open": true, "broadcast.open": true, "font.larger": true, "font.smaller": true, "input.passthrough": true,
 	}
 	combination = regexp.MustCompile(`^(\$mod\+|Control\+|Meta\+|Alt\+|Shift\+){1,3}[A-Za-z0-9]{1,12}$`)
 	layouts     = map[string]bool{"single": true, "columns": true, "rows": true, "grid": true}
@@ -36,10 +36,12 @@ type Layout struct {
 }
 
 type Preferences struct {
-	FontSize    int               `json:"fontSize"`
-	Scrollback  int               `json:"scrollback"`
-	CursorStyle string            `json:"cursorStyle"`
-	Keybindings map[string]string `json:"keybindings"`
+	FontSize           int               `json:"fontSize"`
+	Scrollback         int               `json:"scrollback"`
+	CursorStyle        string            `json:"cursorStyle"`
+	Keybindings        map[string]string `json:"keybindings"`
+	PassthroughDefault bool              `json:"passthroughDefault,omitempty"`
+	MacOptionIsMeta    *bool             `json:"macOptionIsMeta,omitempty"`
 }
 
 type Workspace struct {
@@ -79,7 +81,7 @@ func (service *Service) Get(ctx context.Context) (Workspace, error) {
 
 func Validate(workspace Workspace) error {
 	invalid := fault.New(400, "invalid_workspace", "工作区布局或偏好设置无效。")
-	if !layouts[workspace.Layout.Split] || len(workspace.Layout.Tabs) > 8 || len(workspace.Layout.Sizes) > 8 {
+	if !layouts[workspace.Layout.Split] || len(workspace.Layout.Tabs) > 32 || len(workspace.Layout.Sizes) > 8 {
 		return invalid
 	}
 	for _, tab := range workspace.Layout.Tabs {

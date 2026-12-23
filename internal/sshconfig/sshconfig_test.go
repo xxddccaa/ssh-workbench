@@ -574,13 +574,20 @@ func TestProxyJump(t *testing.T) {
 			importable: true,
 		},
 		{
-			name:       "multi-hop is rejected",
+			name:       "multi-hop is expanded in dial order",
 			config:     "Host target\n  ProxyJump first,second\n",
-			diagnostic: LevelWarning,
+			jump:       &Jump{Hostname: "first", Port: 22},
+			importable: true,
 		},
 		{
-			name:       "nested jump is rejected",
+			name:       "nested jump alias is expanded",
 			config:     "Host target\n  ProxyJump middle\nHost middle\n  ProxyJump edge\n",
+			jump:       &Jump{Hostname: "edge", Port: 22},
+			importable: true,
+		},
+		{
+			name:       "more than four hops is rejected",
+			config:     "Host target\n  ProxyJump h1,h2,h3,h4,h5\n",
 			diagnostic: LevelWarning,
 		},
 		{

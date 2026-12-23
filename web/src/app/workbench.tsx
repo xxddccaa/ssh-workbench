@@ -6,7 +6,9 @@ import {
   Command,
   Files,
   Grid2x2,
+  Keyboard,
   LoaderCircle,
+  Lock,
   Megaphone,
   Moon,
   Network,
@@ -15,11 +17,13 @@ import {
   Plus,
   RotateCcw,
   Rows2,
+  Search,
   Server,
   Settings2,
   Square,
   Sun,
   Terminal,
+  Unlock,
   X,
 } from 'lucide-react'
 import { api, messageOf } from '../shared/api/client'
@@ -35,6 +39,11 @@ import type {
 } from '../shared/api/types'
 import { useNotice } from '../shared/ui/notices'
 import { actionFor, bindings, describe, type ActionID } from '../shared/lib/keybindings'
+import {
+  enterFullscreenKeyboardLock,
+  exitFullscreenKeyboardLock,
+  supportsKeyboardLock,
+} from '../shared/lib/keyboard-lock'
 import type { UploadItem } from '../shared/lib/upload-items'
 import { HostSidebar } from '../features/hosts/host-sidebar'
 import { HostDialog } from '../features/hosts/host-dialog'
@@ -56,6 +65,9 @@ import { UploadDialog } from '../features/transfers/upload-dialog'
 import { TunnelDrawer } from '../features/tunnels/tunnel-drawer'
 import { SnippetPanel, type CommandTarget } from '../features/snippets/snippet-panel'
 import { ImportDialog } from '../features/imports/import-dialog'
+import { CommandPalette } from '../features/palette/command-palette'
+import type { PaletteItem } from '../features/palette/palette-items'
+import { QuickPeekModal, type PeekRequest } from '../features/peek/quick-peek-modal'
 import { SettingsDialog, type SettingsSection } from '../features/settings/settings-dialog'
 import { WelcomePage } from '../features/workspace/welcome-page'
 import { TabStrip } from '../features/workspace/tab-strip'
@@ -96,6 +108,37 @@ const defaultPreferences: Preferences = {
   keybindings: {},
 }
 
+const TAB_SESSION_STORAGE = 'sshw.tabSessions.v1'
+
+function loadTabSessions(): { hostId: string; terminalId: string }[] {
+  try {
+    const raw = localStorage.getItem(TAB_SESSION_STORAGE)
+    if (!raw) return []
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter(
+      (item): item is { hostId: string; terminalId: string } =>
+        typeof item === 'object' &&
+        item !== null &&
+        typeof item.hostId === 'string' &&
+        typeof item.terminalId === 'string',
+    )
+  } catch {
+    return []
+  }
+}
+
+function saveTabSessions(tabs: Tab[]) {
+  try {
+    const entries = tabs
+      .filter((tab) => tab.session)
+      .map((tab) => ({ hostId: tab.host.id, terminalId: tab.session!.info.id }))
+    localStorage.setItem(TAB_SESSION_STORAGE, JSON.stringify(entries))
+  } catch {
+    // Ignore storage quota/privacy failures.
+  }
+}
+
 const splitIcons: [Split, string, typeof Square][] = [
   ['single', '单屏', Square],
   ['columns', '左右分屏', Columns2],
@@ -132,9 +175,26 @@ export function Workbench({
   const [importing, setImporting] = useState(false)
   const [drawer, setDrawer] = useState<'transfers' | 'tunnels' | null>(null)
   const [commands, setCommands] = useState<'snippets' | 'broadcast' | null>(null)
+  const [paletteOpen, setPaletteOpen] = useState(false)
+  const [peekTarget, setPeekTarget] = useState<PeekRequest | null>(null)
+  const [fileReveal, setFileReveal] = useState<{
+    terminalID: string
+    path: string
+    serial: number
+  } | null>(null)
+  const [zoomedSlot, setZoomedSlot] = useState<number | null>(null)
+  const [passthrough, setPassthrough] = useState(false)
+  const [keyboardLocked, setKeyboardLocked] = useState(false)
   const [searchRequest, setSearchRequest] = useState(0)
+  const keyboardLockSupported = useMemo(() => supportsKeyboardLock(), [])
+  const passthroughRef = useRef(passthrough)
+  passthroughRef.current = passthrough
   const [directories, setDirectories] = useState<Record<string, string>>({})
   const [cwd, setCwd] = useState<Record<string, { path: string; at: number }>>({})
+  const directoriesRef = useRef(directories)
+  directoriesRef.current = directories
+  const cwdRef = useRef(cwd)
+  cwdRef.current = cwd
   const [upload, setUpload] = useState<{
     tab: Tab
     items: UploadItem[]
@@ -163,6 +223,7 @@ export function Workbench({
     queryFn: api.tunnels,
     refetchInterval: 15000,
   })
+  const snippetsQuery = useQuery({ queryKey: ['snippets'], queryFn: api.snippets })
   const retained = useQuery({
     queryKey: ['retained'],
     queryFn: api.terminals,
@@ -199,9 +260,23 @@ export function Workbench({
       fontSize: preferences.fontSize,
       scrollback: preferences.scrollback,
       cursorStyle: preferences.cursorStyle,
+      macOptionIsMeta: preferences.macOptionIsMeta ?? true,
     }),
-    [preferences.fontSize, preferences.scrollback, preferences.cursorStyle],
+    [
+      preferences.fontSize,
+      preferences.scrollback,
+      preferences.cursorStyle,
+      preferences.macOptionIsMeta,
+    ],
   )
+
+  useEffect(() => {
+    const onFullscreen = () => {
+      if (!document.fullscreenElement) setKeyboardLocked(false)
+    }
+    document.addEventListener('fullscreenchange', onFullscreen)
+    return () => document.removeEventListener('fullscreenchange', onFullscreen)
+  }, [])
 
   useEffect(
     () => () => {
@@ -232,36 +307,71 @@ export function Workbench({
     })
   }, [hostsQuery.data])
 
-  // Restore the saved layout once: tabs come back as disconnected
-  // placeholders, never as pretend-live sessions.
+  // Restore the saved layout once and re-attach live detached sessions from the
+  // backend VT screen instead of dropping users onto blank placeholders.
   useEffect(() => {
     if (
       restored ||
       !workspaceQuery.data ||
       !hostsQuery.data ||
-      (auth.capabilities?.localFiles && sshConfigQuery.isPending)
+      (auth.capabilities?.localFiles && sshConfigQuery.isPending) ||
+      (retained.isPending && !retained.isError)
     )
       return
     const workspace = workspaceQuery.data
     setPreferences({ ...defaultPreferences, ...workspace.preferences })
+    if (workspace.preferences.passthroughDefault) setPassthrough(true)
     const known = new Map<string, HostProfile>([
       ...(localTerminalEnabled ? [[localProfile.id, localProfile] as const] : []),
       ...sshProfiles.map((host) => [host.id, host] as const),
       ...hostsQuery.data.map((host) => [host.id, host] as const),
     ])
-    const placeholders = workspace.layout.tabs
-      .map((tab) => known.get(tab.hostId))
-      .filter((host): host is HostProfile => !!host)
-      .map((host) => ({ key: crypto.randomUUID(), host }))
+    const available = (retained.data ?? []).filter(
+      (session) => !session.attached && session.status !== 'closed',
+    )
+    const usedSessionIDs = new Set<string>()
+    const savedMappings = loadTabSessions()
+    const usedSavedIndices = new Set<number>()
+    const takeByID = (terminalId: string) => {
+      const found = available.find(
+        (candidate) => candidate.id === terminalId && !usedSessionIDs.has(candidate.id),
+      )
+      if (found) usedSessionIDs.add(found.id)
+      return found
+    }
+    const takeByHost = (hostId: string) => {
+      const found = available.find(
+        (candidate) => candidate.hostId === hostId && !usedSessionIDs.has(candidate.id),
+      )
+      if (found) usedSessionIDs.add(found.id)
+      return found
+    }
+    const restoredTabs: Tab[] = []
+    for (const savedTab of workspace.layout.tabs) {
+      const host = known.get(savedTab.hostId)
+      if (!host) continue
+      const key = crypto.randomUUID()
+      let match: TerminalInfo | undefined
+      const mappingIndex = savedMappings.findIndex(
+        (entry, index) => !usedSavedIndices.has(index) && entry.hostId === savedTab.hostId,
+      )
+      if (mappingIndex >= 0) {
+        usedSavedIndices.add(mappingIndex)
+        match = takeByID(savedMappings[mappingIndex].terminalId)
+      }
+      if (!match) match = takeByHost(savedTab.hostId)
+      const session = match ? sessionForRef.current(match, host, key, true) : undefined
+      restoredTabs.push({ key, host, session })
+    }
     const nextSplit = workspace.layout.split
-    setTabs(placeholders)
+    setTabs(restoredTabs)
     setSplit(nextSplit)
     setSizes(workspace.layout.sizes)
     setSlots(
       resizeSlots(
         [],
         nextSplit,
-        placeholders.map((tab) => tab.key),
+        restoredTabs.map((tab) => tab.key),
         null,
       ),
     )
@@ -273,6 +383,9 @@ export function Workbench({
     hostsQuery.data,
     sshConfigQuery.isPending,
     sshProfiles,
+    retained.data,
+    retained.isPending,
+    retained.isError,
     auth.capabilities?.localFiles,
     localTerminalEnabled,
     localProfile,
@@ -281,16 +394,17 @@ export function Workbench({
     if (workspaceQuery.isError && !restored) setRestored(true)
   }, [workspaceQuery.isError, restored])
 
-  // Persist the arrangement (host references only) after changes settle.
+  // Persist the arrangement and tab-to-session ID mapping after changes settle.
   useEffect(() => {
     if (!restored) return
+    saveTabSessions(tabs)
     const timer = window.setTimeout(() => {
       const workspace: Workspace = {
         layout: {
           split,
           tabs: tabs
             .filter((tab) => !tab.host.id.startsWith('quick:'))
-            .slice(0, 8)
+            .slice(0, 32)
             .map((tab) => ({ hostId: tab.host.id })),
           sizes,
         },
@@ -320,8 +434,10 @@ export function Workbench({
     const placed = placeTab(slots, focusedSlot, key)
     setSlots(placed.slots)
     setFocusedSlot(placed.focusedSlot)
+    if (zoomedSlot !== null) setZoomedSlot(placed.focusedSlot)
   }
   function changeSplit(next: Split) {
+    setZoomedSlot(null)
     setSplit(next)
     const resized = resizeSlots(
       slots,
@@ -334,12 +450,39 @@ export function Workbench({
     setSizes([])
   }
 
-  const isShortcut = useCallback(
-    (event: KeyboardEvent) => actionFor(event, bindingsRef.current) !== undefined,
-    [],
-  )
+  function toggleZoom(slot = focusedSlot) {
+    if (split === 'single') return
+    setZoomedSlot((current) => (current === slot ? null : slot))
+  }
 
-  function sessionFor(info: TerminalInfo, host: HostProfile, key: string): Session {
+  const toggleKeyboardLock = useCallback(async () => {
+    if (keyboardLocked || document.fullscreenElement) {
+      await exitFullscreenKeyboardLock()
+      setKeyboardLocked(false)
+      return
+    }
+    const ok = await enterFullscreenKeyboardLock()
+    setKeyboardLocked(ok)
+    notice(
+      ok
+        ? '已进入全屏键盘锁模式，按 Esc 或退出全屏可恢复。'
+        : '当前浏览器环境不支持全屏键盘锁，可安装为 PWA 独立窗口使用。',
+    )
+  }, [keyboardLocked, notice])
+
+  const isShortcut = useCallback((event: KeyboardEvent) => {
+    const action = actionFor(event, bindingsRef.current)
+    if (action === undefined) return false
+    if (passthroughRef.current && action !== 'input.passthrough') return false
+    return true
+  }, [])
+
+  function sessionFor(
+    info: TerminalInfo,
+    host: HostProfile,
+    key: string,
+    resume = false,
+  ): Session {
     const controller = new TerminalController(
       info.id,
       host.hostname,
@@ -352,12 +495,28 @@ export function Workbench({
           const slot = slotsRef.current.indexOf(key)
           if (slot >= 0) setFocusedSlot(slot)
         },
+        openPath: (target) => {
+          const base =
+            cwdRef.current[info.id]?.path ?? directoriesRef.current[info.id] ?? undefined
+          setPeekTarget({
+            terminalID: info.id,
+            hostName: host.name,
+            isLocal: isLocalHost(host),
+            path: target.path,
+            base,
+            alt: target.alt,
+            line: target.line,
+          })
+        },
       },
       theme,
       terminalOptions,
+      resume,
     )
     return { info, controller }
   }
+  const sessionForRef = useRef(sessionFor)
+  sessionForRef.current = sessionFor
 
   function completeConnection(host: HostProfile, replaceKey: string | undefined, result: LaunchResult) {
     if (!result.terminal) return
@@ -481,6 +640,7 @@ export function Workbench({
     const order = tabs.map((candidate) => candidate.key)
     setTabs((current) => current.filter((candidate) => candidate.key !== key))
     setSlots(removeTab(slots, key, order))
+    setZoomedSlot(null)
   }
 
   function reorder(from: string, to: string) {
@@ -525,6 +685,23 @@ export function Workbench({
           break
         case 'connect.quick':
           setHostDialog('new')
+          break
+        case 'palette.open':
+          setPaletteOpen((open) => !open)
+          break
+        case 'pane.zoom':
+          toggleZoom(focusedSlot)
+          break
+        case 'input.passthrough':
+          setPassthrough((current) => {
+            const next = !current
+            notice(
+              next
+                ? '已开启直通模式：其余工作台快捷键直接交给终端内程序。'
+                : '已退出直通模式：工作台快捷键已恢复。',
+            )
+            return next
+          })
           break
         case 'tab.next':
         case 'tab.previous': {
@@ -592,12 +769,47 @@ export function Workbench({
       if (editing || document.querySelector('dialog[open]')) return
       const action = actionFor(event, bindingsRef.current)
       if (!action) return
+      if (passthroughRef.current && action !== 'input.passthrough') return
       event.preventDefault()
       runActionRef.current(action)
     }
     window.addEventListener('keydown', listener)
     return () => window.removeEventListener('keydown', listener)
   }, [])
+
+  function resumeOldSessions() {
+    const existing = new Set(tabs.map((tab) => tab.session?.info.id))
+    const targets = (retained.data ?? []).filter(
+      (session) => !existing.has(session.id) && !session.attached && session.status !== 'closed',
+    )
+    if (targets.length === 0) return
+    const appended: Tab[] = targets.map((info) => {
+      const host: HostProfile =
+        hostByID.get(info.hostId) ??
+        (info.hostId === localProfile.id
+          ? localProfile
+          : {
+              id: info.hostId,
+              name: info.name,
+              hostname: info.name,
+              port: 22,
+              username: '',
+              authMode: 'auto',
+              group: '后台会话',
+              color: 'teal',
+              favorite: false,
+              production: false,
+              createdAt: info.createdAt,
+              updatedAt: info.createdAt,
+            })
+      const key = crypto.randomUUID()
+      return { key, host, session: sessionFor(info, host, key, true) }
+    })
+    setTabs((current) => [...current, ...appended])
+    const placed = placeTab(slotsRef.current, focusedSlot, appended[0].key)
+    setSlots(placed.slots)
+    setFocusedSlot(placed.focusedSlot)
+  }
 
   async function closeRetained() {
     const live = new Set(tabs.map((tab) => tab.session?.info.id))
@@ -609,7 +821,9 @@ export function Workbench({
     await queries.invalidateQueries({ queryKey: ['retained'] })
   }
   const live = new Set(tabs.map((tab) => tab.session?.info.id))
-  const oldSessions = (retained.data ?? []).filter((session) => !live.has(session.id))
+  const oldSessions = (retained.data ?? []).filter(
+    (session) => !live.has(session.id) && !session.attached && session.status !== 'closed',
+  )
   const pendingCount = transfers.transfers.filter((transfer) =>
     ['queued', 'uploading'].includes(transfer.status),
   ).length
@@ -662,7 +876,7 @@ export function Workbench({
         >
           {isLocalHost(tab.host) ? <Terminal size={22} /> : <Server size={22} />}
           <p>{tab.host.name} · 未连接</p>
-          <span>页面刷新不会恢复原有 Shell 画面，点击下方按钮新建连接。</span>
+          <span>后台没有可恢复的会话，点击下方按钮新建连接。</span>
           <button
             className="button secondary small"
             onClick={() => void startDirectConnect(tab.host, { replaceKey: tab.key })}
@@ -682,6 +896,9 @@ export function Workbench({
         protocol={localTab ? 'LOCAL' : 'SSH'}
         production={!!tab.host.production}
         focused={focused && !editor}
+        canZoom={split !== 'single'}
+        zoomed={zoomedSlot === slot}
+        onToggleZoom={() => toggleZoom(slot)}
         searchRequest={focused ? searchRequest : 0}
         onFocus={() => setFocusedSlot(slot)}
         onDrop={localTab ? undefined : (items) => prepareUpload(tab, items)}
@@ -690,9 +907,194 @@ export function Workbench({
     )
   }
 
-  const connectingJump = connecting?.host.jumpHostId
-    ? hostByID.get(connecting.host.jumpHostId)
-    : undefined
+  const connectingJumpChain = useMemo(() => {
+    if (!connecting?.host.jumpHostId) return []
+    const chain: HostProfile[] = []
+    const seen = new Set<string>([connecting.host.id])
+    let currentID: string | undefined = connecting.host.jumpHostId
+    while (currentID && !seen.has(currentID) && chain.length < 4) {
+      seen.add(currentID)
+      const hop = hostByID.get(currentID)
+      if (!hop) break
+      chain.unshift(hop)
+      currentID = hop.jumpHostId
+    }
+    return chain
+  }, [connecting, hostByID])
+
+  const paletteShortcut = currentBindings['palette.open']
+    ? describe(currentBindings['palette.open'])
+    : ''
+  const passthroughShortcut = currentBindings['input.passthrough']
+    ? describe(currentBindings['input.passthrough'])
+    : ''
+  const paletteItems: PaletteItem[] = [
+    ...tabs.map((tab) => ({
+      id: `session:${tab.key}`,
+      group: '会话' as const,
+      title: tab.host.name,
+      subtitle: isLocalHost(tab.host)
+        ? '本地终端 (Shell)'
+        : `${tab.host.username}@${tab.host.hostname}:${tab.host.port}`,
+      badge: tab.session ? (tab.key === focusedKey ? '当前' : '活跃') : '未连接',
+      run: () => focusTab(tab.key),
+    })),
+    ...(localTerminalEnabled
+      ? [
+          {
+            id: 'host:local',
+            group: '主机' as const,
+            title: '本地终端',
+            subtitle: '打开本机默认 Shell (PTY)',
+            keywords: 'local shell terminal pty',
+            badge: 'LOCAL',
+            run: openLocalTerminal,
+          },
+        ]
+      : []),
+    ...allKnownHosts.map((host) => ({
+      id: `host:${host.id}`,
+      group: '主机' as const,
+      title: host.name,
+      subtitle: `${host.username ? `${host.username}@` : ''}${host.hostname}:${host.port}`,
+      keywords: `${host.group} ${host.proxyCommand ?? ''}`,
+      badge: host.id.startsWith('sshcfg:') ? 'CONFIG' : host.production ? '生产' : undefined,
+      run: () => void startDirectConnect(host),
+    })),
+    ...(snippetsQuery.data ?? []).map((snippet) => ({
+      id: `snippet:${snippet.id}`,
+      group: '片段' as const,
+      title: snippet.name,
+      subtitle: snippet.command,
+      keywords: snippet.description,
+      badge: activeSession?.controller.ready() ? '插入' : '打开面板',
+      run: () => {
+        if (activeSession?.controller.ready()) {
+          if (activeSession.controller.sendText(snippet.command)) {
+            notice(`已插入片段「${snippet.name}」（未自动回车）。`)
+            activeSession.controller.focus()
+            return
+          }
+        }
+        setCommands('snippets')
+      },
+    })),
+    {
+      id: 'act:passthrough',
+      group: '操作',
+      title: passthrough ? '退出按键直通模式' : '开启按键直通模式',
+      subtitle: '屏蔽其余工作台快捷键，直接交给终端内程序（agy / Zellij / Neovim）',
+      keywords: 'lock unlock passthrough agy zellij vim 透传 直通',
+      shortcut: passthroughShortcut,
+      run: () => runAction('input.passthrough'),
+    },
+    ...(split !== 'single'
+      ? [
+          {
+            id: 'act:zoom',
+            group: '操作' as const,
+            title: zoomedSlot !== null ? '还原分屏布局' : '放大当前分屏 (Zoom)',
+            keywords: 'zoom maximize split 放大 还原',
+            shortcut: currentBindings['pane.zoom'] ? describe(currentBindings['pane.zoom']) : '',
+            run: () => toggleZoom(focusedSlot),
+          },
+        ]
+      : []),
+    ...(['single', 'columns', 'rows', 'grid'] as Split[]).map((mode) => ({
+      id: `act:layout:${mode}`,
+      group: '操作' as const,
+      title:
+        mode === 'single'
+          ? '切换单屏'
+          : mode === 'columns'
+            ? '切换左右分屏'
+            : mode === 'rows'
+              ? '切换上下分屏'
+              : '切换四宫格',
+      keywords: `layout split ${mode}`,
+      shortcut: currentBindings[`layout.${mode}`]
+        ? describe(currentBindings[`layout.${mode}`])
+        : '',
+      run: () => changeSplit(mode),
+    })),
+    {
+      id: 'act:files',
+      group: '操作',
+      title: filesVisible ? '收起 SFTP 文件面板' : '展开 SFTP 文件面板',
+      keywords: 'sftp files drawer 文件',
+      shortcut: currentBindings['files.toggle'] ? describe(currentBindings['files.toggle']) : '',
+      run: () => setFilesVisible((visible) => !visible),
+    },
+    {
+      id: 'act:tunnels',
+      group: '操作',
+      title: '打开端口转发隧道 / 发现远端端口',
+      keywords: 'tunnel port forward -L 端口 转发',
+      shortcut: currentBindings['tunnels.toggle']
+        ? describe(currentBindings['tunnels.toggle'])
+        : '',
+      run: () => setDrawer('tunnels'),
+    },
+    {
+      id: 'act:transfers',
+      group: '操作',
+      title: '打开传输任务',
+      keywords: 'upload download transfer 上传 下载',
+      shortcut: currentBindings['transfers.toggle']
+        ? describe(currentBindings['transfers.toggle'])
+        : '',
+      run: () => setDrawer('transfers'),
+    },
+    {
+      id: 'act:snippets',
+      group: '操作',
+      title: '打开命令片段与广播',
+      keywords: 'snippets broadcast 命令 广播',
+      shortcut: currentBindings['snippets.open'] ? describe(currentBindings['snippets.open']) : '',
+      run: () => setCommands('snippets'),
+    },
+    ...(keyboardLockSupported
+      ? [
+          {
+            id: 'act:keyboard-lock',
+            group: '操作' as const,
+            title: keyboardLocked ? '退出全屏键盘锁' : '进入全屏键盘锁',
+            subtitle: '在全屏下尽量接管系统与浏览器快捷键',
+            keywords: 'fullscreen keyboard lock 全屏 锁键',
+            run: () => void toggleKeyboardLock(),
+          },
+        ]
+      : []),
+    {
+      id: 'act:new-host',
+      group: '操作',
+      title: '新建 SSH 主机配置',
+      keywords: 'new host add 新建',
+      shortcut: currentBindings['connect.quick'] ? describe(currentBindings['connect.quick']) : '',
+      run: () => setHostDialog('new'),
+    },
+    {
+      id: 'act:import',
+      group: '操作',
+      title: '导入 OpenSSH 配置',
+      keywords: 'import ssh config 导入',
+      run: () => setImporting(true),
+    },
+    {
+      id: 'act:theme',
+      group: '操作',
+      title: theme === 'dark' ? '切换浅色主题' : '切换深色主题',
+      keywords: 'theme dark light 主题',
+      run: toggleTheme,
+    },
+    {
+      id: 'act:settings',
+      group: '操作',
+      title: '打开工作区设置',
+      keywords: 'settings preferences keybindings 设置 快捷键',
+      run: () => setSettings('appearance'),
+    },
+  ]
 
   return (
     <div className="workbench">
@@ -785,6 +1187,48 @@ export function Workbench({
               </div>
             )}
             <div className="topbar-tools">
+              {passthrough && (
+                <button
+                  type="button"
+                  className="passthrough-chip"
+                  title="点击退出直通模式，恢复工作台快捷键"
+                  onClick={() => runAction('input.passthrough')}
+                >
+                  <Lock size={12} />
+                  <span>
+                    直通中{passthroughShortcut ? ` · ${passthroughShortcut} 退出` : ''}
+                  </span>
+                </button>
+              )}
+              <button
+                className="icon-button"
+                title={`命令面板${paletteShortcut ? ` (${paletteShortcut})` : ''}`}
+                aria-label="打开命令面板"
+                onClick={() => setPaletteOpen(true)}
+              >
+                <Search size={15} />
+              </button>
+              {tabs.length > 0 && !passthrough && (
+                <button
+                  className="icon-button"
+                  title={`开启按键直通模式${passthroughShortcut ? ` (${passthroughShortcut})` : ''}`}
+                  aria-label="开启按键直通模式"
+                  onClick={() => runAction('input.passthrough')}
+                >
+                  <Unlock size={14} />
+                </button>
+              )}
+              {keyboardLockSupported && (
+                <button
+                  className={`icon-button ${keyboardLocked ? 'active' : ''}`}
+                  title={keyboardLocked ? '退出全屏键盘锁' : '进入全屏键盘锁'}
+                  aria-label={keyboardLocked ? '退出全屏键盘锁' : '进入全屏键盘锁'}
+                  aria-pressed={keyboardLocked}
+                  onClick={() => void toggleKeyboardLock()}
+                >
+                  <Keyboard size={15} />
+                </button>
+              )}
               {tabs.length > 0 && (
                 <div className="split-switcher" role="group" aria-label="分屏布局">
                   {splitIcons.map(([value, label, Icon]) => (
@@ -874,8 +1318,9 @@ export function Workbench({
           )}
           {oldSessions.length > 0 && (
             <div className="workspace-warning">
-              检测到 {oldSessions.length} 个旧会话，未连接的会话会在保留期后自动关闭。
-              <button onClick={() => void closeRetained()}>立即清理</button>
+              后台有 {oldSessions.length} 个运行中会话（默认不会自动关闭）。
+              <button onClick={resumeOldSessions}>全部打开</button>
+              <button onClick={() => void closeRetained()}>全部关闭</button>
             </div>
           )}
           {tabs.length === 0 ? (
@@ -894,7 +1339,13 @@ export function Workbench({
           ) : (
             <div className="session-workspace">
               <div className="terminal-stage" style={{ display: editor ? 'none' : undefined }}>
-                <PaneGrid split={split} sizes={sizes} onSizes={setSizes} render={renderSlot} />
+                <PaneGrid
+                  split={split}
+                  sizes={sizes}
+                  zoomedSlot={zoomedSlot}
+                  onSizes={setSizes}
+                  render={renderSlot}
+                />
               </div>
               {editor && (
                 <EditorPanel
@@ -912,6 +1363,9 @@ export function Workbench({
                   hostLabel={`${active.host.username}@${active.host.hostname}:${active.host.port}`}
                   initialPath={directories[activeSession.info.id] ?? '.'}
                   cwd={cwd[activeSession.info.id]?.path}
+                  revealRequest={
+                    fileReveal?.terminalID === activeSession.info.id ? fileReveal : undefined
+                  }
                   onDirectory={(path) =>
                     setDirectories((previous) =>
                       previous[activeSession.info.id] === path
@@ -940,7 +1394,17 @@ export function Workbench({
             />
           )}
           {drawer === 'tunnels' && (
-            <TunnelDrawer auth={auth} hosts={allKnownHosts} onClose={() => setDrawer(null)} />
+            <TunnelDrawer
+              auth={auth}
+              hosts={allKnownHosts}
+              activeTerminalID={
+                active && activeSession && !isLocalHost(active.host)
+                  ? activeSession.info.id
+                  : undefined
+              }
+              activeHostName={active?.host.name}
+              onClose={() => setDrawer(null)}
+            />
           )}
         </main>
       </div>
@@ -956,7 +1420,7 @@ export function Workbench({
         <ConnectionDialog
           auth={auth}
           host={connecting.host}
-          jumpHost={connectingJump}
+          jumpChain={connectingJumpChain}
           quickConnect={connecting.quickConnect}
           initialAttempt={connecting.initialAttempt}
           initialError={connecting.initialError}
@@ -1006,6 +1470,39 @@ export function Workbench({
           auth={auth}
           onClose={() => setImporting(false)}
           onImported={() => void queries.invalidateQueries({ queryKey: ['hosts'] })}
+        />
+      )}
+      {peekTarget && (
+        <QuickPeekModal
+          target={peekTarget}
+          onNavigate={setPeekTarget}
+          onOpenInFiles={(directory) => {
+            setDirectories((previous) => ({ ...previous, [peekTarget.terminalID]: directory }))
+            setFileReveal((prev) => ({
+              terminalID: peekTarget.terminalID,
+              path: directory,
+              serial: (prev?.serial ?? 0) + 1,
+            }))
+            setFilesVisible(true)
+          }}
+          onOpenInEditor={(path) => {
+            if (editor && !canCloseEditor()) return
+            editorDirty.current = false
+            setEditor({ terminalID: peekTarget.terminalID, path })
+          }}
+          onClose={() => {
+            setPeekTarget(null)
+            activeSession?.controller.focus()
+          }}
+        />
+      )}
+      {paletteOpen && (
+        <CommandPalette
+          items={paletteItems}
+          onClose={() => {
+            setPaletteOpen(false)
+            activeSession?.controller.focus()
+          }}
         />
       )}
       {settings && (

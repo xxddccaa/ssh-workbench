@@ -19,17 +19,20 @@ type Chunk struct {
 }
 
 type Stream struct {
-	mu      sync.Mutex
-	chunks  []Chunk
-	base    uint64
-	next    uint64
-	limit   int
-	closed  bool
-	changed chan struct{}
+	mu       sync.Mutex
+	chunks   []Chunk
+	base     uint64
+	next     uint64
+	limit    int
+	attached bool
+	closed   bool
+	changed  chan struct{}
 }
 
+// NewStream creates a bounded byte stream. By default attached is true so
+// standalone callers keep strict backpressure until SetAttached(false) is set.
 func NewStream(limit int) *Stream {
-	return &Stream{limit: limit, changed: make(chan struct{})}
+	return &Stream{limit: limit, attached: true, changed: make(chan struct{})}
 }
 
 func (stream *Stream) signalLocked() {
@@ -37,7 +40,47 @@ func (stream *Stream) signalLocked() {
 	stream.changed = make(chan struct{})
 }
 
+// SetAttached controls whether Append applies backpressure. When no browser
+// is attached, Append still retains recent bytes up to stream.limit (so brief
+// offset-based reconnects keep zero gap) and only drops old bytes once full so
+// remote output never blocks while the backend VT screen stays current.
+func (stream *Stream) SetAttached(attached bool) {
+	stream.mu.Lock()
+	stream.attached = attached
+	stream.signalLocked()
+	stream.mu.Unlock()
+}
+
+// ResetToAndAttach marks the stream attached at the current next offset,
+// discarding any buffered bytes prior to it, and calls capture while holding
+// stream.mu so the snapshot offset and future live bytes align with zero gap
+// or duplication. It still captures when the stream has already closed (for
+// example, a shell that exited while the browser tab was closed) so the final
+// screen and exit status can be shown.
+func (stream *Stream) ResetToAndAttach(capture func(offset uint64)) error {
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	offset := stream.next
+	stream.chunks = nil
+	stream.base = offset
+	if !stream.closed {
+		stream.attached = true
+	}
+	if capture != nil {
+		capture(offset)
+	}
+	stream.signalLocked()
+	return nil
+}
+
+// Append writes data into the stream and invokes observe (if non-nil) for each
+// committed slice in exact offset order. observe is called under stream.mu so
+// a concurrent ResetToAndAttach always observes the exact bytes up to offset.
 func (stream *Stream) Append(ctx context.Context, data []byte) error {
+	return stream.AppendObserved(ctx, data, nil)
+}
+
+func (stream *Stream) AppendObserved(ctx context.Context, data []byte, observe func([]byte)) error {
 	for len(data) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -48,8 +91,37 @@ func (stream *Stream) Append(ctx context.Context, data []byte) error {
 			stream.mu.Unlock()
 			return io.ErrClosedPipe
 		}
+		if !stream.attached {
+			piece := data[:length]
+			if observe != nil {
+				observe(piece)
+			}
+			need := uint64(length)
+			for stream.next-stream.base+need > uint64(stream.limit) && len(stream.chunks) > 0 {
+				dropped := stream.chunks[0]
+				stream.chunks[0] = Chunk{}
+				stream.chunks = stream.chunks[1:]
+				stream.base = dropped.Offset + uint64(len(dropped.Data))
+			}
+			if need <= uint64(stream.limit) {
+				stream.chunks = append(stream.chunks, Chunk{Offset: stream.next, Data: append([]byte(nil), piece...)})
+				stream.next += need
+			} else {
+				stream.chunks = nil
+				stream.next += need
+				stream.base = stream.next
+			}
+			stream.signalLocked()
+			stream.mu.Unlock()
+			data = data[length:]
+			continue
+		}
 		if stream.next-stream.base+uint64(length) <= uint64(stream.limit) {
-			stream.chunks = append(stream.chunks, Chunk{Offset: stream.next, Data: append([]byte(nil), data[:length]...)})
+			piece := data[:length]
+			if observe != nil {
+				observe(piece)
+			}
+			stream.chunks = append(stream.chunks, Chunk{Offset: stream.next, Data: append([]byte(nil), piece...)})
 			stream.next += uint64(length)
 			stream.signalLocked()
 			stream.mu.Unlock()
@@ -117,6 +189,12 @@ func (stream *Stream) Ack(offset uint64) error {
 	stream.base = offset
 	stream.signalLocked()
 	return nil
+}
+
+func (stream *Stream) Closed() bool {
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	return stream.closed
 }
 
 func (stream *Stream) Close() {

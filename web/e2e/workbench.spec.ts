@@ -47,6 +47,19 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
 }, testInfo) => {
   const browserErrors: string[] = []
   page.on('pageerror', (error) => browserErrors.push(error.message))
+  // Force xterm.js DOM renderer in headless assertions so .xterm-rows text
+  // can be verified (production keeps WebGL enabled by default).
+  await page.addInitScript(() => {
+    const original = HTMLCanvasElement.prototype.getContext
+    HTMLCanvasElement.prototype.getContext = function (
+      this: HTMLCanvasElement,
+      type: string,
+      ...args: unknown[]
+    ) {
+      if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') return null
+      return original.call(this, type, ...(args as []))
+    } as typeof original
+  })
   const baseURL = new URL(process.env.SSHWB_BOOTSTRAP_URL!).origin
   const screenshots = process.env.SSHWB_SCREENSHOTS!
   let terminalID = ''
@@ -117,6 +130,76 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
     await page.keyboard.press('Enter')
     await expect(page.locator('.terminal-pane.active .xterm-rows')).toContainText('分包中文')
     await page.screenshot({ path: join(screenshots, 'terminal-files.png') })
+  })
+
+  await test.step('click-to-peek opens remote files (Markdown rendered) and directories in floating overlay', async () => {
+    const peekFile = await (
+      await page.request.get(
+        `${baseURL}/api/v1/terminals/${terminalID}/peek?path=${encodeURIComponent('/workspace/README.md')}`,
+      )
+    ).json()
+    expect(peekFile.kind).toBe('file')
+    expect(peekFile.content).toContain('# SSH Workbench')
+    const peekDir = await (
+      await page.request.get(
+        `${baseURL}/api/v1/terminals/${terminalID}/peek?path=${encodeURIComponent('/workspace/config')}`,
+      )
+    ).json()
+    expect(peekDir.kind).toBe('directory')
+    expect(peekDir.entries.some((entry: { name: string }) => entry.name === 'app.yaml')).toBe(true)
+
+    await page.locator('.terminal-pane.active .xterm-screen').click()
+    await page.keyboard.insertText('echo /workspace/README.md')
+    await page.keyboard.press('Enter')
+    await expect(page.locator('.terminal-pane.active .xterm-rows')).toContainText(
+      '/workspace/README.md',
+    )
+    const box = await page.locator('.terminal-pane.active .xterm-rows').evaluate((el) => {
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
+      while (walker.nextNode()) {
+        const node = walker.currentNode
+        const text = node.textContent ?? ''
+        const idx = text.lastIndexOf('/workspace/README.md')
+        if (idx >= 0) {
+          const range = document.createRange()
+          range.setStart(node, idx + 1)
+          range.setEnd(node, idx + 8)
+          const rect = range.getBoundingClientRect()
+          return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+        }
+      }
+      return null
+    })
+    expect(box).not.toBeNull()
+    const modifier = process.platform === 'darwin' ? 'Meta' : 'Control'
+    await page.mouse.move(box!.x, box!.y)
+    await page.keyboard.down(modifier)
+    await page.mouse.click(box!.x, box!.y)
+    await page.keyboard.up(modifier)
+    const modal = page.getByRole('dialog', { name: 'README.md' })
+    await expect(modal).toBeVisible()
+    await expect(modal.locator('.md-view h1')).toHaveText('SSH Workbench')
+    await page.screenshot({ path: join(screenshots, 'quick-peek.png') })
+    const initialWidth = (await modal.boundingBox())!.width
+    const rightHandle = await modal.locator('.peek-resize-right').boundingBox()
+    await page.mouse.move(
+      rightHandle!.x + rightHandle!.width / 2,
+      rightHandle!.y + rightHandle!.height / 2,
+    )
+    await page.mouse.down()
+    await page.mouse.move(
+      rightHandle!.x + rightHandle!.width / 2 + 60,
+      rightHandle!.y + rightHandle!.height / 2,
+    )
+    await page.mouse.up()
+    const resizedWidth = (await modal.boundingBox())!.width
+    expect(resizedWidth).toBeGreaterThan(initialWidth + 80)
+    const savedSize = await page.evaluate(() => localStorage.getItem('sshw.quickPeekSize.v1'))
+    expect(savedSize).toBeTruthy()
+    await modal.getByRole('button', { name: '源码' }).click()
+    await expect(modal.locator('.quick-peek-code')).toContainText('# SSH Workbench')
+    await page.keyboard.press('Escape')
+    await expect(modal).not.toBeVisible()
   })
 
   await test.step('editor loads only local assets and preserves BOM and CRLF', async () => {
@@ -203,7 +286,7 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
       async (dialog) => {
         await dialog.getByRole('button', { name: 'MFA', exact: true }).click()
         await dialog
-          .getByLabel('跳板机（ProxyJump，单级）')
+          .getByLabel('跳板机（ProxyJump，最多 4 级）')
           .selectOption({ label: `中文验收主机 · workbench-test@127.0.0.1:${sshPort()}` })
         await dialog.getByLabel('生产主机（醒目标记）').check()
       },
@@ -333,7 +416,37 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
     await editorPage.close()
   })
 
-  await test.step('reload restores the layout as placeholders without auth lock', async () => {
+  await test.step('manifest, command palette, passthrough lock, and pane zoom work cleanly', async () => {
+    const manifestResp = await page.request.get(`${baseURL}/manifest.webmanifest`)
+    expect(manifestResp.status()).toBe(200)
+    expect(manifestResp.headers()['content-type']).toContain('application/manifest+json')
+    const manifest = await manifestResp.json()
+    expect(manifest.display).toBe('standalone')
+
+    // Split Zoom hides the other pane without disconnecting either session.
+    await page.keyboard.press('Alt+Shift+Digit2')
+    await expect(page.locator('.pane-cell .terminal-pane')).toHaveCount(2)
+    await page.keyboard.press('Alt+Shift+KeyZ')
+    await expect(page.locator('.pane-single.zoomed .terminal-pane')).toHaveCount(1)
+    await page.keyboard.press('Alt+Shift+KeyZ')
+    await expect(page.locator('.pane-cell .terminal-pane')).toHaveCount(2)
+    await page.keyboard.press('Alt+Shift+Digit1')
+
+    // Command palette switches/triggers workspace actions.
+    await page.getByRole('button', { name: '打开命令面板' }).click()
+    const palette = page.getByRole('dialog', { name: '命令面板' })
+    await palette.getByLabel('搜索命令、主机或会话').fill('直通')
+    await palette.getByRole('option').first().click()
+    await expect(page.locator('.passthrough-chip')).toBeVisible()
+    // While passthrough is active, layout shortcuts are not intercepted.
+    await page.keyboard.press('Alt+Shift+Digit2')
+    await expect(page.locator('.pane-single .terminal-pane')).toHaveCount(1)
+    // Pressing the passthrough toggle exits passthrough mode.
+    await page.keyboard.press('Alt+Shift+KeyG')
+    await expect(page.locator('.passthrough-chip')).toHaveCount(0)
+  })
+
+  await test.step('reload restores live backend VT screen and keeps sessions alive', async () => {
     await expect
       .poll(
         async () =>
@@ -342,10 +455,15 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
       .toBe(2)
     await page.reload()
     await expect(page.locator('.session-tab')).toHaveCount(2)
-    await expect(page.getByText('中文验收主机 · 未连接')).toBeVisible()
-    await expect(page.getByRole('button', { name: '重新连接' })).toBeVisible()
-    await expect(page.locator('.workspace-warning')).toContainText('旧会话')
-    await page.getByRole('button', { name: '立即清理' }).click()
+    await expect(page.locator('.terminal-pane.active .terminal-toolbar')).toContainText('已连接')
+    await expect(page.locator('.terminal-pane.active .xterm-rows')).toContainText('广播测试')
+    // Typing continues inside the same live SSH session after reload.
+    await page.locator('.terminal-pane.active .xterm-screen').click()
+    await page.keyboard.insertText('echo 刷新后续输入')
+    await page.keyboard.press('Enter')
+    await expect(page.locator('.terminal-pane.active .xterm-rows')).toContainText('刷新后续输入')
+    // Zero orphan warning because both sessions auto-resumed.
+    await expect(page.locator('.workspace-warning')).toHaveCount(0)
   })
 
   await test.step('vault saves credentials only after explicit choice and a successful login', async () => {
@@ -358,8 +476,12 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
     await settings.getByRole('button', { name: '启用凭据库' }).click()
     await expect(settings).toContainText('已解锁')
     await settings.getByRole('button', { name: '关闭对话框' }).click()
-    await page.getByText('中文验收主机 · 未连接').click()
-    await page.getByRole('button', { name: '重新连接' }).first().click()
+    // Explicitly close the live resumed tab to verify fresh credential-saving login.
+    await page.getByRole('button', { name: '关闭标签 中文验收主机' }).click()
+    await page
+      .locator('.host-sidebar')
+      .getByTitle(`连接 workbench-test@127.0.0.1:${sshPort()}`, { exact: true })
+      .click()
     const connectDialog = page.getByRole('dialog', { name: '连接 中文验收主机' })
     await connectDialog.getByLabel('SSH 密码', { exact: true }).fill('local-fixture-only')
     await connectDialog.getByLabel('连接成功后加密保存此凭据并关联到主机').check()

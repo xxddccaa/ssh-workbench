@@ -11,6 +11,8 @@ import (
 	"sshworkbench/internal/ident"
 )
 
+const DefaultMaxSessions = 32
+
 type Shell interface {
 	Stdout() io.Reader
 	Stderr() io.Reader
@@ -34,13 +36,30 @@ type Connector interface {
 }
 
 type Info struct {
-	ID         string    `json:"id"`
-	HostID     string    `json:"hostId"`
-	Name       string    `json:"name"`
-	Status     string    `json:"status"`
-	ExitCode   *int      `json:"exitCode,omitempty"`
-	ExitSignal string    `json:"exitSignal,omitempty"`
-	CreatedAt  time.Time `json:"createdAt"`
+	ID         string     `json:"id"`
+	HostID     string     `json:"hostId"`
+	Name       string     `json:"name"`
+	Status     string     `json:"status"`
+	ExitCode   *int       `json:"exitCode,omitempty"`
+	ExitSignal string     `json:"exitSignal,omitempty"`
+	CreatedAt  time.Time  `json:"createdAt"`
+	Attached   bool       `json:"attached"`
+	Resumable  bool       `json:"resumable"`
+	Rows       int        `json:"rows"`
+	Cols       int        `json:"cols"`
+	ExpiresAt  *time.Time `json:"expiresAt,omitempty"`
+}
+
+type Options struct {
+	// MaxSessions bounds live and dialing terminals. 0 means unlimited.
+	MaxSessions int
+	// DetachTTL controls how long a detached terminal stays alive. 0 (the
+	// default) keeps sessions alive until explicitly closed, logged out, or
+	// the server stops.
+	DetachTTL time.Duration
+	// VTScrollback bounds lines retained in each backend VT screen. Older
+	// lines are silently evicted without prompting the user.
+	VTScrollback int
 }
 
 type Session struct {
@@ -49,6 +68,8 @@ type Session struct {
 	target    connections.Target
 	shell     Shell
 	stream    *Stream
+	screen    *Screen
+	detachTTL time.Duration
 	ctx       context.Context
 	cancel    context.CancelFunc
 	attached  bool
@@ -59,18 +80,49 @@ type Session struct {
 }
 
 type Service struct {
-	mu        sync.Mutex
-	connector Connector
-	ctx       context.Context
-	cancel    context.CancelFunc
-	sessions  map[string]*Session
-	pending   int
-	closed    bool
+	mu           sync.Mutex
+	connector    Connector
+	maxSessions  int
+	detachTTL    time.Duration
+	vtScrollback int
+	ctx          context.Context
+	cancel       context.CancelFunc
+	sessions     map[string]*Session
+	pending      int
+	closed       bool
 }
 
 func New(ctx context.Context, connector Connector) *Service {
+	return NewWithOptions(ctx, connector, Options{
+		MaxSessions:  DefaultMaxSessions,
+		DetachTTL:    0,
+		VTScrollback: DefaultVTScrollback,
+	})
+}
+
+func NewWithOptions(ctx context.Context, connector Connector, options Options) *Service {
 	root, cancel := context.WithCancel(ctx)
-	return &Service{connector: connector, ctx: root, cancel: cancel, sessions: make(map[string]*Session)}
+	scrollback := options.VTScrollback
+	if scrollback < 0 {
+		scrollback = 0
+	}
+	maxSessions := options.MaxSessions
+	if maxSessions < 0 {
+		maxSessions = 0
+	}
+	detachTTL := options.DetachTTL
+	if detachTTL < 0 {
+		detachTTL = 0
+	}
+	return &Service{
+		connector:    connector,
+		maxSessions:  maxSessions,
+		detachTTL:    detachTTL,
+		vtScrollback: scrollback,
+		ctx:          root,
+		cancel:       cancel,
+		sessions:     make(map[string]*Session),
+	}
 }
 
 func (service *Service) Create(ctx context.Context, target connections.Target, rows, cols int) (*Session, error) {
@@ -78,9 +130,9 @@ func (service *Service) Create(ctx context.Context, target connections.Target, r
 		return nil, err
 	}
 	service.mu.Lock()
-	if service.closed || len(service.sessions)+service.pending >= 8 {
+	if service.closed || (service.maxSessions > 0 && len(service.sessions)+service.pending >= service.maxSessions) {
 		service.mu.Unlock()
-		return nil, fault.New(429, "terminal_limit", "最多同时打开 8 个终端。")
+		return nil, fault.New(429, "terminal_limit", "同时打开的终端数量已达上限。")
 	}
 	service.pending++
 	service.mu.Unlock()
@@ -99,7 +151,27 @@ func (service *Service) Create(ctx context.Context, target connections.Target, r
 	}
 	target.Interaction = nil
 	sessionContext, cancel := context.WithCancel(service.ctx)
-	session := &Session{info: Info{ID: ident.New(), HostID: target.Host.ID, Name: target.Host.Name, Status: "running", CreatedAt: time.Now().UTC()}, target: target, shell: shell, stream: NewStream(BufferLimit), ctx: sessionContext, cancel: cancel}
+	stream := NewStream(BufferLimit)
+	screen := NewScreen(rows, cols, service.vtScrollback)
+	session := &Session{
+		info: Info{
+			ID:        ident.New(),
+			HostID:    target.Host.ID,
+			Name:      target.Host.Name,
+			Status:    "running",
+			CreatedAt: time.Now().UTC(),
+			Resumable: true,
+			Rows:      rows,
+			Cols:      cols,
+		},
+		target:    target,
+		shell:     shell,
+		stream:    stream,
+		screen:    screen,
+		detachTTL: service.detachTTL,
+		ctx:       sessionContext,
+		cancel:    cancel,
+	}
 	session.onExpire = func() { service.expire(session.info.ID) }
 	service.mu.Lock()
 	if service.closed {
@@ -110,11 +182,25 @@ func (service *Service) Create(ctx context.Context, target connections.Target, r
 	service.sessions[session.info.ID] = session
 	service.mu.Unlock()
 	session.mu.Lock()
-	session.expiresAt = time.Now().Add(time.Minute)
-	session.timer = time.AfterFunc(time.Until(session.expiresAt), session.onExpire)
+	session.scheduleExpireLocked()
 	session.mu.Unlock()
 	session.start()
 	return session, nil
+}
+
+func (session *Session) scheduleExpireLocked() {
+	if session.timer != nil {
+		session.timer.Stop()
+		session.timer = nil
+	}
+	session.expiresAt = time.Time{}
+	session.info.ExpiresAt = nil
+	if session.detachTTL > 0 && session.info.Status != "closed" {
+		expires := time.Now().UTC().Add(session.detachTTL)
+		session.expiresAt = expires
+		session.info.ExpiresAt = &expires
+		session.timer = time.AfterFunc(session.detachTTL, session.onExpire)
+	}
 }
 
 func (service *Service) Get(owner, sessionID string) (*Session, error) {
@@ -179,12 +265,13 @@ func (service *Service) expire(sessionID string) {
 		return
 	}
 	session.mu.Lock()
-	if session.attached || time.Now().Before(session.expiresAt) {
+	if session.attached || session.detachTTL <= 0 || time.Now().Before(session.expiresAt) {
 		session.mu.Unlock()
 		service.mu.Unlock()
 		return
 	}
 	session.info.Status = "closed"
+	session.info.Resumable = false
 	delete(service.sessions, sessionID)
 	session.mu.Unlock()
 	service.mu.Unlock()
@@ -213,7 +300,7 @@ func (session *Session) start() {
 			for {
 				count, err := source.Read(buffer)
 				if count > 0 {
-					if appendError := session.stream.Append(session.ctx, buffer[:count]); appendError != nil {
+					if appendError := session.stream.AppendObserved(session.ctx, buffer[:count], session.screen.Write); appendError != nil {
 						return
 					}
 				}
@@ -243,11 +330,23 @@ func (session *Session) start() {
 func (session *Session) Info() Info {
 	session.mu.Lock()
 	defer session.mu.Unlock()
-	return session.info
+	info := session.info
+	info.Attached = session.attached
+	info.Resumable = session.info.Status != "closed"
+	return info
 }
 
 func (session *Session) Stream() *Stream {
 	return session.stream
+}
+
+// Snapshot carries the serialized backend VT screen alongside the exact stream
+// offset immediately following those rendered bytes.
+type Snapshot struct {
+	Data   []byte
+	Offset uint64
+	Rows   int
+	Cols   int
 }
 
 func (session *Session) Attach(offset uint64) error {
@@ -260,27 +359,61 @@ func (session *Session) Attach(offset uint64) error {
 		return fault.New(409, "resume_unavailable", "原终端画面已不可恢复，请关闭此会话并重新连接。")
 	}
 	session.attached = true
+	session.info.Attached = true
+	session.stream.SetAttached(true)
 	if session.timer != nil {
 		session.timer.Stop()
+		session.timer = nil
 	}
+	session.expiresAt = time.Time{}
+	session.info.ExpiresAt = nil
 	return nil
+}
+
+// AttachWithSnapshot attaches a fresh browser viewport to a live or ended
+// session, atomically capturing the backend VT snapshot and exact stream offset
+// so subsequent output resumes with zero gap or duplication.
+func (session *Session) AttachWithSnapshot() (Snapshot, error) {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if session.attached || session.info.Status == "closed" {
+		return Snapshot{}, fault.New(409, "terminal_attached", "终端已在另一个窗口打开，或已关闭。")
+	}
+	var snapshot Snapshot
+	err := session.stream.ResetToAndAttach(func(offset uint64) {
+		data, rows, cols := session.screen.Snapshot()
+		snapshot = Snapshot{Data: data, Offset: offset, Rows: rows, Cols: cols}
+	})
+	if err != nil {
+		return Snapshot{}, fault.New(409, "resume_unavailable", "原终端已关闭，请重新连接。")
+	}
+	session.attached = true
+	session.info.Attached = true
+	if session.timer != nil {
+		session.timer.Stop()
+		session.timer = nil
+	}
+	session.expiresAt = time.Time{}
+	session.info.ExpiresAt = nil
+	return snapshot, nil
 }
 
 func (session *Session) Detach() {
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	session.attached = false
-	if session.info.Status != "closed" {
-		session.expiresAt = time.Now().Add(time.Minute)
-		session.timer = time.AfterFunc(time.Until(session.expiresAt), session.onExpire)
-	}
+	session.info.Attached = false
+	session.stream.SetAttached(false)
+	session.scheduleExpireLocked()
 }
+
+const ioStallTimeout = 30 * time.Second
 
 func (session *Session) Write(data []byte) error {
 	if len(data) > FrameLimit {
 		return fault.New(400, "input_too_large", "单次输入超过限制。")
 	}
-	deadline := time.AfterFunc(5*time.Second, func() { session.Close() })
+	deadline := time.AfterFunc(ioStallTimeout, func() { session.Close() })
 	defer deadline.Stop()
 	_, err := session.shell.Input().Write(data)
 	return err
@@ -290,7 +423,12 @@ func (session *Session) Resize(rows, cols int) error {
 	if err := ValidateSize(rows, cols); err != nil {
 		return err
 	}
-	deadline := time.AfterFunc(5*time.Second, func() { session.Close() })
+	session.screen.Resize(rows, cols)
+	session.mu.Lock()
+	session.info.Rows = rows
+	session.info.Cols = cols
+	session.mu.Unlock()
+	deadline := time.AfterFunc(ioStallTimeout, func() { session.Close() })
 	defer deadline.Stop()
 	return session.shell.Resize(rows, cols)
 }
@@ -299,12 +437,17 @@ func (session *Session) Close() {
 	session.closeOnce.Do(func() {
 		session.mu.Lock()
 		session.info.Status = "closed"
+		session.info.Resumable = false
 		if session.timer != nil {
 			session.timer.Stop()
+			session.timer = nil
 		}
+		session.expiresAt = time.Time{}
+		session.info.ExpiresAt = nil
 		session.mu.Unlock()
 		session.cancel()
 		session.stream.Close()
+		session.screen.Close()
 		session.shell.Close()
 	})
 }

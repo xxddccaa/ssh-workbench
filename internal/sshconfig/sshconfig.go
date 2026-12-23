@@ -45,6 +45,7 @@ type Candidate struct {
 	UseAgent       bool         `json:"useAgent"`
 	ProxyCommand   string       `json:"proxyCommand,omitempty"`
 	Jump           *Jump        `json:"jump,omitempty"`
+	Jumps          []Jump       `json:"jumps,omitempty"`
 	Importable     bool         `json:"importable"`
 	Diagnostics    []Diagnostic `json:"diagnostics"`
 }

@@ -168,6 +168,7 @@ export function ConnectionDialog({
   auth,
   host,
   jumpHost,
+  jumpChain: providedJumpChain,
   quickConnect,
   initialAttempt,
   initialError = '',
@@ -179,6 +180,7 @@ export function ConnectionDialog({
   auth: AuthState
   host: HostProfile
   jumpHost?: HostProfile
+  jumpChain?: HostProfile[]
   quickConnect?: QuickConnectTarget
   initialAttempt?: Attempt
   initialError?: string
@@ -187,9 +189,12 @@ export function ConnectionDialog({
   onClose: () => void
   onConnected: (result: LaunchResult) => void
 }) {
+  const jumpChain = providedJumpChain ?? (jumpHost ? [jumpHost] : [])
   const [credentials, setCredentials] = useState<Credentials>({})
-  const [jumpCredentials, setJumpCredentials] = useState<Credentials>({})
-  const [useSaved, setUseSaved] = useState(!!host.credentialId || !!jumpHost?.credentialId)
+  const [hopCredentials, setHopCredentials] = useState<Record<string, Credentials>>({})
+  const [useSaved, setUseSaved] = useState(
+    !!host.credentialId || jumpChain.some((hop) => !!hop.credentialId),
+  )
   const [remember, setRemember] = useState(false)
   const [error, setError] = useState(initialError)
   const [busy, setBusy] = useState(!!initialAttempt)
@@ -199,11 +204,13 @@ export function ConnectionDialog({
   const notice = useNotice()
   const vault = useQuery({ queryKey: ['vault'], queryFn: api.vault, staleTime: 5000 })
   const prompt = attempt?.state === 'prompt' ? attempt.prompt : undefined
-  const savedAvailable = !!host.credentialId || !!jumpHost?.credentialId
+  const savedAvailable = !!host.credentialId || jumpChain.some((hop) => !!hop.credentialId)
   const vaultReady = !!vault.data?.initialized && !!vault.data.unlocked
   const targetNeedsInput =
     (needsInput(host) || host.authMode === 'auto') && !(useSaved && host.credentialId)
-  const jumpNeedsInput = !!jumpHost && needsInput(jumpHost) && !(useSaved && jumpHost.credentialId)
+  const inputHops = jumpChain.filter(
+    (hop) => needsInput(hop) && !(useSaved && hop.credentialId),
+  )
   const isEphemeral = host.id.startsWith('sshcfg:') || host.id.startsWith('quick:')
 
   useEffect(() => {
@@ -243,6 +250,14 @@ export function ConnectionDialog({
     setBusy(true)
     setError('')
     try {
+      const hopMap: Record<string, Credentials> = {}
+      for (const hop of inputHops) {
+        if (hopCredentials[hop.id]) hopMap[hop.id] = hopCredentials[hop.id]
+      }
+      const singleJumpCreds =
+        jumpChain.length === 1 && inputHops.length === 1
+          ? hopCredentials[inputHops[0].id]
+          : undefined
       const final = await start({
         purpose: purpose.kind,
         hostId: purpose.kind === 'terminal' && !quickConnect ? host.id : undefined,
@@ -251,14 +266,15 @@ export function ConnectionDialog({
         rows: purpose.kind === 'terminal' ? purpose.rows : undefined,
         cols: purpose.kind === 'terminal' ? purpose.cols : undefined,
         credentials: targetNeedsInput ? credentials : {},
-        jumpCredentials: jumpNeedsInput ? jumpCredentials : undefined,
+        jumpCredentials: singleJumpCreds,
+        hopCredentials: Object.keys(hopMap).length > 0 ? hopMap : undefined,
         useSaved,
         rememberLabel: !isEphemeral && remember && targetNeedsInput ? host.name : undefined,
       })
       if (final.state === 'connected' && final.result) {
         if (final.result.warning) notice(final.result.warning)
         setCredentials({})
-        setJumpCredentials({})
+        setHopCredentials({})
         onConnected(final.result)
         return
       }
@@ -297,7 +313,7 @@ export function ConnectionDialog({
   return (
     <Modal
       title={title}
-      description={`${host.username}@${host.hostname}:${host.port}${jumpHost ? ` · 经由 ${jumpHost.name}` : ''}`}
+      description={`${host.username}@${host.hostname}:${host.port}${jumpChain.length > 0 ? ` · 经由 ${jumpChain.map((hop) => hop.name).join(' → ')}` : ''}`}
       onClose={close}
     >
       {prompt?.kind === 'host-key' ? (
@@ -392,16 +408,19 @@ export function ConnectionDialog({
                 )}
               </label>
             )}
-            {jumpHost && jumpNeedsInput && (
+            {inputHops.map((hop) => (
               <CredentialFields
-                host={jumpHost}
-                value={jumpCredentials}
-                onChange={setJumpCredentials}
+                key={hop.id}
+                host={hop}
+                value={hopCredentials[hop.id] ?? {}}
+                onChange={(next) =>
+                  setHopCredentials((previous) => ({ ...previous, [hop.id]: next }))
+                }
                 onError={setError}
-                heading={`跳板机 ${jumpHost.name}`}
+                heading={`跳板机 ${hop.name}`}
               />
-            )}
-            {jumpHost && (needsInput(host) ? targetNeedsInput : true) && (
+            ))}
+            {jumpChain.length > 0 && (needsInput(host) ? targetNeedsInput : true) && (
               <h3 className="credential-heading">目标主机 {host.name}</h3>
             )}
             {(targetNeedsInput || !needsInput(host)) && (

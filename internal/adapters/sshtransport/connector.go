@@ -691,6 +691,8 @@ func (connector *Connector) OpenTerminal(ctx context.Context, target connections
 		transport.Close()
 		return nil, fault.New(502, "pty_unavailable", "服务器不支持或拒绝分配 PTY。")
 	}
+	// Best effort: many sshd configs ignore AcceptEnv COLORTERM.
+	_ = session.Setenv("COLORTERM", "truecolor")
 	if err := session.Shell(); err != nil {
 		transport.Close()
 		return nil, fault.New(502, "shell_unavailable", "服务器无法启动交互式 shell。")

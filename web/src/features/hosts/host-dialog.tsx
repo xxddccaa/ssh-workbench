@@ -38,13 +38,27 @@ export function HostDialog({
     queryFn: api.credentials,
     enabled: !!vault.data?.unlocked,
   })
+  const excludedJumps = new Set<string>()
+  if (isEditingSaved && host?.id) {
+    excludedJumps.add(host.id)
+    let added = true
+    while (added) {
+      added = false
+      for (const candidate of hosts) {
+        if (
+          candidate.jumpHostId &&
+          excludedJumps.has(candidate.jumpHostId) &&
+          !excludedJumps.has(candidate.id)
+        ) {
+          excludedJumps.add(candidate.id)
+          added = true
+        }
+      }
+    }
+  }
   const jumpCandidates = hosts.filter(
-    (candidate) =>
-      !candidate.id.startsWith('sshcfg:') &&
-      candidate.id !== (isEditingSaved ? host?.id : undefined) &&
-      !candidate.jumpHostId,
+    (candidate) => !candidate.id.startsWith('sshcfg:') && !excludedJumps.has(candidate.id),
   )
-  const usedAsJump = isEditingSaved && hosts.some((candidate) => candidate.jumpHostId === host?.id)
   const localFiles = !!auth.capabilities?.localFiles
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -190,22 +204,19 @@ export function HostDialog({
           )}
           <div className="form-row">
             <label>
-              跳板机（ProxyJump，单级）
+              跳板机（ProxyJump，最多 4 级）
               <select
                 value={value.jumpHostId ?? ''}
-                disabled={usedAsJump}
                 onChange={(event) => change('jumpHostId', event.target.value)}
               >
                 <option value="">直接连接</option>
                 {jumpCandidates.map((candidate) => (
                   <option key={candidate.id} value={candidate.id}>
                     {candidate.name} · {candidate.username}@{candidate.hostname}:{candidate.port}
+                    {candidate.jumpHostId ? '（多级）' : ''}
                   </option>
                 ))}
               </select>
-              {usedAsJump && (
-                <span className="field-note">此主机已被用作跳板，不能再设置跳板。</span>
-              )}
             </label>
             {(value.authMode === 'auto' ||
               value.authMode === 'password' ||

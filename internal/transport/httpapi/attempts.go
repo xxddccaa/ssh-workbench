@@ -30,6 +30,12 @@ func (server *Server) startAttempt(response http.ResponseWriter, request *http.R
 	if input.JumpCredentials != nil {
 		launchRequest.JumpCredentials = credentialInput(*input.JumpCredentials)
 	}
+	if input.HopCredentials != nil {
+		launchRequest.HopCredentials = make(map[string]connections.Credentials, len(*input.HopCredentials))
+		for id, creds := range *input.HopCredentials {
+			launchRequest.HopCredentials[id] = credentialInput(creds)
+		}
+	}
 	var attempt connections.Attempt
 	var err error
 	switch input.Purpose {

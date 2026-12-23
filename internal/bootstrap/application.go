@@ -46,6 +46,9 @@ type Config struct {
 	TLSKey          string
 	AllowAgent      bool
 	DisableLocalSSH bool
+	MaxTerminals    int
+	SessionTTL      time.Duration
+	VTScrollback    int
 	Version         string
 	// Keyring overrides the OS credential store (tests).
 	Keyring vault.Keyring
@@ -81,6 +84,9 @@ func (config Config) Validate() error {
 	}
 	if config.DataDir == "" {
 		return errors.New("a private data directory is required")
+	}
+	if config.MaxTerminals < 0 || config.SessionTTL < 0 || config.VTScrollback < 0 {
+		return errors.New("terminal limits and durations must be non-negative")
 	}
 	return nil
 }
@@ -136,13 +142,23 @@ func Run(ctx context.Context, config Config, onReady func(Ready)) error {
 		origin = config.Origin
 	}
 	requireAuth := config.Auth || config.Remote
+	maxTerminals := config.MaxTerminals
+	unlimitedTerminals := maxTerminals == 0
+	vtScrollback := config.VTScrollback
+	if vtScrollback == 0 {
+		vtScrollback = terminals.DefaultVTScrollback
+	}
 	services, closeServices := Compose(ctx, store, Options{
-		RequireAuth:     requireAuth,
-		Remote:          config.Remote,
-		AllowAgent:      config.AllowAgent,
-		DisableLocalSSH: config.DisableLocalSSH,
-		PasswordHash:    passwordHash,
-		Keyring:         config.Keyring,
+		RequireAuth:        requireAuth,
+		Remote:             config.Remote,
+		AllowAgent:         config.AllowAgent,
+		DisableLocalSSH:    config.DisableLocalSSH,
+		MaxTerminals:       maxTerminals,
+		UnlimitedTerminals: unlimitedTerminals,
+		SessionTTL:         config.SessionTTL,
+		VTScrollback:       vtScrollback,
+		PasswordHash:       passwordHash,
+		Keyring:            config.Keyring,
 	})
 	defer closeServices()
 	authentication := services.Auth
@@ -227,6 +243,10 @@ type Options struct {
 	AllowAgent           bool
 	DisableLocalSSH      bool
 	StrictHostKeyConfirm bool
+	MaxTerminals         int
+	UnlimitedTerminals   bool
+	SessionTTL           time.Duration
+	VTScrollback         int
 	PasswordHash         string
 	Keyring              vault.Keyring
 }
@@ -261,8 +281,23 @@ func Compose(ctx context.Context, store *sqlite.Store, options Options) (httpapi
 	verifier := connections.NewVerifier(store)
 	connector := sshtransport.New(verifier, sshtransport.Options{AllowAgent: allowAgent, LocalFiles: localFiles, StrictHostKeyConfirm: options.Remote || options.StrictHostKeyConfirm})
 	attempts := connections.NewAttempts(ctx)
-	terminalService := terminals.New(ctx, terminalRouter{ssh: connector, localEnabled: localTerminal})
+	maxSessions := options.MaxTerminals
+	if options.UnlimitedTerminals {
+		maxSessions = 0
+	} else if maxSessions <= 0 {
+		maxSessions = terminals.DefaultMaxSessions
+	}
+	vtScrollback := options.VTScrollback
+	if vtScrollback <= 0 {
+		vtScrollback = terminals.DefaultVTScrollback
+	}
+	terminalService := terminals.NewWithOptions(ctx, terminalRouter{ssh: connector, localEnabled: localTerminal}, terminals.Options{
+		MaxSessions:  maxSessions,
+		DetachTTL:    options.SessionTTL,
+		VTScrollback: vtScrollback,
+	})
 	tunnelService := tunnels.New(ctx, store, connector)
+	sessionForwards := tunnels.NewSessionForwards(ctx, terminalService, connector)
 	hostService.AddReferences(tunnelService)
 	secrets := vault.New(store, keyring)
 	credentialService := credentials.New(secrets, store, hostService)
@@ -279,8 +314,9 @@ func Compose(ctx context.Context, store *sqlite.Store, options Options) (httpapi
 		Launch:      launch.New(hostService, credentialService, attempts, terminalService, tunnelService, sshConfigResolver, localTerminal),
 		Vault:       secrets,
 		Credentials: credentialService,
-		Tunnels:     tunnelService,
-		Snippets:    snippets.New(store),
+		Tunnels:         tunnelService,
+		SessionForwards: sessionForwards,
+		Snippets:        snippets.New(store),
 		Workspaces:  workspaces.New(store),
 		Imports:     importService,
 	}
@@ -292,12 +328,14 @@ func Compose(ctx context.Context, store *sqlite.Store, options Options) (httpapi
 	requireAuth := options.RequireAuth || options.Remote
 	services.Auth = auth.NewWithMode(options.Remote, requireAuth, options.PasswordHash, func(owner string) {
 		attempts.CloseOwner(owner)
+		sessionForwards.CloseOwner(owner)
 		terminalService.CloseOwner(owner)
 		tunnelService.CloseOwner(owner)
 		secrets.Lock()
 	})
 	return services, func() {
 		services.Auth.Close()
+		sessionForwards.Close()
 		tunnelService.Close()
 		terminalService.Close()
 		secrets.Lock()

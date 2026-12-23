@@ -313,6 +313,45 @@ func (e MutationOperation) Valid() bool {
 	}
 }
 
+// Defines values for PathPeekKind.
+const (
+	Directory PathPeekKind = "directory"
+	File      PathPeekKind = "file"
+)
+
+// Valid indicates whether the value is a known member of the PathPeekKind enum.
+func (e PathPeekKind) Valid() bool {
+	switch e {
+	case Directory:
+		return true
+	case File:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PathPeekLineEnding.
+const (
+	PathPeekLineEndingCrlf  PathPeekLineEnding = "crlf"
+	PathPeekLineEndingLf    PathPeekLineEnding = "lf"
+	PathPeekLineEndingMixed PathPeekLineEnding = "mixed"
+)
+
+// Valid indicates whether the value is a known member of the PathPeekLineEnding enum.
+func (e PathPeekLineEnding) Valid() bool {
+	switch e {
+	case PathPeekLineEndingCrlf:
+		return true
+	case PathPeekLineEndingLf:
+		return true
+	case PathPeekLineEndingMixed:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for PromptHop.
 const (
 	Jump   PromptHop = "jump"
@@ -600,12 +639,13 @@ type AttemptAnswer struct {
 
 // AttemptRequest defines model for AttemptRequest.
 type AttemptRequest struct {
-	Cols            *int                  `json:"cols,omitempty"`
-	Credentials     Credentials           `json:"credentials"`
-	HostId          *string               `json:"hostId,omitempty"`
-	JumpCredentials *Credentials          `json:"jumpCredentials,omitempty"`
-	Purpose         AttemptRequestPurpose `json:"purpose"`
-	QuickConnect    *QuickConnectTarget   `json:"quickConnect,omitempty"`
+	Cols            *int                    `json:"cols,omitempty"`
+	Credentials     Credentials             `json:"credentials"`
+	HopCredentials  *map[string]Credentials `json:"hopCredentials,omitempty"`
+	HostId          *string                 `json:"hostId,omitempty"`
+	JumpCredentials *Credentials            `json:"jumpCredentials,omitempty"`
+	Purpose         AttemptRequestPurpose   `json:"purpose"`
+	QuickConnect    *QuickConnectTarget     `json:"quickConnect,omitempty"`
 
 	// RememberLabel Save the target credentials in the vault after they authenticate
 	RememberLabel *string `json:"rememberLabel,omitempty"`
@@ -703,6 +743,12 @@ type FileListing struct {
 	Path    string      `json:"path"`
 }
 
+// ForwardRequest defines model for ForwardRequest.
+type ForwardRequest struct {
+	LocalPort  *int `json:"localPort,omitempty"`
+	RemotePort int  `json:"remotePort"`
+}
+
 // HostInput defines model for HostInput.
 type HostInput struct {
 	AuthMode     HostInputAuthMode `json:"authMode"`
@@ -778,6 +824,7 @@ type ImportCandidate struct {
 	IdentityFiles  *[]string          `json:"identityFiles,omitempty"`
 	Importable     bool               `json:"importable"`
 	Jump           *ImportJump        `json:"jump,omitempty"`
+	Jumps          *[]ImportJump      `json:"jumps,omitempty"`
 	Port           int                `json:"port"`
 	ProxyCommand   *string            `json:"proxyCommand,omitempty"`
 	UseAgent       bool               `json:"useAgent"`
@@ -835,6 +882,16 @@ type LaunchResult struct {
 	Warning  *string       `json:"warning,omitempty"`
 }
 
+// ListeningPort defines model for ListeningPort.
+type ListeningPort struct {
+	BindAddr  string  `json:"bindAddr"`
+	ForwardId *string `json:"forwardId,omitempty"`
+	LocalOnly bool    `json:"localOnly"`
+	LocalPort *int    `json:"localPort,omitempty"`
+	Port      int     `json:"port"`
+	Process   *string `json:"process,omitempty"`
+}
+
 // LocalDocument defines model for LocalDocument.
 type LocalDocument struct {
 	Bom        bool                    `json:"bom"`
@@ -868,6 +925,28 @@ type Mutation struct {
 
 // MutationOperation defines model for Mutation.Operation.
 type MutationOperation string
+
+// PathPeek defines model for PathPeek.
+type PathPeek struct {
+	Content    *string             `json:"content,omitempty"`
+	Entries    *[]FileEntry        `json:"entries,omitempty"`
+	Kind       PathPeekKind        `json:"kind"`
+	LineEnding *PathPeekLineEnding `json:"lineEnding,omitempty"`
+	Local      bool                `json:"local"`
+	Mode       string              `json:"mode"`
+	ModifiedAt time.Time           `json:"modifiedAt"`
+	Name       string              `json:"name"`
+	Path       string              `json:"path"`
+	Reason     *string             `json:"reason,omitempty"`
+	Size       int64               `json:"size"`
+	Truncated  *bool               `json:"truncated,omitempty"`
+}
+
+// PathPeekKind defines model for PathPeek.Kind.
+type PathPeekKind string
+
+// PathPeekLineEnding defines model for PathPeek.LineEnding.
+type PathPeekLineEnding string
 
 // Prompt defines model for Prompt.
 type Prompt struct {
@@ -925,6 +1004,7 @@ type SSHConfigHost struct {
 	IdentityFiles  *[]string          `json:"identityFiles,omitempty"`
 	Importable     bool               `json:"importable"`
 	Jump           *ImportJump        `json:"jump,omitempty"`
+	Jumps          *[]ImportJump      `json:"jumps,omitempty"`
 	Port           int                `json:"port"`
 	ProxyCommand   *string            `json:"proxyCommand,omitempty"`
 	UseAgent       bool               `json:"useAgent"`
@@ -935,6 +1015,28 @@ type SSHConfigHost struct {
 type SSHConfigHosts struct {
 	Diagnostics []ImportDiagnostic `json:"diagnostics"`
 	Hosts       []SSHConfigHost    `json:"hosts"`
+}
+
+// SessionForward defines model for SessionForward.
+type SessionForward struct {
+	ActiveConnections int64     `json:"activeConnections"`
+	BytesReceived     int64     `json:"bytesReceived"`
+	BytesSent         int64     `json:"bytesSent"`
+	Id                string    `json:"id"`
+	ListenHost        string    `json:"listenHost"`
+	ListenPort        int       `json:"listenPort"`
+	RemotePort        int       `json:"remotePort"`
+	StartedAt         time.Time `json:"startedAt"`
+	TerminalId        string    `json:"terminalId"`
+	TotalConnections  int64     `json:"totalConnections"`
+}
+
+// SessionPorts defines model for SessionPorts.
+type SessionPorts struct {
+	Forwards  []SessionForward `json:"forwards"`
+	Ports     []ListeningPort  `json:"ports"`
+	Reason    *string          `json:"reason,omitempty"`
+	Supported bool             `json:"supported"`
 }
 
 // Snippet defines model for Snippet.
@@ -956,12 +1058,17 @@ type SnippetInput struct {
 
 // TerminalInfo defines model for TerminalInfo.
 type TerminalInfo struct {
+	Attached   *bool              `json:"attached,omitempty"`
+	Cols       *int               `json:"cols,omitempty"`
 	CreatedAt  time.Time          `json:"createdAt"`
 	ExitCode   *int               `json:"exitCode,omitempty"`
 	ExitSignal *string            `json:"exitSignal,omitempty"`
+	ExpiresAt  *time.Time         `json:"expiresAt,omitempty"`
 	HostId     string             `json:"hostId"`
 	Id         string             `json:"id"`
 	Name       string             `json:"name"`
+	Resumable  *bool              `json:"resumable,omitempty"`
+	Rows       *int               `json:"rows,omitempty"`
 	Status     TerminalInfoStatus `json:"status"`
 }
 
@@ -1065,10 +1172,12 @@ type Workspace struct {
 		} `json:"tabs"`
 	} `json:"layout"`
 	Preferences struct {
-		CursorStyle WorkspacePreferencesCursorStyle `json:"cursorStyle"`
-		FontSize    int                             `json:"fontSize"`
-		Keybindings map[string]string               `json:"keybindings"`
-		Scrollback  int                             `json:"scrollback"`
+		CursorStyle        WorkspacePreferencesCursorStyle `json:"cursorStyle"`
+		FontSize           int                             `json:"fontSize"`
+		Keybindings        map[string]string               `json:"keybindings"`
+		MacOptionIsMeta    *bool                           `json:"macOptionIsMeta,omitempty"`
+		PassthroughDefault *bool                           `json:"passthroughDefault,omitempty"`
+		Scrollback         int                             `json:"scrollback"`
 	} `json:"preferences"`
 	UpdatedAt *time.Time `json:"updatedAt,omitempty"`
 }
@@ -1200,6 +1309,23 @@ type MutateFileParams struct {
 	XCSRFToken CSRF `json:"X-CSRF-Token"`
 }
 
+// CreateSessionForwardParams defines parameters for CreateSessionForward.
+type CreateSessionForwardParams struct {
+	XCSRFToken CSRF `json:"X-CSRF-Token"`
+}
+
+// StopSessionForwardParams defines parameters for StopSessionForward.
+type StopSessionForwardParams struct {
+	XCSRFToken CSRF `json:"X-CSRF-Token"`
+}
+
+// PeekPathParams defines parameters for PeekPath.
+type PeekPathParams struct {
+	Path string  `form:"path" json:"path"`
+	Base *string `form:"base,omitempty" json:"base,omitempty"`
+	Alt  *string `form:"alt,omitempty" json:"alt,omitempty"`
+}
+
 // UploadFileParams defines parameters for UploadFile.
 type UploadFileParams struct {
 	Path string `form:"path" json:"path"`
@@ -1300,6 +1426,9 @@ type SaveDocumentJSONRequestBody = Document
 
 // MutateFileJSONRequestBody defines body for MutateFile for application/json ContentType.
 type MutateFileJSONRequestBody = Mutation
+
+// CreateSessionForwardJSONRequestBody defines body for CreateSessionForward for application/json ContentType.
+type CreateSessionForwardJSONRequestBody = ForwardRequest
 
 // CreateTunnelJSONRequestBody defines body for CreateTunnel for application/json ContentType.
 type CreateTunnelJSONRequestBody = TunnelInput
