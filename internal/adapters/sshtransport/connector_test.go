@@ -227,6 +227,7 @@ func writeTestKnownHosts(test *testing.T, address string, keys ...ssh.PublicKey)
 	test.Helper()
 	home := test.TempDir()
 	test.Setenv("HOME", home)
+	test.Setenv("USERPROFILE", home)
 	sshDir := filepath.Join(home, ".ssh")
 	if err := os.MkdirAll(sshDir, 0700); err != nil {
 		test.Fatal(err)

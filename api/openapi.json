@@ -2868,6 +2868,13 @@
               "$ref": "#/components/schemas/WorkspaceProject"
             }
           },
+          "forwards": {
+            "type": "array",
+            "maxItems": 200,
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceForward"
+            }
+          },
           "updatedAt": {
             "type": "string",
             "format": "date-time"
@@ -2876,6 +2883,30 @@
         "required": [
           "layout",
           "preferences"
+        ]
+      },
+      "WorkspaceForward": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "hostId": {
+            "type": "string",
+            "maxLength": 260
+          },
+          "remotePort": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "lastUsedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "hostId",
+          "remotePort",
+          "lastUsedAt"
         ]
       },
       "WorkspaceProject": {

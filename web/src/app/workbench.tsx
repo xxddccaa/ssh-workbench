@@ -43,6 +43,7 @@ import type {
   QuickConnectTarget,
   TerminalInfo,
   Workspace,
+  WorkspaceForward,
   WorkspaceProject,
 } from '../shared/api/types'
 import { useNotice } from '../shared/ui/notices'
@@ -63,6 +64,12 @@ import {
   shellCdCommand,
   toggleProjectPin,
 } from '../shared/lib/projects'
+import {
+  isPersistableForwardHost,
+  recordSavedForward,
+  removeSavedForward,
+  savedForwardsForHost,
+} from '../shared/lib/saved-forwards'
 import type { UploadItem } from '../shared/lib/upload-items'
 import { HostSidebar } from '../features/hosts/host-sidebar'
 import { HostDialog } from '../features/hosts/host-dialog'
@@ -220,6 +227,9 @@ export function Workbench({
   const [sizes, setSizes] = useState<number[]>([])
   const [preferences, setPreferences] = useState<Preferences>(defaultPreferences)
   const [projects, setProjects] = useState<WorkspaceProject[]>([])
+  const [savedForwards, setSavedForwards] = useState<WorkspaceForward[]>([])
+  const savedForwardsRef = useRef<WorkspaceForward[]>([])
+  savedForwardsRef.current = savedForwards
   const pendingProjectRef = useRef<{ hostId: string; path: string } | null>(null)
   const [restored, setRestored] = useState(false)
   const [query, setQuery] = useState('')
@@ -393,6 +403,9 @@ export function Workbench({
     const workspace = workspaceQuery.data
     setPreferences({ ...defaultPreferences, ...workspace.preferences })
     setProjects(workspace.projects ?? [])
+    const initialForwards = workspace.forwards ?? []
+    savedForwardsRef.current = initialForwards
+    setSavedForwards(initialForwards)
     if (workspace.preferences.passthroughDefault) setPassthrough(true)
     const known = new Map<string, HostProfile>([
       ...(localTerminalEnabled ? [[localProfile.id, localProfile] as const] : []),
@@ -479,14 +492,17 @@ export function Workbench({
           if (seq === saveSeqRef.current) queries.setQueryData(['workspace'], saved)
         })
         .catch((problem: unknown) => {
-          if (showError) notice(`保存项目失败：${messageOf(problem)}`)
+          if (showError) notice(`保存工作区失败：${messageOf(problem)}`)
         })
     },
     [queries, notice],
   )
 
   const buildWorkspace = useCallback(
-    (nextProjects: WorkspaceProject[] = projects): Workspace => ({
+    (
+      nextProjects: WorkspaceProject[] = projects,
+      nextForwards: WorkspaceForward[] = savedForwardsRef.current,
+    ): Workspace => ({
       layout: {
         split,
         tabs: tabs
@@ -497,6 +513,7 @@ export function Workbench({
       },
       preferences,
       projects: nextProjects,
+      forwards: nextForwards,
     }),
     [split, tabs, sizes, preferences, projects],
   )
@@ -505,11 +522,11 @@ export function Workbench({
   useEffect(() => {
     if (!restored) return
     saveTabSessions(tabs)
-    const workspace = buildWorkspace(projects)
+    const workspace = buildWorkspace(projects, savedForwards)
     latestWorkspaceRef.current = workspace
     const timer = window.setTimeout(() => persistWorkspace(workspace), 800)
     return () => clearTimeout(timer)
-  }, [restored, tabs, projects, buildWorkspace, persistWorkspace])
+  }, [restored, tabs, projects, savedForwards, buildWorkspace, persistWorkspace])
 
   useEffect(() => {
     if (!restored) return
@@ -621,6 +638,83 @@ export function Workbench({
   const sessionForRef = useRef(sessionFor)
   sessionForRef.current = sessionFor
 
+  async function restoreSavedForwards(host: HostProfile, terminalID: string, tabKey: string) {
+    if (isLocalHost(host) || !isPersistableForwardHost(host.id)) return
+    const saved = savedForwardsForHost(savedForwardsRef.current, host.id)
+    if (saved.length === 0) return
+
+    // Skip ports that are already actively forwarded on another open tab for this host
+    // so opening a second shell doesn't spawn duplicate +1 shifted listeners.
+    const siblingSessionIDs = new Set(
+      tabsRef.current
+        .filter((tab) => tab.key !== tabKey && tab.host.id === host.id && tab.session)
+        .map((tab) => tab.session!.info.id),
+    )
+    let toRestore = saved
+    if (siblingSessionIDs.size > 0) {
+      try {
+        const liveForwards = await api.forwards()
+        const activePorts = new Set(
+          liveForwards
+            .filter((item) => siblingSessionIDs.has(item.terminalId))
+            .map((item) => item.remotePort),
+        )
+        toRestore = saved.filter((item) => !activePorts.has(item.remotePort))
+      } catch {
+        // Proceed with restoring all saved ports if the status lookup fails.
+      }
+    }
+    if (toRestore.length === 0) return
+
+    const results = await Promise.allSettled(
+      toRestore.map((item) => api.createSessionForward(terminalID, item.remotePort)),
+    )
+    const restoredSummary: string[] = []
+    const failedPorts: number[] = []
+    results.forEach((outcome, index) => {
+      const port = toRestore[index].remotePort
+      if (outcome.status === 'fulfilled') {
+        restoredSummary.push(`${port} → :${outcome.value.listenPort}`)
+      } else {
+        failedPorts.push(port)
+      }
+    })
+    void queries.invalidateQueries({ queryKey: ['forwards'] })
+    void queries.invalidateQueries({ queryKey: ['sessionPorts', terminalID] })
+    if (restoredSummary.length > 0 && failedPorts.length === 0) {
+      notice(`已自动恢复 ${restoredSummary.length} 个端口转发：${restoredSummary.join('，')}`)
+    } else if (restoredSummary.length > 0) {
+      notice(
+        `已自动恢复 ${restoredSummary.length} 个端口转发：${restoredSummary.join('，')}；失败：${failedPorts.join('、')}`,
+      )
+    } else if (failedPorts.length > 0) {
+      notice(`自动恢复端口转发失败：${failedPorts.join('、')}`)
+    }
+  }
+
+  function rememberForward(terminalID: string, remotePort: number) {
+    const tab = tabsRef.current.find((item) => item.session?.info.id === terminalID)
+    if (!tab || isLocalHost(tab.host) || !isPersistableForwardHost(tab.host.id)) return
+    const next = recordSavedForward(savedForwardsRef.current, tab.host.id, remotePort)
+    savedForwardsRef.current = next
+    setSavedForwards(next)
+    const ws = buildWorkspace(projects, next)
+    latestWorkspaceRef.current = ws
+    persistWorkspace(ws, true)
+  }
+
+  function forgetForward(terminalID: string, remotePort: number) {
+    const tab = tabsRef.current.find((item) => item.session?.info.id === terminalID)
+    if (!tab || isLocalHost(tab.host) || !isPersistableForwardHost(tab.host.id)) return
+    const next = removeSavedForward(savedForwardsRef.current, tab.host.id, remotePort)
+    if (next.length === savedForwardsRef.current.length) return
+    savedForwardsRef.current = next
+    setSavedForwards(next)
+    const ws = buildWorkspace(projects, next)
+    latestWorkspaceRef.current = ws
+    persistWorkspace(ws, true)
+  }
+
   function completeConnection(host: HostProfile, replaceKey: string | undefined, result: LaunchResult) {
     if (!result.terminal) return
     const key = replaceKey ?? crypto.randomUUID()
@@ -665,6 +759,7 @@ export function Workbench({
       } else {
         setFilesVisible(true)
       }
+      void restoreSavedForwards(host, result.terminal.id, key)
     }
     void queries.invalidateQueries({ queryKey: ['hosts'] })
   }
@@ -1860,6 +1955,8 @@ export function Workbench({
               }
               activeHostName={active?.host.name}
               toggleKeys={currentBindings['tunnels.toggle']}
+              onForwardStarted={rememberForward}
+              onForwardStopped={forgetForward}
               onClose={() => {
                 setDrawer(null)
                 activeSession?.controller.focus()

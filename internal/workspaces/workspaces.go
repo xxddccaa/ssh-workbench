@@ -53,11 +53,18 @@ type Project struct {
 	LastUsedAt time.Time `json:"lastUsedAt"`
 }
 
+type SavedForward struct {
+	HostID     string    `json:"hostId"`
+	RemotePort int       `json:"remotePort"`
+	LastUsedAt time.Time `json:"lastUsedAt"`
+}
+
 type Workspace struct {
-	Layout      Layout      `json:"layout"`
-	Preferences Preferences `json:"preferences"`
-	Projects    []Project   `json:"projects"`
-	UpdatedAt   time.Time   `json:"updatedAt"`
+	Layout      Layout         `json:"layout"`
+	Preferences Preferences    `json:"preferences"`
+	Projects    []Project      `json:"projects"`
+	Forwards    []SavedForward `json:"forwards"`
+	UpdatedAt   time.Time      `json:"updatedAt"`
 }
 
 type Settings interface {
@@ -74,7 +81,7 @@ func New(settings Settings) *Service {
 }
 
 func Default() Workspace {
-	return Workspace{Layout: Layout{Split: "single", Tabs: []Tab{}, Sizes: []float64{}}, Preferences: Preferences{FontSize: 14, Scrollback: 5000, CursorStyle: "bar", Keybindings: map[string]string{}}, Projects: []Project{}}
+	return Workspace{Layout: Layout{Split: "single", Tabs: []Tab{}, Sizes: []float64{}}, Preferences: Preferences{FontSize: 14, Scrollback: 5000, CursorStyle: "bar", Keybindings: map[string]string{}}, Projects: []Project{}, Forwards: []SavedForward{}}
 }
 
 func (service *Service) Get(ctx context.Context) (Workspace, error) {
@@ -88,6 +95,9 @@ func (service *Service) Get(ctx context.Context) (Workspace, error) {
 	}
 	if workspace.Projects == nil {
 		workspace.Projects = []Project{}
+	}
+	if workspace.Forwards == nil {
+		workspace.Forwards = []SavedForward{}
 	}
 	return workspace, nil
 }
@@ -141,6 +151,17 @@ func Validate(workspace Workspace) error {
 			return fault.New(400, "invalid_project", "项目名称不超过 80 个字符。")
 		}
 	}
+	if len(workspace.Forwards) > 200 {
+		return fault.New(400, "invalid_forward", "保存的端口转发数量超出上限（200）。")
+	}
+	for _, forward := range workspace.Forwards {
+		if forward.HostID == "" || len(forward.HostID) > 260 {
+			return fault.New(400, "invalid_forward", "端口转发关联的主机标识无效。")
+		}
+		if forward.RemotePort < 1 || forward.RemotePort > 65535 {
+			return fault.New(400, "invalid_forward", "端口转发的远端端口须为 1–65535。")
+		}
+	}
 	return nil
 }
 
@@ -156,6 +177,9 @@ func (service *Service) Put(ctx context.Context, workspace Workspace) (Workspace
 	}
 	if workspace.Projects == nil {
 		workspace.Projects = []Project{}
+	}
+	if workspace.Forwards == nil {
+		workspace.Forwards = []SavedForward{}
 	}
 	if err := Validate(workspace); err != nil {
 		return Workspace{}, err

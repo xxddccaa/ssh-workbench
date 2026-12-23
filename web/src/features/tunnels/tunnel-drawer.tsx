@@ -13,10 +13,11 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCw,
   Square,
   Trash2,
 } from 'lucide-react'
-import { api, messageOf } from '../../shared/api/client'
+import { api, ApiError, messageOf } from '../../shared/api/client'
 import type {
   AuthState,
   HostProfile,
@@ -105,6 +106,8 @@ export function TunnelDrawer({
   activeTerminalID,
   activeHostName,
   toggleKeys,
+  onForwardStarted,
+  onForwardStopped,
   onClose,
 }: {
   auth: AuthState
@@ -112,6 +115,8 @@ export function TunnelDrawer({
   activeTerminalID?: string
   activeHostName?: string
   toggleKeys?: string
+  onForwardStarted?: (terminalID: string, remotePort: number) => void
+  onForwardStopped?: (terminalID: string, remotePort: number) => void
   onClose: () => void
 }) {
   const tunnels = useQuery({ queryKey: ['tunnels'], queryFn: api.tunnels, refetchInterval: 3000 })
@@ -136,6 +141,7 @@ export function TunnelDrawer({
   const [pendingPorts, setPendingPorts] = useState<ReadonlySet<number>>(new Set())
   const [pendingOtherForwards, setPendingOtherForwards] = useState<ReadonlySet<string>>(new Set())
   const [quickSubmitting, setQuickSubmitting] = useState(false)
+  const [restartingAll, setRestartingAll] = useState(false)
   const [quickPort, setQuickPort] = useState('')
   const [quickError, setQuickError] = useState('')
   const [showSystemPorts, setShowSystemPorts] = useState(false)
@@ -254,6 +260,7 @@ export function TunnelDrawer({
     try {
       const created = await api.createSessionForward(activeTerminalID, port)
       applyForwardToCache(activeTerminalID, created)
+      onForwardStarted?.(activeTerminalID, port)
       void queries.invalidateQueries({ queryKey: ['forwards'] })
       if (fromQuickForm) setQuickPort('')
       notice(
@@ -288,12 +295,96 @@ export function TunnelDrawer({
     try {
       await api.stopSessionForward(activeTerminalID, forwardID)
       removeForwardFromCache(activeTerminalID, forwardID)
+      onForwardStopped?.(activeTerminalID, remotePort)
       void queries.invalidateQueries({ queryKey: ['forwards'] })
     } catch (problem) {
       notice(messageOf(problem))
     } finally {
       inflightPorts.current.delete(remotePort)
       setPendingPorts(new Set(inflightPorts.current))
+    }
+  }
+
+  async function restartForward(forwardID: string, remotePort: number) {
+    if (!activeTerminalID || inflightPorts.current.has(remotePort)) return
+    inflightPorts.current.add(remotePort)
+    setPendingPorts(new Set(inflightPorts.current))
+    try {
+      try {
+        await api.stopSessionForward(activeTerminalID, forwardID)
+      } catch (problem) {
+        if (!(problem instanceof ApiError && problem.code === 'forward_not_found')) throw problem
+      }
+      removeForwardFromCache(activeTerminalID, forwardID)
+      const created = await api.createSessionForward(activeTerminalID, remotePort)
+      applyForwardToCache(activeTerminalID, created)
+      onForwardStarted?.(activeTerminalID, remotePort)
+      notice(
+        `已重启转发 :${remotePort} → ${created.listenHost}:${created.listenPort}${forwardHint(remotePort, created.listenPort)}`,
+      )
+    } catch (problem) {
+      notice(`重启 :${remotePort} 失败：${messageOf(problem)}`)
+    } finally {
+      void queries.invalidateQueries({ queryKey: ['forwards'] })
+      void queries.invalidateQueries({ queryKey: ['sessionPorts', activeTerminalID] })
+      inflightPorts.current.delete(remotePort)
+      setPendingPorts(new Set(inflightPorts.current))
+    }
+  }
+
+  async function restartAllForwards() {
+    if (!activeTerminalID || activeForwards.length === 0 || restartingAll) return
+    const targets = [...activeForwards].sort((a, b) => a.remotePort - b.remotePort)
+    if (targets.some((item) => inflightPorts.current.has(item.remotePort))) return
+    for (const item of targets) inflightPorts.current.add(item.remotePort)
+    setPendingPorts(new Set(inflightPorts.current))
+    setRestartingAll(true)
+    try {
+      const stopOutcomes = await Promise.allSettled(
+        targets.map((item) => api.stopSessionForward(activeTerminalID, item.id)),
+      )
+      const toRecreate: SessionForward[] = []
+      const failedPorts: number[] = []
+      stopOutcomes.forEach((outcome, index) => {
+        const target = targets[index]
+        if (
+          outcome.status === 'fulfilled' ||
+          (outcome.reason instanceof ApiError && outcome.reason.code === 'forward_not_found')
+        ) {
+          removeForwardFromCache(activeTerminalID, target.id)
+          toRecreate.push(target)
+        } else {
+          failedPorts.push(target.remotePort)
+        }
+      })
+
+      const restartedSummary: string[] = []
+      for (const target of toRecreate) {
+        try {
+          const created = await api.createSessionForward(activeTerminalID, target.remotePort)
+          applyForwardToCache(activeTerminalID, created)
+          onForwardStarted?.(activeTerminalID, target.remotePort)
+          restartedSummary.push(`${target.remotePort} → :${created.listenPort}`)
+        } catch {
+          failedPorts.push(target.remotePort)
+        }
+      }
+
+      if (restartedSummary.length > 0 && failedPorts.length === 0) {
+        notice(`已重启 ${restartedSummary.length} 个端口转发：${restartedSummary.join('，')}`)
+      } else if (restartedSummary.length > 0) {
+        notice(
+          `已重启 ${restartedSummary.length} 个端口转发：${restartedSummary.join('，')}；失败：${failedPorts.join('、')}`,
+        )
+      } else if (failedPorts.length > 0) {
+        notice(`重启端口转发失败：${failedPorts.join('、')}`)
+      }
+    } finally {
+      void queries.invalidateQueries({ queryKey: ['forwards'] })
+      void queries.invalidateQueries({ queryKey: ['sessionPorts', activeTerminalID] })
+      for (const item of targets) inflightPorts.current.delete(item.remotePort)
+      setPendingPorts(new Set(inflightPorts.current))
+      setRestartingAll(false)
     }
   }
 
@@ -304,10 +395,37 @@ export function TunnelDrawer({
     try {
       await api.stopSessionForward(forward.terminalId, forward.id)
       removeForwardFromCache(forward.terminalId, forward.id)
+      onForwardStopped?.(forward.terminalId, forward.remotePort)
       void queries.invalidateQueries({ queryKey: ['forwards'] })
     } catch (problem) {
       notice(messageOf(problem))
     } finally {
+      inflightOther.current.delete(forward.id)
+      setPendingOtherForwards(new Set(inflightOther.current))
+    }
+  }
+
+  async function restartOtherForward(forward: SessionForward) {
+    if (inflightOther.current.has(forward.id)) return
+    inflightOther.current.add(forward.id)
+    setPendingOtherForwards(new Set(inflightOther.current))
+    try {
+      try {
+        await api.stopSessionForward(forward.terminalId, forward.id)
+      } catch (problem) {
+        if (!(problem instanceof ApiError && problem.code === 'forward_not_found')) throw problem
+      }
+      removeForwardFromCache(forward.terminalId, forward.id)
+      const created = await api.createSessionForward(forward.terminalId, forward.remotePort)
+      applyForwardToCache(forward.terminalId, created)
+      onForwardStarted?.(forward.terminalId, forward.remotePort)
+      notice(
+        `已重启转发 :${forward.remotePort} → ${created.listenHost}:${created.listenPort}${forwardHint(forward.remotePort, created.listenPort)}`,
+      )
+    } catch (problem) {
+      notice(`重启 :${forward.remotePort} 失败：${messageOf(problem)}`)
+    } finally {
+      void queries.invalidateQueries({ queryKey: ['forwards'] })
       inflightOther.current.delete(forward.id)
       setPendingOtherForwards(new Set(inflightOther.current))
     }
@@ -422,7 +540,7 @@ export function TunnelDrawer({
                 </button>
               </form>
               <p className="quick-forward-hint">
-                只需填写服务器端口：默认映射同端口，不可用依次尝试 +1、+2，均不可用自动随机。
+                只需填写服务器端口：默认映射同端口，不可用依次尝试 +1、+2，均不可用自动随机；已记住的端口在重连时会自动恢复，点「停止」会取消自动恢复。
               </p>
               {quickError && (
                 <div className="quick-forward-error" role="alert">
@@ -441,6 +559,22 @@ export function TunnelDrawer({
                   )}
                 </div>
                 <div className="discovered-heading-right">
+                  {activeForwards.length > 0 && (
+                    <button
+                      type="button"
+                      className="text-button tunnel-restart-all"
+                      disabled={
+                        restartingAll ||
+                        activeForwards.some((item) => pendingPorts.has(item.remotePort))
+                      }
+                      title="关闭当前会话所有旧转发监听并重建"
+                      aria-label="重启全部转发"
+                      onClick={() => void restartAllForwards()}
+                    >
+                      <RotateCw size={12} className={restartingAll ? 'spin' : ''} />
+                      全部重启
+                    </button>
+                  )}
                   <label className="checkbox-label">
                     <input
                       type="checkbox"
@@ -507,6 +641,16 @@ export function TunnelDrawer({
                                 onClick={() => void copyAddress(copyValue)}
                               >
                                 <ClipboardCopy size={13} />
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-button"
+                                disabled={busyPort}
+                                title="重启此转发（关闭旧监听并重建）"
+                                aria-label={`重启转发端口 ${item.port}`}
+                                onClick={() => void restartForward(item.forwardId!, item.port)}
+                              >
+                                <RotateCw size={13} className={busyPort ? 'spin' : ''} />
                               </button>
                               <button
                                 type="button"
@@ -604,6 +748,16 @@ export function TunnelDrawer({
                           onClick={() => void copyAddress(copyValue)}
                         >
                           <ClipboardCopy size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-button"
+                          disabled={busy}
+                          title="重启此转发（关闭旧监听并重建）"
+                          aria-label={`重启转发端口 ${fwd.remotePort}`}
+                          onClick={() => void restartOtherForward(fwd)}
+                        >
+                          <RotateCw size={13} className={busy ? 'spin' : ''} />
                         </button>
                         <button
                           type="button"

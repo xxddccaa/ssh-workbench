@@ -128,12 +128,15 @@ func TestServiceDetachedLargeOutputDoesNotBlockAndRestoresLatestScreen(test *tes
 	session.Detach()
 
 	// Write > 10 MiB (larger than Stream BufferLimit of 8 MiB) while detached.
+	// Use 16 KiB chunks so the test measures overflow backpressure rather than
+	// 100k+ individual io.Pipe round-trips under -race on slower CI runners.
 	line := strings.Repeat("x", 90) + " TAIL-OLD\r\n"
+	chunk := []byte(strings.Repeat(line, 160))
 	written := 0
 	done := make(chan error, 1)
 	go func() {
 		for written < 10*1024*1024 {
-			n, err := connector.shells[0].outW.Write([]byte(line))
+			n, err := connector.shells[0].outW.Write(chunk)
 			if err != nil {
 				done <- err
 				return

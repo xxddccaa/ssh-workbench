@@ -1164,7 +1164,8 @@ type VaultUnlock struct {
 
 // Workspace defines model for Workspace.
 type Workspace struct {
-	Layout struct {
+	Forwards *[]WorkspaceForward `json:"forwards,omitempty"`
+	Layout   struct {
 		Sizes []float32            `json:"sizes"`
 		Split WorkspaceLayoutSplit `json:"split"`
 		Tabs  []struct {
@@ -1189,6 +1190,13 @@ type WorkspaceLayoutSplit string
 
 // WorkspacePreferencesCursorStyle defines model for Workspace.Preferences.CursorStyle.
 type WorkspacePreferencesCursorStyle string
+
+// WorkspaceForward defines model for WorkspaceForward.
+type WorkspaceForward struct {
+	HostId     string    `json:"hostId"`
+	LastUsedAt time.Time `json:"lastUsedAt"`
+	RemotePort int       `json:"remotePort"`
+}
 
 // WorkspaceProject defines model for WorkspaceProject.
 type WorkspaceProject struct {

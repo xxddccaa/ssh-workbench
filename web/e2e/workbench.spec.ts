@@ -525,6 +525,13 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
     const forwardedPort = Number(new URL(forwardedURL!).port)
     expect(forwardedPort).not.toBe(echoPortNum)
     expect(await echoThrough(forwardedPort, '快速转发 quick')).toBe('快速转发 quick')
+    // Quick forward is persisted to SQLite workspace.forwards for automatic restore on reconnect.
+    await expect
+      .poll(async () => {
+        const ws = await (await page.request.get(`${baseURL}/api/v1/workspace`)).json()
+        return (ws.forwards ?? []).some((f: { remotePort: number }) => f.remotePort === echoPortNum)
+      })
+      .toBe(true)
     // Floating overlay must not shrink or jump the main terminal height after data renders.
     const paneAfter = await page.locator('.terminal-pane.active').boundingBox()
     expect(paneAfter?.height).toBe(paneBefore?.height)
@@ -533,8 +540,32 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
     await expect(tunnelButton).toContainText('1')
     await tunnelButton.click()
     await expect(drawer).toContainText('1 已转发')
+    // Restart single forward and restart all active forwards without dropping persistence.
+    await drawer.getByRole('button', { name: `重启转发端口 ${echoPortNum}` }).click()
+    await expect(page.locator('.toast')).toContainText(`已重启转发 :${echoPortNum}`)
+    const restartedSingleURL = await drawer.locator('.discovered-link').first().getAttribute('href')
+    const restartedSinglePort = Number(new URL(restartedSingleURL!).port)
+    expect(await echoThrough(restartedSinglePort, '重启单条')).toBe('重启单条')
+    await drawer.getByRole('button', { name: '重启全部转发' }).click()
+    await expect(page.locator('.toast')).toContainText(`已重启 1 个端口转发：${echoPortNum}`)
+    const restartedAllURL = await drawer.locator('.discovered-link').first().getAttribute('href')
+    const restartedAllPort = Number(new URL(restartedAllURL!).port)
+    expect(await echoThrough(restartedAllPort, '重启全部')).toBe('重启全部')
+    await expect
+      .poll(async () => {
+        const ws = await (await page.request.get(`${baseURL}/api/v1/workspace`)).json()
+        return (ws.forwards ?? []).some((f: { remotePort: number }) => f.remotePort === echoPortNum)
+      })
+      .toBe(true)
     await drawer.getByRole('button', { name: `停止转发端口 ${echoPortNum}` }).click()
     await expect(drawer).not.toContainText('1 已转发')
+    // Explicitly stopping removes the forward from SQLite workspace.forwards.
+    await expect
+      .poll(async () => {
+        const ws = await (await page.request.get(`${baseURL}/api/v1/workspace`)).json()
+        return (ws.forwards ?? []).some((f: { remotePort: number }) => f.remotePort === echoPortNum)
+      })
+      .toBe(false)
     // Verify nested dialog Escape closes only the child dialog.
     await drawer.getByRole('button', { name: '新建隧道' }).click()
     const dialog = page.getByRole('dialog', { name: '新建隧道' })
@@ -647,6 +678,23 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
     await settings.getByRole('button', { name: '启用凭据库' }).click()
     await expect(settings).toContainText('已解锁')
     await settings.getByRole('button', { name: '关闭对话框' }).click()
+    // Save a session forward on 中文验收主机 before closing the tab (without stopping it),
+    // then confirm a fresh reconnect restores it automatically from SQLite workspace.forwards.
+    const echoPortNum = Number(echoPort())
+    const tunnelButton = page.getByRole('button', { name: '显示端口转发隧道' })
+    await tunnelButton.click()
+    const drawer = page.getByRole('dialog', { name: '端口转发隧道' })
+    const quickInput = drawer.getByLabel('服务器端口')
+    await quickInput.fill(String(echoPortNum))
+    await quickInput.press('Enter')
+    await expect(drawer).toContainText('1 已转发')
+    await drawer.getByRole('button', { name: '关闭对话框' }).click()
+    await expect
+      .poll(async () => {
+        const ws = await (await page.request.get(`${baseURL}/api/v1/workspace`)).json()
+        return (ws.forwards ?? []).some((f: { remotePort: number }) => f.remotePort === echoPortNum)
+      })
+      .toBe(true)
     // Explicitly close the live resumed tab to verify fresh credential-saving login.
     await page.getByRole('button', { name: '关闭标签 中文验收主机' }).click()
     const hostsTab = page.getByRole('tab', { name: '主机' })
@@ -661,6 +709,18 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
     await connectDialog.getByRole('button', { name: '连接主机', exact: true }).click()
     await expect(connectDialog).not.toBeVisible()
     await expect(page.locator('.terminal-pane.active .terminal-toolbar')).toContainText('已连接')
+    await expect
+      .poll(async () => {
+        const live = await (await page.request.get(`${baseURL}/api/v1/forwards`)).json()
+        return live.some((f: { remotePort: number }) => f.remotePort === echoPortNum)
+      })
+      .toBe(true)
+    await expect(tunnelButton).toContainText('1')
+    await tunnelButton.click()
+    await expect(drawer).toContainText('1 已转发')
+    await drawer.getByRole('button', { name: `停止转发端口 ${echoPortNum}` }).click()
+    await expect(drawer).not.toContainText('1 已转发')
+    await drawer.getByRole('button', { name: '关闭对话框' }).click()
     const records = await (await page.request.get(`${baseURL}/api/v1/credentials`)).json()
     expect(records).toHaveLength(1)
     expect(JSON.stringify(records)).not.toContain('local-fixture-only')

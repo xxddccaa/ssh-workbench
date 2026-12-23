@@ -1037,6 +1037,7 @@ export interface components {
             password?: string;
         };
         Workspace: {
+            forwards?: components["schemas"]["WorkspaceForward"][];
             layout: {
                 sizes: number[];
                 split: "single" | "columns" | "rows" | "grid";
@@ -1057,6 +1058,11 @@ export interface components {
             };
             projects?: components["schemas"]["WorkspaceProject"][];
             updatedAt?: string;
+        };
+        WorkspaceForward: {
+            hostId: string;
+            lastUsedAt: string;
+            remotePort: number;
         };
         WorkspaceProject: {
             hostId: string;

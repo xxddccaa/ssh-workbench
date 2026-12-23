@@ -10,6 +10,7 @@ func TestWorkspaceValidation(test *testing.T) {
 	valid.Layout = Layout{Split: "grid", Tabs: []Tab{{HostID: "a"}}, Sizes: []float64{40, 60}}
 	valid.Preferences.Keybindings = map[string]string{"tab.next": "Alt+Shift+ArrowRight", "files.toggle": ""}
 	valid.Projects = []Project{{HostID: "a", Path: "/workspace/app", Name: "app", Pinned: true, LastUsedAt: time.Now().UTC()}}
+	valid.Forwards = []SavedForward{{HostID: "a", RemotePort: 8125, LastUsedAt: time.Now().UTC()}}
 	if err := Validate(valid); err != nil {
 		test.Fatal(err)
 	}
@@ -45,11 +46,21 @@ func TestWorkspaceValidation(test *testing.T) {
 		"too many projects": func(workspace *Workspace) {
 			workspace.Projects = make([]Project, 201)
 		},
+		"forward empty host": func(workspace *Workspace) {
+			workspace.Forwards = []SavedForward{{HostID: "", RemotePort: 3000}}
+		},
+		"forward bad port": func(workspace *Workspace) {
+			workspace.Forwards = []SavedForward{{HostID: "a", RemotePort: 65536}}
+		},
+		"too many forwards": func(workspace *Workspace) {
+			workspace.Forwards = make([]SavedForward, 201)
+		},
 	} {
 		candidate := valid
 		candidate.Layout.Tabs = append([]Tab(nil), valid.Layout.Tabs...)
 		candidate.Preferences.Keybindings = map[string]string{}
 		candidate.Projects = append([]Project(nil), valid.Projects...)
+		candidate.Forwards = append([]SavedForward(nil), valid.Forwards...)
 		mutate(&candidate)
 		if Validate(candidate) == nil {
 			test.Errorf("%s accepted", name)

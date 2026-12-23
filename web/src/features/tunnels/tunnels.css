@@ -70,6 +70,13 @@
   gap: 6px;
   min-width: 0;
 }
+.tunnel-restart-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
 .discovered-heading strong {
   color: var(--strong);
   font-weight: 600;
