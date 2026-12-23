@@ -25,6 +25,7 @@ export interface TerminalOptions {
   scrollback: number
   cursorStyle: 'bar' | 'block' | 'underline'
   macOptionIsMeta?: boolean
+  metaCSendsInterrupt?: boolean
 }
 
 export interface ExitState {
@@ -104,6 +105,7 @@ export class TerminalController {
   private status: TerminalStatus = 'connecting'
   private exit: ExitState = {}
   private lastInputNotice = 0
+  private metaCSendsInterrupt: boolean
 
   constructor(
     readonly id: string,
@@ -120,6 +122,7 @@ export class TerminalController {
     resume = false,
   ) {
     this.resumeOnConnect = resume
+    this.metaCSendsInterrupt = options.metaCSendsInterrupt ?? false
     this.surface.className = 'terminal-surface'
     this.terminal = new Terminal({
       allowProposedApi: true,
@@ -219,6 +222,15 @@ export class TerminalController {
         if (this.terminal.hasSelection()) {
           event.preventDefault()
           void this.copySelection()
+        } else if (
+          this.metaCSendsInterrupt &&
+          event.metaKey &&
+          !event.ctrlKey &&
+          !event.shiftKey &&
+          !event.altKey
+        ) {
+          event.preventDefault()
+          this.send(new Uint8Array([3]))
         }
         return false
       }
@@ -354,6 +366,7 @@ export class TerminalController {
     if (current.cursorStyle !== options.cursorStyle) current.cursorStyle = options.cursorStyle
     const macMeta = options.macOptionIsMeta ?? true
     if (current.macOptionIsMeta !== macMeta) current.macOptionIsMeta = macMeta
+    this.metaCSendsInterrupt = options.metaCSendsInterrupt ?? false
     this.resize()
   }
 

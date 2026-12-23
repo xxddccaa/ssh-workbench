@@ -332,7 +332,7 @@ export function HostSidebar({
                               <button
                                 type="button"
                                 className="host-project-open"
-                                title={`打开项目 ${project.path}`}
+                                title={`打开项目并 cd 到 ${project.path}`}
                                 onClick={() => onOpenProject(host, project.path)}
                               >
                                 <Folder size={11} className="folder-icon" />

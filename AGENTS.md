@@ -1,6 +1,6 @@
 # SSH Workbench (`sshw`) development
 
-Current scope (`v0.4.1+`, CLI binary `sshw` at `cmd/sshw`, GitHub `xxddccaa/ssh-workbench`): usability-first SSH workbench with direct-open deployment, persistent backend VT screens, and full local OpenSSH `~/.ssh/config` compatibility. Read `docs/07-v0.3-handoff.md` for the v0.3.x codebase map, release pipeline, and solved pitfalls, and `docs/05-current-implementation.md` for the original V1 baseline.
+Current scope (`v0.5.0+`, CLI binary `sshw` at `cmd/sshw`, GitHub `xxddccaa/ssh-workbench`): usability-first SSH workbench with direct-open deployment, persistent backend VT screens, and full local OpenSSH `~/.ssh/config` compatibility. Read `docs/07-v0.3-handoff.md` for the v0.3.x codebase map, release pipeline, and solved pitfalls, and `docs/05-current-implementation.md` for the original V1 baseline.
 
 ## Boundaries
 

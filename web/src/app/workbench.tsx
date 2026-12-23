@@ -331,12 +331,14 @@ export function Workbench({
       scrollback: preferences.scrollback,
       cursorStyle: preferences.cursorStyle,
       macOptionIsMeta: preferences.macOptionIsMeta ?? true,
+      metaCSendsInterrupt: !!preferences.metaCSendsInterrupt,
     }),
     [
       preferences.fontSize,
       preferences.scrollback,
       preferences.cursorStyle,
       preferences.macOptionIsMeta,
+      preferences.metaCSendsInterrupt,
     ],
   )
 
@@ -650,6 +652,7 @@ export function Workbench({
           serial: (prev?.serial ?? 0) + 1,
         }))
         setProjects((previous) => recordProjectVisit(previous, host.id, pendingProject.path))
+        scheduleAutoCd(session, pendingProject.path)
       }
       if (filesDock === 'left') {
         setSidebar(true)
@@ -1086,6 +1089,35 @@ export function Workbench({
     }
   }
 
+  function scheduleAutoCd(session: Session, rawPath: string) {
+    const cmd = shellCdCommand(rawPath)
+    if (!cmd) return
+    let done = false
+    const fire = () => {
+      if (done) return
+      done = true
+      unsubscribe()
+      window.setTimeout(() => {
+        if (!session.controller.ready()) return
+        if (session.controller.terminal.buffer.active.type === 'alternate') {
+          notice('检测到终端正在运行全屏程序，未自动执行 cd。')
+          return
+        }
+        session.controller.sendText(cmd)
+        session.controller.focus()
+      }, 250)
+    }
+    const unsubscribe = session.controller.subscribe(() => {
+      const state = session.controller.snapshot()
+      if (state === 'connected') fire()
+      else if (state === 'exited' || state === 'disconnected') {
+        done = true
+        unsubscribe()
+      }
+    })
+    if (session.controller.snapshot() === 'connected') fire()
+  }
+
   function openHostProject(host: HostProfile, path: string) {
     const existingTab = tabsRef.current.find((tab) => tab.host.id === host.id)
     if (existingTab?.session) {
@@ -1100,6 +1132,7 @@ export function Workbench({
       } else {
         setFilesVisible(true)
       }
+      scheduleAutoCd(existingTab.session, path)
       return
     }
     pendingProjectRef.current = { hostId: host.id, path }

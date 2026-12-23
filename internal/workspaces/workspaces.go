@@ -36,12 +36,13 @@ type Layout struct {
 }
 
 type Preferences struct {
-	FontSize           int               `json:"fontSize"`
-	Scrollback         int               `json:"scrollback"`
-	CursorStyle        string            `json:"cursorStyle"`
-	Keybindings        map[string]string `json:"keybindings"`
-	PassthroughDefault bool              `json:"passthroughDefault,omitempty"`
-	MacOptionIsMeta    *bool             `json:"macOptionIsMeta,omitempty"`
+	FontSize            int               `json:"fontSize"`
+	Scrollback          int               `json:"scrollback"`
+	CursorStyle         string            `json:"cursorStyle"`
+	Keybindings         map[string]string `json:"keybindings"`
+	PassthroughDefault  bool              `json:"passthroughDefault,omitempty"`
+	MacOptionIsMeta     *bool             `json:"macOptionIsMeta,omitempty"`
+	MetaCSendsInterrupt bool              `json:"metaCSendsInterrupt,omitempty"`
 }
 
 type Project struct {

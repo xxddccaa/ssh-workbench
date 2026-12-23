@@ -159,6 +159,23 @@
   background: var(--bg);
 }
 
+.quick-peek-content.html-preview {
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  background: #ffffff;
+}
+
+.quick-peek-html-frame {
+  width: 100%;
+  height: 100%;
+  flex: 1;
+  min-height: 0;
+  border: 0;
+  display: block;
+  background: #ffffff;
+}
+
 .quick-peek-state {
   display: flex;
   flex-direction: column;

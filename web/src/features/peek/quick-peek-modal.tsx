@@ -38,6 +38,14 @@ function isMarkdownPath(value: string): boolean {
   return /\.(md|markdown|mdx)$/i.test(value)
 }
 
+function isHtmlPath(value: string): boolean {
+  return /\.(html|htm)$/i.test(value)
+}
+
+function isRenderablePath(value: string): boolean {
+  return isMarkdownPath(value) || isHtmlPath(value)
+}
+
 const PEEK_SIZE_STORAGE = 'sshw.quickPeekSize.v1'
 
 interface PeekSize {
@@ -127,7 +135,7 @@ export function QuickPeekModal({
   const sizeRef = useRef(size)
   sizeRef.current = size
   const [viewMode, setViewMode] = useState<'rendered' | 'source'>(() =>
-    isMarkdownPath(target.alt ?? target.path) && !target.line ? 'rendered' : 'source',
+    isRenderablePath(target.alt ?? target.path) && !target.line ? 'rendered' : 'source',
   )
   const highlightedLineRef = useRef<HTMLDivElement>(null)
 
@@ -197,10 +205,12 @@ export function QuickPeekModal({
 
   const data = peek.data
   const markdown = !!data && data.kind === 'file' && isMarkdownPath(data.path)
+  const htmlFile = !!data && data.kind === 'file' && isHtmlPath(data.path)
+  const renderable = markdown || htmlFile
 
   useEffect(() => {
     if (data?.kind === 'file') {
-      setViewMode(isMarkdownPath(data.path) && !target.line ? 'rendered' : 'source')
+      setViewMode(isRenderablePath(data.path) && !target.line ? 'rendered' : 'source')
     }
   }, [data?.path, data?.kind, target.line])
 
@@ -281,7 +291,7 @@ export function QuickPeekModal({
                 上级目录
               </button>
             )}
-            {markdown && !data.truncated && (
+            {renderable && !data.truncated && (
               <div className="peek-mode-switch" role="group" aria-label="预览模式">
                 <button
                   type="button"
@@ -302,6 +312,14 @@ export function QuickPeekModal({
                   源码
                 </button>
               </div>
+            )}
+            {htmlFile && !data.truncated && viewMode === 'rendered' && (
+              <span
+                className="subtle-badge"
+                title="在隔离沙箱中渲染 HTML/CSS/SVG，禁用脚本且无法访问工作台或会话凭据"
+              >
+                沙箱预览（禁用脚本）
+              </span>
             )}
             {target.line && data?.kind === 'file' && (
               <span className="config-badge">第 {target.line} 行</span>
@@ -399,7 +417,9 @@ export function QuickPeekModal({
           </div>
         </div>
 
-        <div className="quick-peek-content">
+        <div
+          className={`quick-peek-content ${viewMode === 'rendered' && htmlFile && !data?.truncated ? 'html-preview' : ''}`}
+        >
           {peek.isPending ? (
             <div className="quick-peek-state" role="status">
               <LoaderCircle size={18} className="spin" />
@@ -471,6 +491,14 @@ export function QuickPeekModal({
             </div>
           ) : viewMode === 'rendered' && markdown ? (
             <MarkdownView content={data?.content ?? ''} />
+          ) : viewMode === 'rendered' && htmlFile ? (
+            <iframe
+              sandbox=""
+              referrerPolicy="no-referrer"
+              title={data?.name ?? 'HTML 预览'}
+              className="quick-peek-html-frame"
+              srcDoc={data?.content ?? ''}
+            />
           ) : (
             <div className="quick-peek-code" role="region" aria-label="文件内容">
               {lines.map((line, index) => {

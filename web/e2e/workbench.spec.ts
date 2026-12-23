@@ -190,7 +190,10 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
     await page.keyboard.press('Escape')
     await page.getByRole('tab', { name: '主机' }).click()
     await expect(page.locator('.host-projects')).toContainText('workspace')
-    await page.getByRole('tab', { name: '文件' }).click()
+    await page.locator('.host-projects .host-project-open').first().click()
+    await expect(page.locator('.terminal-pane.active .xterm-rows')).toContainText(
+      "cd -- '/workspace'",
+    )
 
     // Collapse from panel header and reopen via topbar button.
     await page.getByRole('button', { name: '收起文件面板' }).click()
@@ -287,6 +290,55 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
     await expect(modal.locator('.quick-peek-code')).toContainText('# SSH Workbench')
     await page.keyboard.press('Escape')
     await expect(modal).not.toBeVisible()
+
+    // HTML files render safely inside a sandboxed srcDoc iframe with source toggle.
+    const htmlUpload = await page.request.post(
+      `${baseURL}/api/v1/terminals/${terminalID}/upload?path=${encodeURIComponent('/workspace')}&name=preview-report.html`,
+      {
+        data: '<!doctype html><html><head><style>h1{color:rgb(20,80,160)}</style></head><body><h1>报告预览</h1></body></html>',
+      },
+    )
+    expect(htmlUpload.status()).toBe(201)
+    await page.locator('.terminal-pane.active .xterm-screen').click()
+    await expect(page.locator('.terminal-pane.active .xterm-rows')).toHaveClass(/xterm-focus/)
+    await page.keyboard.type('echo /workspace/preview-report.html')
+    await page.keyboard.press('Enter')
+    await expect(page.locator('.terminal-pane.active .xterm-rows')).toContainText(
+      '/workspace/preview-report.html',
+    )
+    const htmlBox = await page.locator('.terminal-pane.active .xterm-rows').evaluate((el) => {
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
+      while (walker.nextNode()) {
+        const node = walker.currentNode
+        const text = node.textContent ?? ''
+        const idx = text.lastIndexOf('/workspace/preview-report.html')
+        if (idx >= 0) {
+          const range = document.createRange()
+          range.setStart(node, idx + 1)
+          range.setEnd(node, idx + 8)
+          const rect = range.getBoundingClientRect()
+          return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+        }
+      }
+      return null
+    })
+    expect(htmlBox).not.toBeNull()
+    await page.mouse.move(htmlBox!.x, htmlBox!.y)
+    await page.keyboard.down(modifier)
+    await page.mouse.click(htmlBox!.x, htmlBox!.y)
+    await page.keyboard.up(modifier)
+    const htmlModal = page.getByRole('dialog', { name: 'preview-report.html' })
+    await expect(htmlModal).toBeVisible()
+    await expect(htmlModal).toContainText('沙箱预览（禁用脚本）')
+    const iframe = htmlModal.locator('iframe.quick-peek-html-frame')
+    await expect(iframe).toHaveAttribute('sandbox', '')
+    await expect(htmlModal.frameLocator('iframe.quick-peek-html-frame').locator('h1')).toHaveText(
+      '报告预览',
+    )
+    await htmlModal.getByRole('button', { name: '源码' }).click()
+    await expect(htmlModal.locator('.quick-peek-code')).toContainText('<h1>报告预览</h1>')
+    await page.keyboard.press('Escape')
+    await expect(htmlModal).not.toBeVisible()
   })
 
   await test.step('editor loads only local assets and preserves BOM and CRLF', async () => {

@@ -306,50 +306,87 @@ export function FilePanel({
           </button>
         </div>
       </header>
-      <div className="file-controls">
-        {onTogglePinProject && (
-          <div className="project-bar" ref={projectMenuRef}>
+      <div className="file-controls compact">
+        <div className="project-bar" ref={projectMenuRef}>
+          {onTogglePinProject ? (
+            <>
+              <button
+                type="button"
+                className={`project-trigger ${projectsOpen ? 'open' : ''}`}
+                aria-expanded={projectsOpen}
+                aria-label="切换常用或最近项目"
+                onClick={() => setProjectsOpen((open) => !open)}
+              >
+                <Folder size={12} className="folder-icon" />
+                <span>
+                  {listing.data
+                    ? projectDisplayName({ path: listing.data.path })
+                    : '选择项目'}
+                </span>
+                <span className="sidebar-count">
+                  {pinnedProjects.length + recentProjects.length}
+                </span>
+                <ChevronDown size={12} />
+              </button>
+              <button
+                type="button"
+                className={`icon-button bordered compact-icon project-pin-btn ${
+                  listing.data && isPathPinned?.(listing.data.path) ? 'starred' : ''
+                }`}
+                disabled={!listing.data}
+                aria-label={
+                  listing.data && isPathPinned?.(listing.data.path)
+                    ? '取消收藏当前项目'
+                    : '收藏当前目录为项目'
+                }
+                title={
+                  listing.data && isPathPinned?.(listing.data.path)
+                    ? '取消收藏当前项目'
+                    : '收藏当前目录为项目'
+                }
+                onClick={() => {
+                  if (listing.data) onTogglePinProject(listing.data.path)
+                }}
+              >
+                <Star size={12} />
+              </button>
+            </>
+          ) : (
+            <span className="project-spacer" />
+          )}
+          {onOpenInVSCode && (
             <button
               type="button"
-              className={`project-trigger ${projectsOpen ? 'open' : ''}`}
-              aria-expanded={projectsOpen}
-              aria-label="切换常用或最近项目"
-              onClick={() => setProjectsOpen((open) => !open)}
-            >
-              <Folder size={13} className="folder-icon" />
-              <span>
-                {listing.data
-                  ? projectDisplayName({ path: listing.data.path })
-                  : '选择项目'}
-              </span>
-              <span className="sidebar-count">
-                {pinnedProjects.length + recentProjects.length}
-              </span>
-              <ChevronDown size={13} />
-            </button>
-            <button
-              type="button"
-              className={`icon-button bordered project-pin-btn ${
-                listing.data && isPathPinned?.(listing.data.path) ? 'starred' : ''
-              }`}
+              className="icon-button bordered compact-icon"
               disabled={!listing.data}
-              aria-label={
-                listing.data && isPathPinned?.(listing.data.path)
-                  ? '取消收藏当前项目'
-                  : '收藏当前目录为项目'
-              }
-              title={
-                listing.data && isPathPinned?.(listing.data.path)
-                  ? '取消收藏当前项目'
-                  : '收藏当前目录为项目'
-              }
+              aria-label="用 VS Code 打开当前目录"
+              title="使用本机 VS Code Remote-SSH 打开当前目录"
               onClick={() => {
-                if (listing.data) onTogglePinProject(listing.data.path)
+                if (listing.data) onOpenInVSCode(listing.data.path)
               }}
             >
-              <Star size={13} />
+              <ExternalLink size={12} />
             </button>
-            {projectsOpen && (
+          )}
+          <button
+            type="button"
+            className={`icon-button bordered compact-icon follow-icon ${follow ? 'enabled' : ''}`}
+            disabled={!cwd}
+            aria-label={follow ? '跟随终端' : '手动目录'}
+            aria-pressed={follow}
+            title={
+              cwd
+                ? `${follow ? '已跟随终端目录' : '手动目录（点击跟随终端）'}：${cwd}`
+                : '跟随终端（需远端 Shell 发送 OSC 7 目录报告）'
+            }
+            onClick={() => {
+              setFollow(!follow)
+              if (!follow && cwd) setDirectory(cwd)
+            }}
+          >
+            <Link2 size={12} />
+          </button>
+          {onTogglePinProject && projectsOpen && (
               <div className="project-menu" role="menu" aria-label="主机项目目录">
                 {pinnedProjects.length === 0 && recentProjects.length === 0 ? (
                   <div className="project-menu-empty">
@@ -485,96 +522,68 @@ export function FilePanel({
               </div>
             )}
           </div>
-        )}
-        <form
-          className="path-input"
-          onSubmit={(event) => {
-            event.preventDefault()
-            navigate(address)
-          }}
-        >
+        <div className="path-toolbar-row">
+          <form
+            className="path-input"
+            onSubmit={(event) => {
+              event.preventDefault()
+              navigate(address)
+            }}
+          >
+            <button
+              type="button"
+              className="icon-button"
+              aria-label="上级目录"
+              disabled={!listing.data || listing.data.path === '/'}
+              onClick={() => navigate(parentPath(listing.data?.path ?? '/'))}
+            >
+              <ArrowUp size={13} />
+            </button>
+            <input
+              aria-label="远端路径"
+              value={address}
+              onChange={(event) => setAddress(event.target.value)}
+              spellCheck={false}
+            />
+            <button
+              className="icon-button"
+              type="button"
+              aria-label="刷新文件列表"
+              disabled={listing.isFetching}
+              onClick={() => void queries.invalidateQueries({ queryKey: ['files', terminalID] })}
+            >
+              <RefreshCw size={12} className={listing.isFetching ? 'spin' : ''} />
+            </button>
+          </form>
           <button
             type="button"
-            className="icon-button"
-            aria-label="上级目录"
-            disabled={!listing.data || listing.data.path === '/'}
-            onClick={() => navigate(parentPath(listing.data?.path ?? '/'))}
-          >
-            <ArrowUp size={15} />
-          </button>
-          <input
-            aria-label="远端路径"
-            value={address}
-            onChange={(event) => setAddress(event.target.value)}
-            spellCheck={false}
-          />
-          <button
-            className="icon-button"
-            type="button"
-            aria-label="刷新文件列表"
-            disabled={listing.isFetching}
-            onClick={() => void queries.invalidateQueries({ queryKey: ['files', terminalID] })}
-          >
-            <RefreshCw size={14} className={listing.isFetching ? 'spin' : ''} />
-          </button>
-        </form>
-        <div className="file-actions">
-          <button
-            className="button secondary small"
+            className="icon-button bordered compact-icon"
+            aria-label="上传"
+            title="上传文件"
             disabled={!listing.data}
             onClick={() => picker.current?.click()}
           >
-            <Upload size={14} />
-            上传
+            <Upload size={12} />
           </button>
           <button
-            className="icon-button bordered"
+            type="button"
+            className="icon-button bordered compact-icon"
             aria-label="上传文件夹"
             title="上传文件夹"
             disabled={!listing.data}
             onClick={() => folderPicker.current?.click()}
           >
-            <FolderUp size={15} />
+            <FolderUp size={12} />
           </button>
           <button
-            className="icon-button bordered"
+            type="button"
+            className="icon-button bordered compact-icon"
             aria-label="新建文件夹"
             title="新建文件夹"
             disabled={!listing.data}
             onClick={() => void openOperation({ kind: 'mkdir' })}
           >
-            <FolderPlus size={15} />
-          </button>
-          {onOpenInVSCode && (
-            <button
-              type="button"
-              className="follow-button vscode-open-btn"
-              disabled={!listing.data}
-              aria-label="用 VS Code 打开当前目录"
-              title="使用本机 VS Code Remote-SSH 打开当前目录"
-              onClick={() => {
-                if (listing.data) onOpenInVSCode(listing.data.path)
-              }}
-            >
-              <ExternalLink size={12} />
-              VS Code
-            </button>
-          )}
-          <button
-            className={`follow-button ${follow ? 'enabled' : ''}`}
-            disabled={!cwd}
-            title={
-              cwd
-                ? `Shell 最近报告：${cwd}`
-                : '需远端 Shell 发送与此主机匹配的 OSC 7 目录报告（设置 → Shell 集成）'
-            }
-            onClick={() => {
-              setFollow(!follow)
-              if (!follow && cwd) setDirectory(cwd)
-            }}
-          >
-            <Link2 size={12} />
-            {follow ? '跟随终端' : '手动目录'}
+            <FolderPlus size={12} />
           </button>
         </div>
         <input
@@ -605,27 +614,29 @@ export function FilePanel({
             event.target.value = ''
           }}
         />
-        <div className="file-search">
-          <Search size={13} />
-          <input
-            aria-label="筛选文件"
-            placeholder="筛选当前目录…"
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-          />
-          <label title="显示隐藏文件">
+        <div className="file-filter-row">
+          <div className="file-search">
+            <Search size={12} />
             <input
-              type="checkbox"
-              checked={hidden}
-              onChange={(event) => setHidden(event.target.checked)}
+              aria-label="筛选文件"
+              placeholder="筛选…"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
             />
-            <span>隐藏项</span>
-          </label>
-        </div>
-        <div className="file-sort" role="group" aria-label="排序方式">
-          {sortButton('name', '名称')}
-          {sortButton('size', '大小')}
-          {sortButton('modified', '修改时间')}
+            <label title="显示隐藏文件">
+              <input
+                type="checkbox"
+                checked={hidden}
+                onChange={(event) => setHidden(event.target.checked)}
+              />
+              <span>隐藏</span>
+            </label>
+          </div>
+          <div className="file-sort" role="group" aria-label="排序方式">
+            {sortButton('name', '名')}
+            {sortButton('size', '大小')}
+            {sortButton('modified', '时间')}
+          </div>
         </div>
       </div>
       <div

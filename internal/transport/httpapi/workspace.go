@@ -118,7 +118,7 @@ func (server *Server) putWorkspace(response http.ResponseWriter, request *http.R
 func workspaceInput(input contract.Workspace) workspaces.Workspace {
 	workspace := workspaces.Workspace{
 		Layout:      workspaces.Layout{Split: string(input.Layout.Split), Tabs: make([]workspaces.Tab, 0, len(input.Layout.Tabs)), Sizes: make([]float64, 0, len(input.Layout.Sizes))},
-		Preferences: workspaces.Preferences{FontSize: input.Preferences.FontSize, Scrollback: input.Preferences.Scrollback, CursorStyle: string(input.Preferences.CursorStyle), Keybindings: input.Preferences.Keybindings, PassthroughDefault: valueOf(input.Preferences.PassthroughDefault), MacOptionIsMeta: input.Preferences.MacOptionIsMeta},
+		Preferences: workspaces.Preferences{FontSize: input.Preferences.FontSize, Scrollback: input.Preferences.Scrollback, CursorStyle: string(input.Preferences.CursorStyle), Keybindings: input.Preferences.Keybindings, PassthroughDefault: valueOf(input.Preferences.PassthroughDefault), MacOptionIsMeta: input.Preferences.MacOptionIsMeta, MetaCSendsInterrupt: valueOf(input.Preferences.MetaCSendsInterrupt)},
 		Projects:    []workspaces.Project{},
 	}
 	for _, tab := range input.Layout.Tabs {

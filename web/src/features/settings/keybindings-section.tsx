@@ -159,6 +159,22 @@ export function KeybindingsSection({
           启用 Meta
         </label>
       </div>
+      <div className="settings-field">
+        <div>
+          <strong>无选区时 ⌘+C / Win+C 发送终端 Ctrl+C</strong>
+          <span>选中文字时仍复制；未选中文字时拦截浏览器复制并向终端发送中断信号（\x03）。</span>
+        </div>
+        <label className="checkbox-label">
+          <input
+            type="checkbox"
+            checked={!!preferences.metaCSendsInterrupt}
+            onChange={(event) =>
+              onPreferences({ ...preferences, metaCSendsInterrupt: event.target.checked })
+            }
+          />
+          发送中断
+        </label>
+      </div>
       <div className="settings-keys-toolbar">
         <button
           type="button"

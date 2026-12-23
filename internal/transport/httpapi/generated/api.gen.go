@@ -1172,12 +1172,13 @@ type Workspace struct {
 		} `json:"tabs"`
 	} `json:"layout"`
 	Preferences struct {
-		CursorStyle        WorkspacePreferencesCursorStyle `json:"cursorStyle"`
-		FontSize           int                             `json:"fontSize"`
-		Keybindings        map[string]string               `json:"keybindings"`
-		MacOptionIsMeta    *bool                           `json:"macOptionIsMeta,omitempty"`
-		PassthroughDefault *bool                           `json:"passthroughDefault,omitempty"`
-		Scrollback         int                             `json:"scrollback"`
+		CursorStyle         WorkspacePreferencesCursorStyle `json:"cursorStyle"`
+		FontSize            int                             `json:"fontSize"`
+		Keybindings         map[string]string               `json:"keybindings"`
+		MacOptionIsMeta     *bool                           `json:"macOptionIsMeta,omitempty"`
+		MetaCSendsInterrupt *bool                           `json:"metaCSendsInterrupt,omitempty"`
+		PassthroughDefault  *bool                           `json:"passthroughDefault,omitempty"`
+		Scrollback          int                             `json:"scrollback"`
 	} `json:"preferences"`
 	Projects  *[]WorkspaceProject `json:"projects,omitempty"`
 	UpdatedAt *time.Time          `json:"updatedAt,omitempty"`

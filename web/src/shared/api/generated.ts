@@ -1051,6 +1051,7 @@ export interface components {
                     [key: string]: string;
                 };
                 macOptionIsMeta?: boolean;
+                metaCSendsInterrupt?: boolean;
                 passthroughDefault?: boolean;
                 scrollback: number;
             };

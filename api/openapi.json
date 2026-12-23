@@ -2849,6 +2849,9 @@
               },
               "macOptionIsMeta": {
                 "type": "boolean"
+              },
+              "metaCSendsInterrupt": {
+                "type": "boolean"
               }
             },
             "required": [
