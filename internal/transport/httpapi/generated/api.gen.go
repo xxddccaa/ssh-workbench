@@ -1179,7 +1179,8 @@ type Workspace struct {
 		PassthroughDefault *bool                           `json:"passthroughDefault,omitempty"`
 		Scrollback         int                             `json:"scrollback"`
 	} `json:"preferences"`
-	UpdatedAt *time.Time `json:"updatedAt,omitempty"`
+	Projects  *[]WorkspaceProject `json:"projects,omitempty"`
+	UpdatedAt *time.Time          `json:"updatedAt,omitempty"`
 }
 
 // WorkspaceLayoutSplit defines model for Workspace.Layout.Split.
@@ -1187,6 +1188,15 @@ type WorkspaceLayoutSplit string
 
 // WorkspacePreferencesCursorStyle defines model for Workspace.Preferences.CursorStyle.
 type WorkspacePreferencesCursorStyle string
+
+// WorkspaceProject defines model for WorkspaceProject.
+type WorkspaceProject struct {
+	HostId     string    `json:"hostId"`
+	LastUsedAt time.Time `json:"lastUsedAt"`
+	Name       *string   `json:"name,omitempty"`
+	Path       string    `json:"path"`
+	Pinned     bool      `json:"pinned"`
+}
 
 // CSRF defines model for CSRF.
 type CSRF = string

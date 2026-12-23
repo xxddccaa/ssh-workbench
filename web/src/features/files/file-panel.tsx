@@ -1,34 +1,35 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowDown,
   ArrowUp,
-  ClipboardCopy,
-  Download,
-  FileArchive,
-  FileCode2,
-  FileText,
+  ChevronDown,
+  ExternalLink,
   Folder,
   FolderPlus,
   FolderUp,
-  KeyRound,
   Link2,
   LoaderCircle,
-  Pencil,
+  PanelLeft,
+  PanelRight,
   RefreshCw,
   Search,
-  Trash2,
+  Star,
+  Terminal,
   Upload,
   X,
 } from 'lucide-react'
 import { api, messageOf } from '../../shared/api/client'
-import type { FileEntry, TreeUsage } from '../../shared/api/types'
-import { formatBytes, parentPath, shortDate } from '../../shared/lib/format'
+import type { FileEntry, TreeUsage, WorkspaceProject } from '../../shared/api/types'
+import { formatBytes, parentPath } from '../../shared/lib/format'
+import { projectDisplayName } from '../../shared/lib/projects'
 import { fromDataTransfer, fromFileList, type UploadItem } from '../../shared/lib/upload-items'
 import { Modal } from '../../shared/ui/modal'
 import { useNotice } from '../../shared/ui/notices'
+import { FileTreeRoot, sortEntries, type SortKey } from './file-tree'
 
-type SortKey = 'name' | 'size' | 'modified'
+export { sortEntries }
+
 type Operation =
   | { kind: 'mkdir' }
   | { kind: 'rename'; entry: FileEntry }
@@ -41,26 +42,24 @@ const permissionBits = [
   ['其他', 0o004, 0o002, 0o001],
 ] as const
 
-export function sortEntries(entries: FileEntry[], key: SortKey, ascending: boolean) {
-  const direction = ascending ? 1 : -1
-  return [...entries].sort((first, second) => {
-    if (first.directory !== second.directory) return first.directory ? -1 : 1
-    const order =
-      key === 'size'
-        ? first.size - second.size
-        : key === 'modified'
-          ? first.modifiedAt.localeCompare(second.modifiedAt)
-          : first.name.localeCompare(second.name, 'zh-CN', { numeric: true })
-    return order * direction || first.name.localeCompare(second.name, 'zh-CN')
-  })
-}
-
 export function FilePanel({
   terminalID,
   hostLabel,
   initialPath,
   cwd,
   revealRequest,
+  headerTabs,
+  dock = 'left',
+  pinnedProjects = [],
+  recentProjects = [],
+  isPathPinned,
+  onTogglePinProject,
+  onRemoveProject,
+  onCdTerminal,
+  onRevealHandled,
+  onToggleDock,
+  onInsertPath,
+  onOpenInVSCode,
   onDirectory,
   onUpload,
   onEdit,
@@ -71,6 +70,18 @@ export function FilePanel({
   initialPath: string
   cwd?: string
   revealRequest?: { path: string; serial: number }
+  headerTabs?: ReactNode
+  dock?: 'left' | 'right'
+  pinnedProjects?: WorkspaceProject[]
+  recentProjects?: WorkspaceProject[]
+  isPathPinned?: (path: string) => boolean
+  onTogglePinProject?: (path: string) => void
+  onRemoveProject?: (path: string) => void
+  onCdTerminal?: (path: string) => void
+  onRevealHandled?: (serial: number) => void
+  onToggleDock?: () => void
+  onInsertPath?: (path: string) => void
+  onOpenInVSCode?: (directory: string) => void
   onDirectory: (path: string) => void
   onUpload: (items: UploadItem[], directory: string) => void
   onEdit: (path: string) => void
@@ -81,6 +92,8 @@ export function FilePanel({
   const [search, setSearch] = useState('')
   const [hidden, setHidden] = useState(true)
   const [follow, setFollow] = useState(false)
+  const [projectsOpen, setProjectsOpen] = useState(false)
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
   const [sortKey, setSortKey] = useState<SortKey>('name')
   const [ascending, setAscending] = useState(true)
   const [operation, setOperation] = useState<Operation | null>(null)
@@ -90,6 +103,7 @@ export function FilePanel({
   const [error, setError] = useState('')
   const picker = useRef<HTMLInputElement>(null)
   const folderPicker = useRef<HTMLInputElement>(null)
+  const projectMenuRef = useRef<HTMLDivElement>(null)
   const callback = useRef(onDirectory)
   callback.current = onDirectory
   const notify = useNotice()
@@ -109,18 +123,48 @@ export function FilePanel({
   useEffect(() => {
     if (follow && cwd) setDirectory(cwd)
   }, [follow, cwd])
+  const handledRevealRef = useRef(0)
+  const revealHandledCallback = useRef(onRevealHandled)
+  revealHandledCallback.current = onRevealHandled
   useEffect(() => {
-    if (revealRequest?.path) {
+    if (revealRequest?.path && revealRequest.serial > handledRevealRef.current) {
+      handledRevealRef.current = revealRequest.serial
       setDirectory(revealRequest.path)
       setFollow(false)
+      revealHandledCallback.current?.(revealRequest.serial)
     }
   }, [revealRequest?.serial, revealRequest?.path])
   useEffect(() => {
     folderPicker.current?.setAttribute('webkitdirectory', '')
   }, [])
+  useEffect(() => {
+    if (!projectsOpen) return
+    const onDown = (event: MouseEvent) => {
+      if (projectMenuRef.current && !projectMenuRef.current.contains(event.target as Node)) {
+        setProjectsOpen(false)
+      }
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setProjectsOpen(false)
+    }
+    window.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('mousedown', onDown)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [projectsOpen])
   function navigate(path: string) {
     setDirectory(path)
     setFollow(false)
+  }
+  function toggleDir(path: string) {
+    setExpanded((previous) => {
+      const next = new Set(previous)
+      if (next.has(path)) next.delete(path)
+      else next.add(path)
+      return next
+    })
   }
   async function openOperation(next: Operation) {
     setError('')
@@ -165,6 +209,19 @@ export function FilePanel({
           directory: operation.entry.directory,
           recursive: operation.entry.directory && entries > 0,
           expected: entries,
+        })
+      }
+      if (operation.kind === 'rename' || operation.kind === 'delete') {
+        const oldPath = operation.entry.path
+        const prefix = oldPath.endsWith('/') ? oldPath : `${oldPath}/`
+        setExpanded((previous) => {
+          let changed = false
+          const next = new Set<string>()
+          for (const item of previous) {
+            if (item === oldPath || item.startsWith(prefix)) changed = true
+            else next.add(item)
+          }
+          return changed ? next : previous
         })
       }
       await queries.invalidateQueries({ queryKey: ['files', terminalID] })
@@ -217,18 +274,218 @@ export function FilePanel({
   }
   const deleteUsage = operation?.kind === 'delete' ? operation.usage : undefined
   return (
-    <aside className="file-panel" aria-label="SFTP 文件管理">
+    <aside className={`file-panel dock-${dock}`} aria-label="SFTP 文件管理">
       <header className="panel-heading">
-        <div>
-          <Folder size={16} />
-          <h2>远端文件</h2>
-          <span className="subtle-badge">SFTP</span>
+        {headerTabs ?? (
+          <div>
+            <Folder size={16} />
+            <h2>远端文件</h2>
+            <span className="subtle-badge">SFTP</span>
+          </div>
+        )}
+        <div className="panel-heading-tools">
+          {onToggleDock && (
+            <button
+              type="button"
+              className="icon-button"
+              title={dock === 'left' ? '停靠到右侧' : '移回左侧'}
+              aria-label={dock === 'left' ? '停靠到右侧' : '移回左侧'}
+              onClick={onToggleDock}
+            >
+              {dock === 'left' ? <PanelRight size={14} /> : <PanelLeft size={14} />}
+            </button>
+          )}
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="收起文件面板"
+            title="收起文件面板"
+            onClick={onHide}
+          >
+            <X size={15} />
+          </button>
         </div>
-        <button className="icon-button" aria-label="收起文件面板" onClick={onHide}>
-          <X size={15} />
-        </button>
       </header>
       <div className="file-controls">
+        {onTogglePinProject && (
+          <div className="project-bar" ref={projectMenuRef}>
+            <button
+              type="button"
+              className={`project-trigger ${projectsOpen ? 'open' : ''}`}
+              aria-expanded={projectsOpen}
+              aria-label="切换常用或最近项目"
+              onClick={() => setProjectsOpen((open) => !open)}
+            >
+              <Folder size={13} className="folder-icon" />
+              <span>
+                {listing.data
+                  ? projectDisplayName({ path: listing.data.path })
+                  : '选择项目'}
+              </span>
+              <span className="sidebar-count">
+                {pinnedProjects.length + recentProjects.length}
+              </span>
+              <ChevronDown size={13} />
+            </button>
+            <button
+              type="button"
+              className={`icon-button bordered project-pin-btn ${
+                listing.data && isPathPinned?.(listing.data.path) ? 'starred' : ''
+              }`}
+              disabled={!listing.data}
+              aria-label={
+                listing.data && isPathPinned?.(listing.data.path)
+                  ? '取消收藏当前项目'
+                  : '收藏当前目录为项目'
+              }
+              title={
+                listing.data && isPathPinned?.(listing.data.path)
+                  ? '取消收藏当前项目'
+                  : '收藏当前目录为项目'
+              }
+              onClick={() => {
+                if (listing.data) onTogglePinProject(listing.data.path)
+              }}
+            >
+              <Star size={13} />
+            </button>
+            {projectsOpen && (
+              <div className="project-menu" role="menu" aria-label="主机项目目录">
+                {pinnedProjects.length === 0 && recentProjects.length === 0 ? (
+                  <div className="project-menu-empty">
+                    暂无记录。点右侧星标即可把常用目录收藏为项目。
+                  </div>
+                ) : (
+                  <>
+                    {pinnedProjects.length > 0 && (
+                      <div className="project-menu-group">
+                        <div className="project-menu-title">已固定项目</div>
+                        {pinnedProjects.map((project) => (
+                          <div className="project-menu-row" key={`pin-${project.path}`}>
+                            <button
+                              type="button"
+                              className="project-menu-open"
+                              title={project.path}
+                              onClick={() => {
+                                navigate(project.path)
+                                setProjectsOpen(false)
+                              }}
+                            >
+                              <Star size={11} className="starred-inline" />
+                              <span>
+                                <strong>{projectDisplayName(project)}</strong>
+                                <small>{project.path}</small>
+                              </span>
+                            </button>
+                            <div className="project-menu-actions">
+                              {onCdTerminal && (
+                                <button
+                                  type="button"
+                                  className="icon-button"
+                                  title="在终端执行 cd 到此目录"
+                                  aria-label={`终端 cd ${projectDisplayName(project)}`}
+                                  onClick={() => {
+                                    onCdTerminal(project.path)
+                                    setProjectsOpen(false)
+                                  }}
+                                >
+                                  <Terminal size={12} />
+                                </button>
+                              )}
+                              {onOpenInVSCode && (
+                                <button
+                                  type="button"
+                                  className="icon-button"
+                                  title="用 VS Code 打开"
+                                  aria-label={`VS Code 打开 ${projectDisplayName(project)}`}
+                                  onClick={() => {
+                                    onOpenInVSCode(project.path)
+                                    setProjectsOpen(false)
+                                  }}
+                                >
+                                  <ExternalLink size={12} />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="icon-button starred"
+                                title="取消收藏"
+                                aria-label={`取消收藏 ${projectDisplayName(project)}`}
+                                onClick={() => onTogglePinProject(project.path)}
+                              >
+                                <Star size={12} />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {recentProjects.length > 0 && (
+                      <div className="project-menu-group">
+                        <div className="project-menu-title">最近打开</div>
+                        {recentProjects.map((project) => (
+                          <div className="project-menu-row" key={`recent-${project.path}`}>
+                            <button
+                              type="button"
+                              className="project-menu-open"
+                              title={project.path}
+                              onClick={() => {
+                                navigate(project.path)
+                                setProjectsOpen(false)
+                              }}
+                            >
+                              <Folder size={11} className="folder-icon" />
+                              <span>
+                                <strong>{projectDisplayName(project)}</strong>
+                                <small>{project.path}</small>
+                              </span>
+                            </button>
+                            <div className="project-menu-actions">
+                              {onCdTerminal && (
+                                <button
+                                  type="button"
+                                  className="icon-button"
+                                  title="在终端执行 cd 到此目录"
+                                  aria-label={`终端 cd ${projectDisplayName(project)}`}
+                                  onClick={() => {
+                                    onCdTerminal(project.path)
+                                    setProjectsOpen(false)
+                                  }}
+                                >
+                                  <Terminal size={12} />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="icon-button"
+                                title="收藏为项目"
+                                aria-label={`收藏项目 ${projectDisplayName(project)}`}
+                                onClick={() => onTogglePinProject(project.path)}
+                              >
+                                <Star size={12} />
+                              </button>
+                              {onRemoveProject && (
+                                <button
+                                  type="button"
+                                  className="icon-button"
+                                  title="移除记录"
+                                  aria-label={`移除项目记录 ${projectDisplayName(project)}`}
+                                  onClick={() => onRemoveProject(project.path)}
+                                >
+                                  <X size={12} />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        )}
         <form
           className="path-input"
           onSubmit={(event) => {
@@ -256,7 +513,7 @@ export function FilePanel({
             type="button"
             aria-label="刷新文件列表"
             disabled={listing.isFetching}
-            onClick={() => void listing.refetch()}
+            onClick={() => void queries.invalidateQueries({ queryKey: ['files', terminalID] })}
           >
             <RefreshCw size={14} className={listing.isFetching ? 'spin' : ''} />
           </button>
@@ -288,6 +545,21 @@ export function FilePanel({
           >
             <FolderPlus size={15} />
           </button>
+          {onOpenInVSCode && (
+            <button
+              type="button"
+              className="follow-button vscode-open-btn"
+              disabled={!listing.data}
+              aria-label="用 VS Code 打开当前目录"
+              title="使用本机 VS Code Remote-SSH 打开当前目录"
+              onClick={() => {
+                if (listing.data) onOpenInVSCode(listing.data.path)
+              }}
+            >
+              <ExternalLink size={12} />
+              VS Code
+            </button>
+          )}
           <button
             className={`follow-button ${follow ? 'enabled' : ''}`}
             disabled={!cwd}
@@ -394,105 +666,30 @@ export function FilePanel({
             <span>可以将文件或文件夹拖到这里上传</span>
           </div>
         )}
-        {entries.map((entry, index) => (
-          <div
-            className={`file-row ${!entry.accessible ? 'unsupported' : ''}`}
-            key={entry.path || `unsupported-${index}`}
-          >
-            <button
-              className="file-open"
-              disabled={!entry.accessible || entry.symlink}
-              title={`${entry.path}\n${entry.mode} · ${shortDate(entry.modifiedAt)}`}
-              onClick={() => (entry.directory ? navigate(entry.path) : onEdit(entry.path))}
-            >
-              {entry.symlink ? (
-                <Link2 size={17} />
-              ) : entry.directory ? (
-                <Folder size={18} className="folder-icon" />
-              ) : /\.(go|ts|tsx|js|json|yaml|yml|sh|py)$/.test(entry.name) ? (
-                <FileCode2 size={17} />
-              ) : (
-                <FileText size={17} />
-              )}
-              <span>
-                <strong>{entry.name}</strong>
-                <small>
-                  {entry.directory
-                    ? `文件夹 · ${entry.mode}`
-                    : entry.symlink
-                      ? '符号链接（暂不操作）'
-                      : `${formatBytes(entry.size)} · ${entry.mode} · ${shortDate(entry.modifiedAt)}`}
-                </small>
-              </span>
-            </button>
-            {entry.accessible && (
-              <div className="file-row-actions">
-                <button
-                  className="icon-button"
-                  title="复制远端路径"
-                  aria-label={`复制路径 ${entry.name}`}
-                  onClick={() => void copyPath(entry.path)}
-                >
-                  <ClipboardCopy size={12} />
-                </button>
-                {!entry.symlink &&
-                  (entry.directory ? (
-                    <a
-                      href={api.archiveURL(terminalID, entry.path)}
-                      download
-                      className="icon-button"
-                      title={`打包下载 ${entry.name}（zip，跳过符号链接）`}
-                      aria-label={`打包下载 ${entry.name}`}
-                    >
-                      <FileArchive size={13} />
-                    </a>
-                  ) : (
-                    <a
-                      href={api.downloadURL(terminalID, entry.path)}
-                      download
-                      className="icon-button"
-                      title={`下载 ${entry.name}`}
-                      aria-label={`下载 ${entry.name}`}
-                    >
-                      <Download size={13} />
-                    </a>
-                  ))}
-                {!entry.symlink && (
-                  <>
-                    <button
-                      className="icon-button"
-                      title="修改权限"
-                      aria-label={`修改权限 ${entry.name}`}
-                      onClick={() => void openOperation({ kind: 'chmod', entry })}
-                    >
-                      <KeyRound size={12} />
-                    </button>
-                    <button
-                      className="icon-button"
-                      title="重命名"
-                      aria-label={`重命名 ${entry.name}`}
-                      onClick={() => void openOperation({ kind: 'rename', entry })}
-                    >
-                      <Pencil size={12} />
-                    </button>
-                  </>
-                )}
-                <button
-                  className="icon-button danger-hover"
-                  title="删除"
-                  aria-label={`删除 ${entry.name}`}
-                  onClick={() => void openOperation({ kind: 'delete', entry })}
-                >
-                  <Trash2 size={12} />
-                </button>
-              </div>
-            )}
-          </div>
-        ))}
+        {entries.length > 0 && (
+          <FileTreeRoot
+            entries={entries}
+            handlers={{
+              terminalID,
+              hidden,
+              sortKey,
+              ascending,
+              expanded,
+              onToggleDir: toggleDir,
+              onSetRoot: navigate,
+              onEdit,
+              onCopyPath: (path) => void copyPath(path),
+              onInsertPath,
+              onChmod: (entry) => void openOperation({ kind: 'chmod', entry }),
+              onRename: (entry) => void openOperation({ kind: 'rename', entry }),
+              onDelete: (entry) => void openOperation({ kind: 'delete', entry }),
+            }}
+          />
+        )}
       </div>
       <footer className="file-footer">
-        <span>{listing.data ? `${entries.length} 个项目` : '未读取'}</span>
-        <span>{follow ? '目录来自 Shell 报告' : '不假定为 Shell 当前目录'}</span>
+        <span>{listing.data ? `${entries.length} 个项目 · 可拖入终端` : '未读取'}</span>
+        <span>{follow ? '目录来自 Shell 报告' : '单击展开目录 · 双击设根'}</span>
       </footer>
       {operation && (
         <Modal

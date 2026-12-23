@@ -44,9 +44,18 @@ type Preferences struct {
 	MacOptionIsMeta    *bool             `json:"macOptionIsMeta,omitempty"`
 }
 
+type Project struct {
+	HostID     string    `json:"hostId"`
+	Path       string    `json:"path"`
+	Name       string    `json:"name,omitempty"`
+	Pinned     bool      `json:"pinned"`
+	LastUsedAt time.Time `json:"lastUsedAt"`
+}
+
 type Workspace struct {
 	Layout      Layout      `json:"layout"`
 	Preferences Preferences `json:"preferences"`
+	Projects    []Project   `json:"projects"`
 	UpdatedAt   time.Time   `json:"updatedAt"`
 }
 
@@ -64,7 +73,7 @@ func New(settings Settings) *Service {
 }
 
 func Default() Workspace {
-	return Workspace{Layout: Layout{Split: "single", Tabs: []Tab{}, Sizes: []float64{}}, Preferences: Preferences{FontSize: 14, Scrollback: 5000, CursorStyle: "bar", Keybindings: map[string]string{}}}
+	return Workspace{Layout: Layout{Split: "single", Tabs: []Tab{}, Sizes: []float64{}}, Preferences: Preferences{FontSize: 14, Scrollback: 5000, CursorStyle: "bar", Keybindings: map[string]string{}}, Projects: []Project{}}
 }
 
 func (service *Service) Get(ctx context.Context) (Workspace, error) {
@@ -75,6 +84,9 @@ func (service *Service) Get(ctx context.Context) (Workspace, error) {
 	var workspace Workspace
 	if json.Unmarshal([]byte(value), &workspace) != nil || Validate(workspace) != nil {
 		return Default(), nil
+	}
+	if workspace.Projects == nil {
+		workspace.Projects = []Project{}
 	}
 	return workspace, nil
 }
@@ -109,6 +121,25 @@ func Validate(workspace Workspace) error {
 			return fault.New(400, "invalid_keybinding", "快捷键设置无效："+action)
 		}
 	}
+	if len(workspace.Projects) > 200 {
+		return fault.New(400, "invalid_project", "保存的项目目录数量超出上限（200）。")
+	}
+	for _, project := range workspace.Projects {
+		if project.HostID == "" || len(project.HostID) > 260 {
+			return fault.New(400, "invalid_project", "项目关联的主机标识无效。")
+		}
+		if len(project.Path) == 0 || len(project.Path) > 2048 || project.Path[0] != '/' {
+			return fault.New(400, "invalid_project", "项目路径须为有效的绝对路径。")
+		}
+		for _, r := range project.Path {
+			if r < 0x20 || r == 0x7f {
+				return fault.New(400, "invalid_project", "项目路径包含非法控制字符。")
+			}
+		}
+		if len([]rune(project.Name)) > 80 {
+			return fault.New(400, "invalid_project", "项目名称不超过 80 个字符。")
+		}
+	}
 	return nil
 }
 
@@ -121,6 +152,9 @@ func (service *Service) Put(ctx context.Context, workspace Workspace) (Workspace
 	}
 	if workspace.Layout.Sizes == nil {
 		workspace.Layout.Sizes = []float64{}
+	}
+	if workspace.Projects == nil {
+		workspace.Projects = []Project{}
 	}
 	if err := Validate(workspace); err != nil {
 		return Workspace{}, err

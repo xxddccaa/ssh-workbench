@@ -188,19 +188,39 @@
   gap: 2px;
 }
 
+.quick-peek-entry-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 6px;
+}
+
+.quick-peek-entry-row:hover,
+.quick-peek-entry-row:focus-within {
+  background: var(--surface-hover);
+}
+
 .quick-peek-entry {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   padding: 8px 10px;
   border-radius: 6px;
   text-align: left;
 }
 
-.quick-peek-entry:hover:not(:disabled) {
-  background: var(--surface-hover);
+.quick-peek-insert {
+  flex-shrink: 0;
+  margin-right: 6px;
+  opacity: 0;
+}
+
+.quick-peek-entry-row:hover .quick-peek-insert,
+.quick-peek-entry-row:focus-within .quick-peek-insert {
+  opacity: 1;
 }
 
 .quick-peek-entry-name {

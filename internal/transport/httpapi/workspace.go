@@ -104,7 +104,7 @@ func (server *Server) getWorkspace(response http.ResponseWriter, request *http.R
 
 func (server *Server) putWorkspace(response http.ResponseWriter, request *http.Request) {
 	var input contract.Workspace
-	if !decode(response, request, &input, 64*1024) {
+	if !decode(response, request, &input, 512*1024) {
 		return
 	}
 	saved, err := server.Workspaces.Put(request.Context(), workspaceInput(input))
@@ -116,12 +116,27 @@ func (server *Server) putWorkspace(response http.ResponseWriter, request *http.R
 }
 
 func workspaceInput(input contract.Workspace) workspaces.Workspace {
-	workspace := workspaces.Workspace{Layout: workspaces.Layout{Split: string(input.Layout.Split), Tabs: make([]workspaces.Tab, 0, len(input.Layout.Tabs)), Sizes: make([]float64, 0, len(input.Layout.Sizes))}, Preferences: workspaces.Preferences{FontSize: input.Preferences.FontSize, Scrollback: input.Preferences.Scrollback, CursorStyle: string(input.Preferences.CursorStyle), Keybindings: input.Preferences.Keybindings, PassthroughDefault: valueOf(input.Preferences.PassthroughDefault), MacOptionIsMeta: input.Preferences.MacOptionIsMeta}}
+	workspace := workspaces.Workspace{
+		Layout:      workspaces.Layout{Split: string(input.Layout.Split), Tabs: make([]workspaces.Tab, 0, len(input.Layout.Tabs)), Sizes: make([]float64, 0, len(input.Layout.Sizes))},
+		Preferences: workspaces.Preferences{FontSize: input.Preferences.FontSize, Scrollback: input.Preferences.Scrollback, CursorStyle: string(input.Preferences.CursorStyle), Keybindings: input.Preferences.Keybindings, PassthroughDefault: valueOf(input.Preferences.PassthroughDefault), MacOptionIsMeta: input.Preferences.MacOptionIsMeta},
+		Projects:    []workspaces.Project{},
+	}
 	for _, tab := range input.Layout.Tabs {
 		workspace.Layout.Tabs = append(workspace.Layout.Tabs, workspaces.Tab{HostID: tab.HostId})
 	}
 	for _, size := range input.Layout.Sizes {
 		workspace.Layout.Sizes = append(workspace.Layout.Sizes, float64(size))
+	}
+	if input.Projects != nil {
+		for _, project := range *input.Projects {
+			workspace.Projects = append(workspace.Projects, workspaces.Project{
+				HostID:     project.HostId,
+				Path:       project.Path,
+				Name:       valueOf(project.Name),
+				Pinned:     project.Pinned,
+				LastUsedAt: project.LastUsedAt,
+			})
+		}
 	}
 	return workspace
 }

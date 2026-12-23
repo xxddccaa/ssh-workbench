@@ -4,7 +4,9 @@ import {
   ArrowUp,
   ClipboardCopy,
   Code2,
+  CornerDownLeft,
   Download,
+  ExternalLink,
   Eye,
   FileCode2,
   Folder,
@@ -13,6 +15,7 @@ import {
   Maximize2,
   Minimize2,
   Pencil,
+  Star,
 } from 'lucide-react'
 import { api, messageOf } from '../../shared/api/client'
 import { formatBytes, parentPath, shortDate } from '../../shared/lib/format'
@@ -95,12 +98,20 @@ export function QuickPeekModal({
   onNavigate,
   onOpenInFiles,
   onOpenInEditor,
+  onInsertPath,
+  onOpenInVSCode,
+  isPathPinned,
+  onTogglePinProject,
   onClose,
 }: {
   target: PeekRequest
   onNavigate: (next: PeekRequest) => void
   onOpenInFiles: (directory: string) => void
   onOpenInEditor: (path: string) => void
+  onInsertPath?: (path: string) => void
+  onOpenInVSCode?: (directory: string) => void
+  isPathPinned?: (path: string) => boolean
+  onTogglePinProject?: (path: string) => void
   onClose: () => void
 }) {
   const notice = useNotice()
@@ -297,6 +308,29 @@ export function QuickPeekModal({
             )}
           </div>
           <div className="quick-peek-toolbar-group">
+            {data && !data.local && data.kind === 'directory' && onTogglePinProject && (
+              <button
+                type="button"
+                className="button secondary small"
+                onClick={() => onTogglePinProject(data.path)}
+              >
+                <Star
+                  size={13}
+                  className={isPathPinned?.(data.path) ? 'starred-inline' : ''}
+                />
+                {isPathPinned?.(data.path) ? '已收藏' : '收藏项目'}
+              </button>
+            )}
+            {data && !data.local && onInsertPath && (
+              <button
+                type="button"
+                className="button secondary small"
+                onClick={() => onInsertPath(data.path)}
+              >
+                <CornerDownLeft size={13} />
+                插入路径
+              </button>
+            )}
             <button
               type="button"
               className="button secondary small"
@@ -305,6 +339,18 @@ export function QuickPeekModal({
               <ClipboardCopy size={13} />
               复制路径
             </button>
+            {data && !data.local && onOpenInVSCode && (
+              <button
+                type="button"
+                className="button secondary small"
+                onClick={() =>
+                  onOpenInVSCode(data.kind === 'directory' ? data.path : parentPath(data.path))
+                }
+              >
+                <ExternalLink size={13} />
+                VS Code
+              </button>
+            )}
             <button
               type="button"
               className="button secondary small"
@@ -372,29 +418,41 @@ export function QuickPeekModal({
                 <div className="quick-peek-state">空目录</div>
               ) : (
                 (data.entries ?? []).map((entry) => (
-                  <button
-                    key={entry.path || entry.name}
-                    type="button"
-                    className="quick-peek-entry"
-                    disabled={!entry.accessible || !entry.path}
-                    onClick={() =>
-                      onNavigate({
-                        ...target,
-                        path: entry.path,
-                        alt: undefined,
-                        line: undefined,
-                      })
-                    }
-                  >
-                    <span className="quick-peek-entry-name">
-                      {entry.directory ? <Folder size={15} /> : <FileCode2 size={15} />}
-                      <strong>{entry.name}</strong>
-                    </span>
-                    <span className="quick-peek-entry-meta">
-                      {entry.directory ? '文件夹' : formatBytes(entry.size)} · {entry.mode} ·{' '}
-                      {shortDate(entry.modifiedAt)}
-                    </span>
-                  </button>
+                  <div className="quick-peek-entry-row" key={entry.path || entry.name}>
+                    <button
+                      type="button"
+                      className="quick-peek-entry"
+                      disabled={!entry.accessible || !entry.path}
+                      onClick={() =>
+                        onNavigate({
+                          ...target,
+                          path: entry.path,
+                          alt: undefined,
+                          line: undefined,
+                        })
+                      }
+                    >
+                      <span className="quick-peek-entry-name">
+                        {entry.directory ? <Folder size={15} /> : <FileCode2 size={15} />}
+                        <strong>{entry.name}</strong>
+                      </span>
+                      <span className="quick-peek-entry-meta">
+                        {entry.directory ? '文件夹' : formatBytes(entry.size)} · {entry.mode} ·{' '}
+                        {shortDate(entry.modifiedAt)}
+                      </span>
+                    </button>
+                    {!data.local && entry.accessible && entry.path && onInsertPath && (
+                      <button
+                        type="button"
+                        className="icon-button quick-peek-insert"
+                        title="写入绝对路径到终端"
+                        aria-label={`插入路径 ${entry.name}`}
+                        onClick={() => onInsertPath(entry.path)}
+                      >
+                        <CornerDownLeft size={13} />
+                      </button>
+                    )}
+                  </div>
                 ))
               )}
             </div>

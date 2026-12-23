@@ -1,4 +1,4 @@
-export type PaletteGroup = '会话' | '主机' | '片段' | '操作'
+export type PaletteGroup = '会话' | '项目' | '主机' | '片段' | '操作'
 
 export interface PaletteItem {
   id: string
@@ -13,9 +13,10 @@ export interface PaletteItem {
 
 const groupOrder: Record<PaletteGroup, number> = {
   会话: 0,
-  主机: 1,
-  片段: 2,
-  操作: 3,
+  项目: 1,
+  主机: 2,
+  片段: 3,
+  操作: 4,
 }
 
 /**

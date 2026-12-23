@@ -2858,6 +2858,13 @@
               "keybindings"
             ]
           },
+          "projects": {
+            "type": "array",
+            "maxItems": 200,
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceProject"
+            }
+          },
           "updatedAt": {
             "type": "string",
             "format": "date-time"
@@ -2866,6 +2873,37 @@
         "required": [
           "layout",
           "preferences"
+        ]
+      },
+      "WorkspaceProject": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "hostId": {
+            "type": "string",
+            "maxLength": 260
+          },
+          "path": {
+            "type": "string",
+            "maxLength": 2048
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "pinned": {
+            "type": "boolean"
+          },
+          "lastUsedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "hostId",
+          "path",
+          "pinned",
+          "lastUsedAt"
         ]
       },
       "ImportSource": {

@@ -1,9 +1,12 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useState, type ReactNode } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import {
   ChevronDown,
   ChevronRight,
+  ExternalLink,
   FileInput,
+  Folder,
+  PanelLeftClose,
   Pencil,
   Plus,
   RefreshCw,
@@ -13,7 +16,8 @@ import {
   Trash2,
 } from 'lucide-react'
 import { api, messageOf } from '../../shared/api/client'
-import type { HostProfile, SSHConfigHost } from '../../shared/api/types'
+import type { HostProfile, SSHConfigHost, WorkspaceProject } from '../../shared/api/types'
+import { projectDisplayName, projectsForHost } from '../../shared/lib/projects'
 import { useNotice } from '../../shared/ui/notices'
 import { isSSHConfigHost, LOCAL_HOST_ID, sshConfigToProfile } from './host-helpers'
 
@@ -35,6 +39,11 @@ export function HostSidebar({
   localTerminal,
   onLocalTerminal,
   searchShortcut,
+  headerTabs,
+  onHide,
+  projects = [],
+  onOpenProject,
+  onOpenProjectVSCode,
 }: {
   hosts: HostProfile[]
   sshConfigHosts: SSHConfigHost[]
@@ -51,6 +60,11 @@ export function HostSidebar({
   localTerminal?: boolean
   onLocalTerminal?: () => void
   searchShortcut: string
+  headerTabs?: ReactNode
+  onHide?: () => void
+  projects?: WorkspaceProject[]
+  onOpenProject?: (host: HostProfile, path: string) => void
+  onOpenProjectVSCode?: (host: HostProfile, path: string) => void
 }) {
   const [filter, setFilter] = useState<SidebarFilter>('all')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
@@ -133,10 +147,12 @@ export function HostSidebar({
   return (
     <aside className="host-sidebar" aria-label="主机导航">
       <header className="sidebar-heading">
-        <div className="sidebar-title">
-          <h2>主机</h2>
-          <span className="sidebar-count">{totalCount}</span>
-        </div>
+        {headerTabs ?? (
+          <div className="sidebar-title">
+            <h2>主机</h2>
+            <span className="sidebar-count">{totalCount}</span>
+          </div>
+        )}
         <div className="sidebar-tools">
           <button
             className="icon-button"
@@ -157,6 +173,17 @@ export function HostSidebar({
           <button className="icon-button" title="新建主机" aria-label="新建主机" onClick={onCreate}>
             <Plus size={16} />
           </button>
+          {onHide && (
+            <button
+              type="button"
+              className="icon-button"
+              title="收起侧边栏"
+              aria-label="收起侧边栏"
+              onClick={onHide}
+            >
+              <PanelLeftClose size={14} />
+            </button>
+          )}
         </div>
       </header>
 
@@ -236,66 +263,96 @@ export function HostSidebar({
                   const fromConfig = isSSHConfigHost(host)
                   const online = connectedHosts.has(host.id)
                   const endpoint = `${host.username ? `${host.username}@` : ''}${host.hostname}${host.port !== 22 ? `:${host.port}` : ''}`
+                  const pinnedProjects = projectsForHost(projects, host.id).pinned
                   return (
-                    <div
-                      className={`host-row host-${host.color} ${activeHost === host.id ? 'selected' : ''} ${host.production ? 'production' : ''}`}
-                      key={`${group}-${host.id}`}
-                    >
-                      <button
-                        className="host-row-main"
-                        onClick={() => onConnect(host)}
-                        title={`连接 ${endpoint}`}
+                    <div className="host-entry" key={`${group}-${host.id}`}>
+                      <div
+                        className={`host-row host-${host.color} ${activeHost === host.id ? 'selected' : ''} ${host.production ? 'production' : ''}`}
                       >
-                        <span className={`row-dot ${online ? 'online' : ''}`} />
-                        <span className="row-text">
-                          <span className="row-name">
-                            <strong>{host.name}</strong>
-                            {host.production && <span className="production-badge">生产</span>}
-                            {fromConfig && <span className="config-badge">CONFIG</span>}
+                        <button
+                          className="host-row-main"
+                          onClick={() => onConnect(host)}
+                          title={`连接 ${endpoint}`}
+                        >
+                          <span className={`row-dot ${online ? 'online' : ''}`} />
+                          <span className="row-text">
+                            <span className="row-name">
+                              <strong>{host.name}</strong>
+                              {host.production && <span className="production-badge">生产</span>}
+                              {fromConfig && <span className="config-badge">CONFIG</span>}
+                            </span>
+                            <small>
+                              {endpoint}
+                              {host.jumpHostId && ` · via ${names.get(host.jumpHostId) ?? '跳板'}`}
+                              {host.proxyCommand && ' · ProxyCmd'}
+                            </small>
                           </span>
-                          <small>
-                            {endpoint}
-                            {host.jumpHostId && ` · via ${names.get(host.jumpHostId) ?? '跳板'}`}
-                            {host.proxyCommand && ' · ProxyCmd'}
-                          </small>
-                        </span>
-                      </button>
-                      <div className="host-row-actions">
-                        {fromConfig ? (
-                          <button
-                            className="icon-button"
-                            title="另存为可编辑主机"
-                            aria-label={`编辑或保存 ${host.name}`}
-                            onClick={() => onEdit(host)}
-                          >
-                            <Pencil size={12} />
-                          </button>
-                        ) : (
-                          <>
-                            <button
-                              className={`icon-button ${host.favorite ? 'starred' : ''}`}
-                              aria-label={`${host.favorite ? '取消收藏' : '收藏'} ${host.name}`}
-                              onClick={() => void favorite(host)}
-                            >
-                              <Star size={12} />
-                            </button>
+                        </button>
+                        <div className="host-row-actions">
+                          {fromConfig ? (
                             <button
                               className="icon-button"
-                              aria-label={`编辑 ${host.name}`}
+                              title="另存为可编辑主机"
+                              aria-label={`编辑或保存 ${host.name}`}
                               onClick={() => onEdit(host)}
                             >
                               <Pencil size={12} />
                             </button>
-                            <button
-                              className="icon-button danger-hover"
-                              aria-label={`删除主机 ${host.name}`}
-                              onClick={() => void remove(host)}
-                            >
-                              <Trash2 size={12} />
-                            </button>
-                          </>
-                        )}
+                          ) : (
+                            <>
+                              <button
+                                className={`icon-button ${host.favorite ? 'starred' : ''}`}
+                                aria-label={`${host.favorite ? '取消收藏' : '收藏'} ${host.name}`}
+                                onClick={() => void favorite(host)}
+                              >
+                                <Star size={12} />
+                              </button>
+                              <button
+                                className="icon-button"
+                                aria-label={`编辑 ${host.name}`}
+                                onClick={() => onEdit(host)}
+                              >
+                                <Pencil size={12} />
+                              </button>
+                              <button
+                                className="icon-button danger-hover"
+                                aria-label={`删除主机 ${host.name}`}
+                                onClick={() => void remove(host)}
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            </>
+                          )}
+                        </div>
                       </div>
+                      {pinnedProjects.length > 0 && onOpenProject && (
+                        <div className="host-projects">
+                          {pinnedProjects.map((project) => (
+                            <div className="host-project-row" key={project.path}>
+                              <button
+                                type="button"
+                                className="host-project-open"
+                                title={`打开项目 ${project.path}`}
+                                onClick={() => onOpenProject(host, project.path)}
+                              >
+                                <Folder size={11} className="folder-icon" />
+                                <span>{projectDisplayName(project)}</span>
+                              </button>
+                              {onOpenProjectVSCode && (
+                                <button
+                                  type="button"
+                                  className="icon-button host-project-vscode"
+                                  title="用 VS Code 打开此项目"
+                                  aria-label={`VS Code 打开 ${projectDisplayName(project)}`}
+                                  onClick={() => onOpenProjectVSCode(host, project.path)}
+                                >
+                                  <ExternalLink size={11} />
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )
                 })}

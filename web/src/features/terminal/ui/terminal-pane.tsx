@@ -3,6 +3,7 @@ import { ArrowDown, ArrowUp, Maximize2, Minimize2, RotateCcw, Search, X } from '
 import type { TerminalController } from '../controller/terminal-controller'
 import { useNotice } from '../../../shared/ui/notices'
 import { fromDataTransfer, type UploadItem } from '../../../shared/lib/upload-items'
+import { REMOTE_PATH_MIME } from '../../../shared/lib/remote-path'
 
 const states = {
   connecting: '正在建立通道',
@@ -24,6 +25,7 @@ export function TerminalPane({
   searchRequest,
   onFocus,
   onDrop,
+  onInsertPath,
   onReconnect,
 }: {
   controller: TerminalController
@@ -37,12 +39,13 @@ export function TerminalPane({
   searchRequest: number
   onFocus: () => void
   onDrop?: (items: UploadItem[]) => void
+  onInsertPath?: (path: string) => void
   onReconnect: () => void
 }) {
   const container = useRef<HTMLDivElement>(null)
   const [find, setFind] = useState(false)
   const [query, setQuery] = useState('')
-  const [dragging, setDragging] = useState(false)
+  const [dropKind, setDropKind] = useState<null | 'upload' | 'path'>(null)
   const notice = useNotice()
   const status = useSyncExternalStore(controller.subscribe, controller.snapshot)
   const exit = controller.exitState()
@@ -70,18 +73,34 @@ export function TerminalPane({
       aria-label={`终端 ${title}`}
       onMouseDown={onFocus}
       onDragOver={(event) => {
-        if (!onDrop || !event.dataTransfer.types.includes('Files')) return
-        event.preventDefault()
-        setDragging(true)
+        if (onInsertPath && event.dataTransfer.types.includes(REMOTE_PATH_MIME)) {
+          event.preventDefault()
+          event.dataTransfer.dropEffect = 'copy'
+          setDropKind('path')
+          return
+        }
+        if (onDrop && event.dataTransfer.types.includes('Files')) {
+          event.preventDefault()
+          setDropKind('upload')
+        }
       }}
       onDragLeave={(event) => {
-        if (!onDrop) return
-        if (!event.currentTarget.contains(event.relatedTarget as Node)) setDragging(false)
+        if (!dropKind) return
+        if (!event.currentTarget.contains(event.relatedTarget as Node)) setDropKind(null)
       }}
       onDrop={(event) => {
+        if (onInsertPath && event.dataTransfer.types.includes(REMOTE_PATH_MIME)) {
+          event.preventDefault()
+          setDropKind(null)
+          const rawPath =
+            event.dataTransfer.getData(REMOTE_PATH_MIME) ||
+            event.dataTransfer.getData('text/plain')
+          if (rawPath) onInsertPath(rawPath)
+          return
+        }
         if (!event.dataTransfer.types.includes('Files')) return
         event.preventDefault()
-        setDragging(false)
+        setDropKind(null)
         if (!onDrop) return
         fromDataTransfer(event.dataTransfer)
           .then(onDrop)
@@ -182,7 +201,13 @@ export function TerminalPane({
             : '此终端已停止接收输入。需要新 Shell 时请点击重新连接。'}
         </div>
       )}
-      {dragging && (
+      {dropKind === 'path' && (
+        <div className="drop-overlay path-drop">
+          <strong>写入绝对路径到终端</strong>
+          <span>松开插入到当前光标处（前后留空，不自动回车）</span>
+        </div>
+      )}
+      {dropKind === 'upload' && (
         <div className="drop-overlay">
           <strong>上传到这台主机</strong>
           <span>松开后确认远端目录，支持文件夹，不会执行文件</span>

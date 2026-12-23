@@ -29,7 +29,7 @@ async function createHost(
   fields: { name: string; port: string; username: string; group?: string },
   configure?: (dialog: ReturnType<Page['getByRole']>) => Promise<void>,
 ) {
-  await page.getByRole('button', { name: '新建主机', exact: true }).first().click()
+  await page.getByRole('button', { name: '新建连接配置', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '新建 SSH 主机' })
   await dialog.getByLabel('显示名称').fill(fields.name)
   await dialog.getByLabel('主机地址').fill('127.0.0.1')
@@ -79,12 +79,19 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
     await page.locator('.host-sidebar').getByTitle(`连接 workbench-key@127.0.0.1:${sshPort()}`).click()
     await expect(page.locator('.terminal-pane.active .terminal-toolbar')).toContainText('已连接')
     await expect(page.getByRole('dialog')).toHaveCount(0)
-    // SFTP panel is collapsed by default so terminal gets full width.
-    await expect(page.locator('.file-panel')).toHaveCount(0)
+    // Left unified sidebar automatically switches to the remote file tree on SSH connect.
+    const filePanel = page.locator('.file-panel')
+    await expect(filePanel).toBeVisible()
+    const fileBox = await filePanel.boundingBox()
+    const termBox = await page.locator('.terminal-pane.active').boundingBox()
+    expect(fileBox!.x).toBeLessThan(termBox!.x)
+    // Switching back to Hosts tab shows SSH config entries cleanly.
+    await page.getByRole('tab', { name: '主机' }).click()
+    await expect(page.locator('.host-sidebar')).toContainText('fixture-mac-config')
     await page.getByRole('button', { name: '关闭标签 fixture-mac-config' }).click()
   })
 
-  await test.step('host profile connects with TOFU auto-trust and SFTP drawer toggles on demand', async () => {
+  await test.step('host profile connects with TOFU auto-trust and unified left file tree works', async () => {
     await createHost(
       page,
       {
@@ -108,8 +115,88 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
     await page.getByLabel('SSH 密码', { exact: true }).fill('local-fixture-only')
     await page.getByRole('button', { name: '连接主机', exact: true }).click()
     await expect(page.locator('.terminal-pane.active .terminal-toolbar')).toContainText('已连接')
-    await page.getByRole('button', { name: '切换文件面板' }).click()
     await expect(page.locator('.file-list')).toContainText('欢迎.txt')
+
+    // Drag the sidebar separator to resize and verify localStorage persistence.
+    const shell = page.locator('.sidebar-shell')
+    const beforeWidth = (await shell.boundingBox())!.width
+    const resizer = (await page.locator('.sidebar-resizer').boundingBox())!
+    await page.mouse.move(resizer.x + resizer.width / 2, resizer.y + 120)
+    await page.mouse.down()
+    await page.mouse.move(resizer.x + resizer.width / 2 + 70, resizer.y + 120)
+    await page.mouse.up()
+    const afterWidth = (await shell.boundingBox())!.width
+    expect(afterWidth).toBeGreaterThan(beforeWidth + 40)
+    expect(await page.evaluate(() => localStorage.getItem('sshw.sidebarWidth.v1'))).toBeTruthy()
+
+    // Expand lazy directory tree node `/workspace/config` -> `app.yaml`.
+    await page
+      .locator('.file-tree-row')
+      .filter({ hasText: 'config' })
+      .locator('.file-tree-label strong')
+      .click()
+    await expect(page.locator('.file-list')).toContainText('app.yaml')
+
+    // Click inline "插入路径" and dispatch a custom-MIME drag onto the terminal.
+    const configRow = page.locator('.file-tree-row').filter({ hasText: 'app.yaml' }).first()
+    await configRow.hover()
+    await configRow.getByRole('button', { name: '插入路径 app.yaml' }).click()
+    await expect(page.locator('.terminal-pane.active .xterm-rows')).toContainText(
+      '/workspace/config/app.yaml',
+    )
+    await page.locator('.terminal-pane.active .xterm-screen').evaluate((el) => {
+      const dt = new DataTransfer()
+      dt.setData('application/x-sshw-remote-path', '/workspace/README.md')
+      el.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }))
+      el.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }))
+    })
+    await expect(page.locator('.terminal-pane.active .xterm-rows')).toContainText(
+      '/workspace/README.md',
+    )
+    await expect(page.getByRole('dialog', { name: '确认上传目标' })).toHaveCount(0)
+    await page.keyboard.press('Control+U')
+
+    // Verify VS Code Remote-SSH URI without launching external app.
+    const capturedHref = await page.evaluate(async () => {
+      const orig = HTMLAnchorElement.prototype.click
+      let href = ''
+      HTMLAnchorElement.prototype.click = function (this: HTMLAnchorElement) {
+        if (this.href.startsWith('vscode://')) {
+          href = this.href
+          return
+        }
+        return orig.call(this)
+      }
+      const btn = document.querySelector('[aria-label="用 VS Code 打开当前目录"]') as HTMLButtonElement
+      btn?.click()
+      HTMLAnchorElement.prototype.click = orig
+      return href
+    })
+    expect(capturedHref).toMatch(/^vscode:\/\/vscode-remote\/ssh-remote\+.*\/workspace\?windowId=_blank$/)
+
+    // Star `/workspace` as a pinned project, verify SQLite persistence, and see it under Hosts.
+    await page.getByRole('button', { name: '收藏当前目录为项目' }).click()
+    await expect(page.getByRole('button', { name: '取消收藏当前项目' })).toBeVisible()
+    await expect
+      .poll(async () => {
+        const ws = await (await page.request.get(`${baseURL}/api/v1/workspace`)).json()
+        return (ws.projects ?? []).some(
+          (p: { path: string; pinned: boolean }) => p.path === '/workspace' && p.pinned,
+        )
+      })
+      .toBe(true)
+    await page.getByRole('button', { name: '切换常用或最近项目' }).click()
+    await expect(page.getByRole('menu', { name: '主机项目目录' })).toContainText('已固定项目')
+    await page.keyboard.press('Escape')
+    await page.getByRole('tab', { name: '主机' }).click()
+    await expect(page.locator('.host-projects')).toContainText('workspace')
+    await page.getByRole('tab', { name: '文件' }).click()
+
+    // Collapse from panel header and reopen via topbar button.
+    await page.getByRole('button', { name: '收起文件面板' }).click()
+    await expect(page.locator('.file-panel')).toHaveCount(0)
+    await page.getByRole('button', { name: '切换文件面板' }).click()
+    await expect(page.locator('.file-panel')).toBeVisible()
     terminalID = (await (await page.request.get(`${baseURL}/api/v1/terminals`)).json())[0].id
   })
 
@@ -203,7 +290,7 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
   })
 
   await test.step('editor loads only local assets and preserves BOM and CRLF', async () => {
-    await page.locator('.file-row').filter({ hasText: '欢迎.txt' }).locator('.file-open').click()
+    await page.locator('.file-row').filter({ hasText: '欢迎.txt' }).locator('.file-tree-label strong').click()
     const editor = page.getByRole('region', { name: '远端文本编辑器' })
     await expect(editor.locator('.monaco-editor')).toBeVisible()
     await editor.locator('.monaco-editor').click({ position: { x: 180, y: 32 } })
@@ -291,6 +378,7 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
         await dialog.getByLabel('生产主机（醒目标记）').check()
       },
     )
+    await page.getByRole('tab', { name: '主机' }).click()
     await page
       .locator('.host-sidebar')
       .getByTitle(`连接 workbench-mfa@127.0.0.1:${ssh2Port()}`, { exact: true })
@@ -509,6 +597,8 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
     await settings.getByRole('button', { name: '关闭对话框' }).click()
     // Explicitly close the live resumed tab to verify fresh credential-saving login.
     await page.getByRole('button', { name: '关闭标签 中文验收主机' }).click()
+    const hostsTab = page.getByRole('tab', { name: '主机' })
+    if (await page.locator('.file-panel').isVisible()) await hostsTab.click()
     await page
       .locator('.host-sidebar')
       .getByTitle(`连接 workbench-test@127.0.0.1:${sshPort()}`, { exact: true })
@@ -529,6 +619,8 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
   })
 
   await test.step('OpenSSH config import supports ProxyCommand and reuses existing jumps', async () => {
+    if (await page.locator('.file-panel').isVisible())
+      await page.getByRole('tab', { name: '主机' }).click()
     await page.getByRole('button', { name: '导入 OpenSSH 配置' }).click()
     const dialog = page.getByRole('dialog', { name: '导入 SSH 配置' })
     await dialog.getByRole('button', { name: '粘贴配置内容' }).click()
@@ -560,6 +652,8 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
     await dialog.getByRole('button', { name: /导入所选/ }).click()
     await expect(dialog).toContainText('bastion-e2e')
     await dialog.getByRole('button', { name: '完成' }).click()
+    const hostsTab = page.getByRole('tab', { name: '主机' })
+    if (await page.locator('.file-panel').isVisible()) await hostsTab.click()
     await expect(page.locator('.host-sidebar')).toContainText('app-e2e')
     await expect(page.locator('.host-sidebar')).toContainText('proxy-cmd-e2e')
     const imported = await (await page.request.get(`${baseURL}/api/v1/hosts`)).json()

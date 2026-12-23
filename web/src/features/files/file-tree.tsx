@@ -1,0 +1,325 @@
+import { useMemo } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import {
+  ChevronDown,
+  ChevronRight,
+  ClipboardCopy,
+  CornerDownLeft,
+  Download,
+  FileArchive,
+  FileCode2,
+  FileText,
+  Folder,
+  FolderOpen,
+  KeyRound,
+  Link2,
+  LoaderCircle,
+  Pencil,
+  Trash2,
+} from 'lucide-react'
+import { api, messageOf } from '../../shared/api/client'
+import type { FileEntry } from '../../shared/api/types'
+import { formatBytes, shortDate } from '../../shared/lib/format'
+import { REMOTE_PATH_MIME } from '../../shared/lib/remote-path'
+
+export type SortKey = 'name' | 'size' | 'modified'
+
+export function sortEntries(entries: FileEntry[], key: SortKey, ascending: boolean) {
+  const direction = ascending ? 1 : -1
+  return [...entries].sort((first, second) => {
+    if (first.directory !== second.directory) return first.directory ? -1 : 1
+    const order =
+      key === 'size'
+        ? first.size - second.size
+        : key === 'modified'
+          ? first.modifiedAt.localeCompare(second.modifiedAt)
+          : first.name.localeCompare(second.name, 'zh-CN', { numeric: true })
+    return order * direction || first.name.localeCompare(second.name, 'zh-CN')
+  })
+}
+
+export interface FileTreeHandlers {
+  terminalID: string
+  hidden: boolean
+  sortKey: SortKey
+  ascending: boolean
+  expanded: ReadonlySet<string>
+  onToggleDir: (path: string) => void
+  onSetRoot: (path: string) => void
+  onEdit: (path: string) => void
+  onCopyPath: (path: string) => void
+  onInsertPath?: (path: string) => void
+  onChmod: (entry: FileEntry) => void
+  onRename: (entry: FileEntry) => void
+  onDelete: (entry: FileEntry) => void
+}
+
+function FileTreeRows({
+  entries,
+  level,
+  handlers,
+}: {
+  entries: FileEntry[]
+  level: number
+  handlers: FileTreeHandlers
+}) {
+  const {
+    terminalID,
+    expanded,
+    onToggleDir,
+    onSetRoot,
+    onEdit,
+    onCopyPath,
+    onInsertPath,
+    onChmod,
+    onRename,
+    onDelete,
+  } = handlers
+
+  return (
+    <>
+      {entries.map((entry, index) => {
+        const isDir = entry.directory && !entry.symlink
+        const isExpanded = isDir && expanded.has(entry.path)
+        const title = entry.accessible
+          ? `${entry.path}\n${entry.mode} · ${shortDate(entry.modifiedAt)}${
+              entry.symlink
+                ? '\n符号链接（可拖动或插入路径）'
+                : isDir
+                  ? '\n拖动写入路径 · 双击设为根目录'
+                  : '\n拖动写入路径 · 点击编辑'
+            }`
+          : entry.name
+
+        return (
+          <div className="file-tree-node" key={entry.path || `unsupported-${level}-${index}`}>
+            <div
+              className={`file-row file-tree-row ${!entry.accessible ? 'unsupported' : ''}`}
+              style={{ paddingLeft: `${8 + level * 14}px` }}
+              draggable={entry.accessible}
+              onDragStart={(event) => {
+                if (!entry.accessible) {
+                  event.preventDefault()
+                  return
+                }
+                event.dataTransfer.setData(REMOTE_PATH_MIME, entry.path)
+                event.dataTransfer.setData('text/plain', entry.path)
+                event.dataTransfer.effectAllowed = 'copy'
+              }}
+            >
+              <button
+                type="button"
+                className="file-open file-tree-open"
+                disabled={!entry.accessible || entry.symlink}
+                title={title}
+                onClick={(event) => {
+                  if (isDir) {
+                    if (event.detail <= 1) onToggleDir(entry.path)
+                  } else if (!entry.symlink) {
+                    onEdit(entry.path)
+                  }
+                }}
+                onDoubleClick={() => {
+                  if (isDir) onSetRoot(entry.path)
+                }}
+              >
+                <span className="file-tree-chevron" aria-hidden="true">
+                  {isDir ? (
+                    isExpanded ? (
+                      <ChevronDown size={13} />
+                    ) : (
+                      <ChevronRight size={13} />
+                    )
+                  ) : null}
+                </span>
+                {entry.symlink ? (
+                  <Link2 size={14} className="tree-icon" />
+                ) : isDir ? (
+                  isExpanded ? (
+                    <FolderOpen size={15} className="folder-icon tree-icon" />
+                  ) : (
+                    <Folder size={15} className="folder-icon tree-icon" />
+                  )
+                ) : /\.(go|ts|tsx|js|json|yaml|yml|sh|py|md)$/.test(entry.name) ? (
+                  <FileCode2 size={14} className="tree-icon" />
+                ) : (
+                  <FileText size={14} className="tree-icon" />
+                )}
+                <span className="file-tree-label">
+                  <strong>{entry.name}</strong>
+                  {entry.symlink && <small>符号链接</small>}
+                </span>
+              </button>
+              {entry.accessible && (
+                <div
+                  className="file-row-actions"
+                  draggable={false}
+                  onDragStart={(event) => {
+                    event.preventDefault()
+                    event.stopPropagation()
+                  }}
+                >
+                  {onInsertPath && (
+                    <button
+                      type="button"
+                      className="icon-button"
+                      title="写入绝对路径到终端（也可直接拖入终端）"
+                      aria-label={`插入路径 ${entry.name}`}
+                      onClick={() => onInsertPath(entry.path)}
+                    >
+                      <CornerDownLeft size={12} />
+                    </button>
+                  )}
+                  {isDir && (
+                    <button
+                      type="button"
+                      className="icon-button"
+                      title="设为根目录"
+                      aria-label={`设为根目录 ${entry.name}`}
+                      onClick={() => onSetRoot(entry.path)}
+                    >
+                      <FolderOpen size={12} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="icon-button"
+                    title="复制远端路径"
+                    aria-label={`复制路径 ${entry.name}`}
+                    onClick={() => onCopyPath(entry.path)}
+                  >
+                    <ClipboardCopy size={12} />
+                  </button>
+                  {!entry.symlink &&
+                    (entry.directory ? (
+                      <a
+                        href={api.archiveURL(terminalID, entry.path)}
+                        download
+                        draggable={false}
+                        className="icon-button"
+                        title={`打包下载 ${entry.name}（zip，跳过符号链接）`}
+                        aria-label={`打包下载 ${entry.name}`}
+                      >
+                        <FileArchive size={12} />
+                      </a>
+                    ) : (
+                      <a
+                        href={api.downloadURL(terminalID, entry.path)}
+                        download
+                        draggable={false}
+                        className="icon-button"
+                        title={`下载 ${entry.name}`}
+                        aria-label={`下载 ${entry.name}`}
+                      >
+                        <Download size={12} />
+                      </a>
+                    ))}
+                  {!entry.symlink && (
+                    <>
+                      <button
+                        type="button"
+                        className="icon-button"
+                        title={`修改权限（${entry.mode}）`}
+                        aria-label={`修改权限 ${entry.name}`}
+                        onClick={() => onChmod(entry)}
+                      >
+                        <KeyRound size={11} />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-button"
+                        title={`重命名（${formatBytes(entry.size)}）`}
+                        aria-label={`重命名 ${entry.name}`}
+                        onClick={() => onRename(entry)}
+                      >
+                        <Pencil size={11} />
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    className="icon-button danger-hover"
+                    title="删除"
+                    aria-label={`删除 ${entry.name}`}
+                    onClick={() => onDelete(entry)}
+                  >
+                    <Trash2 size={11} />
+                  </button>
+                </div>
+              )}
+            </div>
+            {isExpanded && (
+              <LazyFileTreeBranch
+                dirPath={entry.path}
+                level={level + 1}
+                handlers={handlers}
+              />
+            )}
+          </div>
+        )
+      })}
+    </>
+  )
+}
+
+export function FileTreeRoot({
+  entries,
+  handlers,
+}: {
+  entries: FileEntry[]
+  handlers: FileTreeHandlers
+}) {
+  return <FileTreeRows entries={entries} level={0} handlers={handlers} />
+}
+
+function LazyFileTreeBranch({
+  dirPath,
+  level,
+  handlers,
+}: {
+  dirPath: string
+  level: number
+  handlers: FileTreeHandlers
+}) {
+  const listing = useQuery({
+    queryKey: ['files', handlers.terminalID, dirPath],
+    queryFn: ({ signal }) => api.files(handlers.terminalID, dirPath, signal),
+    retry: false,
+    staleTime: 15000,
+  })
+
+  const entries = useMemo(
+    () =>
+      sortEntries(
+        listing.data?.entries.filter((entry) => handlers.hidden || !entry.name.startsWith('.')) ??
+          [],
+        handlers.sortKey,
+        handlers.ascending,
+      ),
+    [listing.data, handlers.hidden, handlers.sortKey, handlers.ascending],
+  )
+
+  if (listing.isPending) {
+    return (
+      <div className="file-tree-status" style={{ paddingLeft: `${24 + level * 14}px` }}>
+        <LoaderCircle size={12} className="spin" />
+        <span>读取中…</span>
+      </div>
+    )
+  }
+  if (listing.isError) {
+    return (
+      <div className="file-tree-status error" style={{ paddingLeft: `${24 + level * 14}px` }}>
+        <span>{messageOf(listing.error)}</span>
+      </div>
+    )
+  }
+  if (entries.length === 0) {
+    return (
+      <div className="file-tree-status" style={{ paddingLeft: `${24 + level * 14}px` }}>
+        空目录
+      </div>
+    )
+  }
+  return <FileTreeRows entries={entries} level={level} handlers={handlers} />
+}

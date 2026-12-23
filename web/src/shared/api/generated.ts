@@ -1054,7 +1054,15 @@ export interface components {
                 passthroughDefault?: boolean;
                 scrollback: number;
             };
+            projects?: components["schemas"]["WorkspaceProject"][];
             updatedAt?: string;
+        };
+        WorkspaceProject: {
+            hostId: string;
+            lastUsedAt: string;
+            name?: string;
+            path: string;
+            pinned: boolean;
         };
     };
     responses: {

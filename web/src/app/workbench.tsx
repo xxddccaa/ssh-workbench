@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowDownToLine,
@@ -36,6 +43,7 @@ import type {
   QuickConnectTarget,
   TerminalInfo,
   Workspace,
+  WorkspaceProject,
 } from '../shared/api/types'
 import { useNotice } from '../shared/ui/notices'
 import { actionFor, bindings, describe, type ActionID } from '../shared/lib/keybindings'
@@ -44,6 +52,17 @@ import {
   exitFullscreenKeyboardLock,
   supportsKeyboardLock,
 } from '../shared/lib/keyboard-lock'
+import { formatInsertedPath, openInVSCode } from '../shared/lib/remote-path'
+import {
+  isProjectPinned,
+  latestProjectPath,
+  projectDisplayName,
+  projectsForHost,
+  recordProjectVisit,
+  removeProject,
+  shellCdCommand,
+  toggleProjectPin,
+} from '../shared/lib/projects'
 import type { UploadItem } from '../shared/lib/upload-items'
 import { HostSidebar } from '../features/hosts/host-sidebar'
 import { HostDialog } from '../features/hosts/host-dialog'
@@ -109,6 +128,43 @@ const defaultPreferences: Preferences = {
 }
 
 const TAB_SESSION_STORAGE = 'sshw.tabSessions.v1'
+const SIDEBAR_WIDTH_STORAGE = 'sshw.sidebarWidth.v1'
+const SIDEBAR_VIEW_STORAGE = 'sshw.sidebarView.v1'
+const FILES_DOCK_STORAGE = 'sshw.filesDock.v1'
+const DEFAULT_SIDEBAR_WIDTH = 280
+
+function clampSidebarWidth(width: number): number {
+  return Math.round(Math.min(560, Math.max(200, width)))
+}
+
+function loadSidebarWidth(): number {
+  try {
+    const raw = localStorage.getItem(SIDEBAR_WIDTH_STORAGE)
+    if (raw) {
+      const value = Number(raw)
+      if (Number.isFinite(value)) return clampSidebarWidth(value)
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  return DEFAULT_SIDEBAR_WIDTH
+}
+
+function loadSidebarView(): 'hosts' | 'files' {
+  try {
+    return localStorage.getItem(SIDEBAR_VIEW_STORAGE) === 'files' ? 'files' : 'hosts'
+  } catch {
+    return 'hosts'
+  }
+}
+
+function loadFilesDock(): 'left' | 'right' {
+  try {
+    return localStorage.getItem(FILES_DOCK_STORAGE) === 'right' ? 'right' : 'left'
+  } catch {
+    return 'left'
+  }
+}
 
 function loadTabSessions(): { hostId: string; terminalId: string }[] {
   try {
@@ -163,9 +219,18 @@ export function Workbench({
   const [focusedSlot, setFocusedSlot] = useState(0)
   const [sizes, setSizes] = useState<number[]>([])
   const [preferences, setPreferences] = useState<Preferences>(defaultPreferences)
+  const [projects, setProjects] = useState<WorkspaceProject[]>([])
+  const pendingProjectRef = useRef<{ hostId: string; path: string } | null>(null)
   const [restored, setRestored] = useState(false)
   const [query, setQuery] = useState('')
   const [sidebar, setSidebar] = useState(true)
+  const [sidebarWidth, setSidebarWidth] = useState(loadSidebarWidth)
+  const [sidebarView, setSidebarView] = useState<'hosts' | 'files'>(loadSidebarView)
+  const [filesDock, setFilesDock] = useState<'left' | 'right'>(loadFilesDock)
+  const [resizingSidebar, setResizingSidebar] = useState(false)
+  const sidebarDragRef = useRef<{ startX: number; startWidth: number } | null>(null)
+  const sidebarWidthRef = useRef(sidebarWidth)
+  sidebarWidthRef.current = sidebarWidth
   const [filesVisible, setFilesVisible] = useState(false)
   const [hostDialog, setHostDialog] = useState<HostProfile | 'new' | null>(null)
   const [connecting, setConnecting] = useState<Connecting | null>(null)
@@ -325,6 +390,7 @@ export function Workbench({
       return
     const workspace = workspaceQuery.data
     setPreferences({ ...defaultPreferences, ...workspace.preferences })
+    setProjects(workspace.projects ?? [])
     if (workspace.preferences.passthroughDefault) setPassthrough(true)
     const known = new Map<string, HostProfile>([
       ...(localTerminalEnabled ? [[localProfile.id, localProfile] as const] : []),
@@ -399,29 +465,58 @@ export function Workbench({
     if (workspaceQuery.isError && !restored) setRestored(true)
   }, [workspaceQuery.isError, restored])
 
+  const saveSeqRef = useRef(0)
+  const latestWorkspaceRef = useRef<Workspace | null>(null)
+
+  const persistWorkspace = useCallback(
+    (workspace: Workspace, showError = false) => {
+      const seq = ++saveSeqRef.current
+      void api
+        .saveWorkspace(workspace)
+        .then((saved) => {
+          if (seq === saveSeqRef.current) queries.setQueryData(['workspace'], saved)
+        })
+        .catch((problem: unknown) => {
+          if (showError) notice(`保存项目失败：${messageOf(problem)}`)
+        })
+    },
+    [queries, notice],
+  )
+
+  const buildWorkspace = useCallback(
+    (nextProjects: WorkspaceProject[] = projects): Workspace => ({
+      layout: {
+        split,
+        tabs: tabs
+          .filter((tab) => !tab.host.id.startsWith('quick:'))
+          .slice(0, 32)
+          .map((tab) => ({ hostId: tab.host.id })),
+        sizes,
+      },
+      preferences,
+      projects: nextProjects,
+    }),
+    [split, tabs, sizes, preferences, projects],
+  )
+
   // Persist the arrangement and tab-to-session ID mapping after changes settle.
   useEffect(() => {
     if (!restored) return
     saveTabSessions(tabs)
-    const timer = window.setTimeout(() => {
-      const workspace: Workspace = {
-        layout: {
-          split,
-          tabs: tabs
-            .filter((tab) => !tab.host.id.startsWith('quick:'))
-            .slice(0, 32)
-            .map((tab) => ({ hostId: tab.host.id })),
-          sizes,
-        },
-        preferences,
-      }
-      void api
-        .saveWorkspace(workspace)
-        .then((saved) => queries.setQueryData(['workspace'], saved))
-        .catch(() => undefined)
-    }, 800)
+    const workspace = buildWorkspace(projects)
+    latestWorkspaceRef.current = workspace
+    const timer = window.setTimeout(() => persistWorkspace(workspace), 800)
     return () => clearTimeout(timer)
-  }, [restored, split, tabs, sizes, preferences, queries])
+  }, [restored, tabs, projects, buildWorkspace, persistWorkspace])
+
+  useEffect(() => {
+    if (!restored) return
+    const flush = () => {
+      if (latestWorkspaceRef.current) persistWorkspace(latestWorkspaceRef.current)
+    }
+    window.addEventListener('pagehide', flush)
+    return () => window.removeEventListener('pagehide', flush)
+  }, [restored, persistWorkspace])
 
   const setDirty = useCallback((value: boolean) => {
     editorDirty.current = value
@@ -433,13 +528,14 @@ export function Workbench({
     editorDirty.current = false
     setEditor(null)
   }
-  function focusTab(key: string) {
-    if (editor && !canCloseEditor()) return
+  function focusTab(key: string): boolean {
+    if (editor && !canCloseEditor()) return false
     clearEditor()
     const placed = placeTab(slots, focusedSlot, key)
     setSlots(placed.slots)
     setFocusedSlot(placed.focusedSlot)
     if (zoomedSlot !== null) setZoomedSlot(placed.focusedSlot)
+    return true
   }
   function changeSplit(next: Split) {
     setZoomedSlot(null)
@@ -543,6 +639,30 @@ export function Workbench({
       setFocusedSlot(placed.focusedSlot)
     }
     setConnecting(null)
+    if (!isLocalHost(host)) {
+      const pendingProject = pendingProjectRef.current
+      if (pendingProject && pendingProject.hostId === host.id) {
+        pendingProjectRef.current = null
+        setDirectories((previous) => ({ ...previous, [result.terminal!.id]: pendingProject.path }))
+        setFileReveal((prev) => ({
+          terminalID: result.terminal!.id,
+          path: pendingProject.path,
+          serial: (prev?.serial ?? 0) + 1,
+        }))
+        setProjects((previous) => recordProjectVisit(previous, host.id, pendingProject.path))
+      }
+      if (filesDock === 'left') {
+        setSidebar(true)
+        setSidebarView('files')
+        try {
+          localStorage.setItem(SIDEBAR_VIEW_STORAGE, 'files')
+        } catch {
+          // Ignore storage errors.
+        }
+      } else {
+        setFilesVisible(true)
+      }
+    }
     void queries.invalidateQueries({ queryKey: ['hosts'] })
   }
 
@@ -606,7 +726,10 @@ export function Workbench({
       }
     } catch (problem) {
       setQuickConnecting(null)
-      if (problem instanceof DOMException && problem.name === 'AbortError') return
+      if (problem instanceof DOMException && problem.name === 'AbortError') {
+        pendingProjectRef.current = null
+        return
+      }
       setConnecting({
         host,
         replaceKey: options?.replaceKey,
@@ -731,7 +854,7 @@ export function Workbench({
           changeSplit(action.slice('layout.'.length) as Split)
           break
         case 'files.toggle':
-          setFilesVisible((visible) => !visible)
+          toggleFilesPanel()
           break
         case 'transfers.toggle':
           setDrawer((current) => (current === 'transfers' ? null : 'transfers'))
@@ -907,6 +1030,7 @@ export function Workbench({
         searchRequest={focused ? searchRequest : 0}
         onFocus={() => setFocusedSlot(slot)}
         onDrop={localTab ? undefined : (items) => prepareUpload(tab, items)}
+        onInsertPath={(path) => insertPathIntoTerminal(session.info.id, path)}
         onReconnect={() => void startDirectConnect(tab.host, { replaceKey: tab.key })}
       />
     )
@@ -933,6 +1057,92 @@ export function Workbench({
   const passthroughShortcut = currentBindings['input.passthrough']
     ? describe(currentBindings['input.passthrough'])
     : ''
+  const activeSSH = !!(active && activeSession && !isLocalHost(active.host))
+  const effectiveSidebarView: 'hosts' | 'files' =
+    activeSSH && filesDock === 'left' ? sidebarView : 'hosts'
+  const filesPanelActive =
+    activeSSH && (filesDock === 'left' ? sidebar && sidebarView === 'files' : filesVisible)
+
+  function chooseSidebarView(view: 'hosts' | 'files') {
+    setSidebarView(view)
+    try {
+      localStorage.setItem(SIDEBAR_VIEW_STORAGE, view)
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  function toggleFilesPanel() {
+    if (!activeSSH) return
+    if (filesDock === 'left') {
+      if (sidebar && sidebarView === 'files') {
+        setSidebar(false)
+      } else {
+        setSidebar(true)
+        chooseSidebarView('files')
+      }
+    } else {
+      setFilesVisible((visible) => !visible)
+    }
+  }
+
+  function openHostProject(host: HostProfile, path: string) {
+    const existingTab = tabsRef.current.find((tab) => tab.host.id === host.id)
+    if (existingTab?.session) {
+      const termID = existingTab.session.info.id
+      if (!focusTab(existingTab.key)) return
+      setDirectories((previous) => ({ ...previous, [termID]: path }))
+      setFileReveal((prev) => ({ terminalID: termID, path, serial: (prev?.serial ?? 0) + 1 }))
+      setProjects((previous) => recordProjectVisit(previous, host.id, path))
+      if (filesDock === 'left') {
+        setSidebar(true)
+        chooseSidebarView('files')
+      } else {
+        setFilesVisible(true)
+      }
+      return
+    }
+    pendingProjectRef.current = { hostId: host.id, path }
+    void startDirectConnect(host, { replaceKey: existingTab?.key })
+  }
+
+  function togglePinForHost(hostID: string, path: string) {
+    if (hostID.startsWith('quick:')) {
+      notice('临时快速连接主机暂不支持收藏项目，请先保存主机配置。')
+      return
+    }
+    const result = toggleProjectPin(projects, hostID, path)
+    if (result.limitReached) {
+      notice('已达 200 个项目收藏上限，请先取消部分收藏后再试。')
+      return
+    }
+    setProjects(result.projects)
+    const ws = buildWorkspace(result.projects)
+    latestWorkspaceRef.current = ws
+    persistWorkspace(ws, true)
+    notice(result.pinned ? `已收藏项目：${projectDisplayName({ path })}` : '已取消收藏项目')
+  }
+
+  function removeProjectForHost(hostID: string, path: string) {
+    const next = removeProject(projects, hostID, path)
+    setProjects(next)
+    const ws = buildWorkspace(next)
+    latestWorkspaceRef.current = ws
+    persistWorkspace(ws, true)
+  }
+
+  function cdTerminalToPath(terminalID: string, rawPath: string) {
+    const cmd = shellCdCommand(rawPath)
+    if (!cmd) return
+    const targetTab = tabsRef.current.find((item) => item.session?.info.id === terminalID)
+    if (!targetTab?.session?.controller.sendText(cmd)) {
+      notice('终端连接尚未就绪，未执行 cd。')
+      return
+    }
+    focusTab(targetTab.key)
+    targetTab.session.controller.focus()
+  }
+
   const paletteItems: PaletteItem[] = [
     ...tabs.map((tab) => ({
       id: `session:${tab.key}`,
@@ -944,6 +1154,20 @@ export function Workbench({
       badge: tab.session ? (tab.key === focusedKey ? '当前' : '活跃') : '未连接',
       run: () => focusTab(tab.key),
     })),
+    ...projects
+      .filter((project) => hostByID.has(project.hostId))
+      .map((project) => {
+        const host = hostByID.get(project.hostId)!
+        return {
+          id: `project:${project.hostId}:${project.path}`,
+          group: '项目' as const,
+          title: projectDisplayName(project),
+          subtitle: `${host.name} · ${project.path}`,
+          keywords: `${host.name} ${project.path} project 目录 项目`,
+          badge: project.pinned ? '收藏' : '最近',
+          run: () => openHostProject(host, project.path),
+        }
+      }),
     ...(localTerminalEnabled
       ? [
           {
@@ -1025,11 +1249,30 @@ export function Workbench({
     {
       id: 'act:files',
       group: '操作',
-      title: filesVisible ? '收起 SFTP 文件面板' : '展开 SFTP 文件面板',
-      keywords: 'sftp files drawer 文件',
+      title: filesPanelActive ? '收起远端文件树' : '展开远端文件树',
+      keywords: 'sftp files tree drawer 文件 目录树',
       shortcut: currentBindings['files.toggle'] ? describe(currentBindings['files.toggle']) : '',
-      run: () => setFilesVisible((visible) => !visible),
+      run: toggleFilesPanel,
     },
+    ...(active && activeSession && !isLocalHost(active.host)
+      ? [
+          {
+            id: 'act:vscode',
+            group: '操作' as const,
+            title: '在 VS Code 中打开当前远端目录',
+            keywords: 'vscode remote ssh 打开 编辑器',
+            run: () =>
+              openInVSCode(
+                active.host,
+                directories[activeSession.info.id] ??
+                  latestProjectPath(projects, active.host.id) ??
+                  cwd[activeSession.info.id]?.path ??
+                  '/',
+                notice,
+              ),
+          },
+        ]
+      : []),
     {
       id: 'act:tunnels',
       group: '操作',
@@ -1101,36 +1344,230 @@ export function Workbench({
     },
   ]
 
+  function toggleFilesDock() {
+    const next = filesDock === 'left' ? 'right' : 'left'
+    setFilesDock(next)
+    try {
+      localStorage.setItem(FILES_DOCK_STORAGE, next)
+    } catch {
+      // Ignore storage errors.
+    }
+    if (next === 'right') {
+      setFilesVisible(true)
+      chooseSidebarView('hosts')
+    } else {
+      setFilesVisible(false)
+      setSidebar(true)
+      chooseSidebarView('files')
+    }
+  }
+
+  function startSidebarResize(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.button !== 0) return
+    event.preventDefault()
+    event.stopPropagation()
+    event.currentTarget.setPointerCapture(event.pointerId)
+    sidebarDragRef.current = { startX: event.clientX, startWidth: sidebarWidthRef.current }
+    setResizingSidebar(true)
+  }
+
+  function moveSidebarResize(event: ReactPointerEvent<HTMLDivElement>) {
+    const drag = sidebarDragRef.current
+    if (!drag) return
+    setSidebarWidth(clampSidebarWidth(drag.startWidth + (event.clientX - drag.startX)))
+  }
+
+  function endSidebarResize(event: ReactPointerEvent<HTMLDivElement>) {
+    if (!sidebarDragRef.current) return
+    sidebarDragRef.current = null
+    setResizingSidebar(false)
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId)
+    }
+    try {
+      localStorage.setItem(SIDEBAR_WIDTH_STORAGE, String(sidebarWidthRef.current))
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  function resetSidebarWidth() {
+    setSidebarWidth(DEFAULT_SIDEBAR_WIDTH)
+    try {
+      localStorage.setItem(SIDEBAR_WIDTH_STORAGE, String(DEFAULT_SIDEBAR_WIDTH))
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  function insertPathIntoTerminal(terminalID: string, rawPath: string, showToast = false) {
+    const formatted = formatInsertedPath(rawPath)
+    if (!formatted) return
+    const targetTab = tabsRef.current.find((item) => item.session?.info.id === terminalID)
+    if (!targetTab?.session) {
+      notice('目标终端已关闭，无法写入路径。')
+      return
+    }
+    if (!targetTab.session.controller.sendText(formatted)) {
+      notice('终端连接尚未就绪，未写入路径。')
+      return
+    }
+    if (showToast) notice(`已写入路径：${rawPath}`)
+    else {
+      focusTab(targetTab.key)
+      targetTab.session.controller.focus()
+    }
+  }
+
+  const sidebarModeTabs =
+    activeSSH && filesDock === 'left' ? (
+      <div className="sidebar-mode-tabs" role="tablist" aria-label="侧边栏视图">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={effectiveSidebarView === 'hosts'}
+          className={effectiveSidebarView === 'hosts' ? 'selected' : ''}
+          onClick={() => chooseSidebarView('hosts')}
+        >
+          主机
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={effectiveSidebarView === 'files'}
+          className={effectiveSidebarView === 'files' ? 'selected' : ''}
+          onClick={() => chooseSidebarView('files')}
+        >
+          文件
+        </button>
+      </div>
+    ) : undefined
+
+  const renderFilePanel = (dock: 'left' | 'right', headerTabs?: React.ReactNode) => {
+    if (!active || !activeSession || isLocalHost(active.host)) return null
+    const hostProjects = projectsForHost(projects, active.host.id)
+    const activeDir =
+      directories[activeSession.info.id] ?? latestProjectPath(projects, active.host.id) ?? '.'
+    return (
+      <FilePanel
+        key={activeSession.info.id}
+        terminalID={activeSession.info.id}
+        hostLabel={`${active.host.username}@${active.host.hostname}:${active.host.port}`}
+        initialPath={activeDir}
+        cwd={cwd[activeSession.info.id]?.path}
+        revealRequest={fileReveal?.terminalID === activeSession.info.id ? fileReveal : undefined}
+        headerTabs={headerTabs}
+        dock={dock}
+        pinnedProjects={hostProjects.pinned}
+        recentProjects={hostProjects.recent}
+        isPathPinned={(path) => isProjectPinned(projects, active.host.id, path)}
+        onTogglePinProject={
+          active.host.id.startsWith('quick:')
+            ? undefined
+            : (path) => togglePinForHost(active.host.id, path)
+        }
+        onRemoveProject={(path) => removeProjectForHost(active.host.id, path)}
+        onCdTerminal={(path) => cdTerminalToPath(activeSession.info.id, path)}
+        onRevealHandled={(serial) =>
+          setFileReveal((prev) => (prev && prev.serial === serial ? null : prev))
+        }
+        onToggleDock={toggleFilesDock}
+        onInsertPath={(path) => insertPathIntoTerminal(activeSession.info.id, path)}
+        onOpenInVSCode={(dir) => openInVSCode(active.host, dir, notice)}
+        onDirectory={(path) => {
+          setDirectories((previous) =>
+            previous[activeSession.info.id] === path
+              ? previous
+              : { ...previous, [activeSession.info.id]: path },
+          )
+          if (path.startsWith('/')) {
+            setProjects((previous) => {
+              const latest = latestProjectPath(previous, active.host.id)
+              if (latest === path) return previous
+              return recordProjectVisit(previous, active.host.id, path)
+            })
+          }
+        }}
+        onUpload={(items, directory) => prepareUpload(active, items, directory)}
+        onEdit={(path) => {
+          if (editor && !canCloseEditor()) return
+          editorDirty.current = false
+          setEditor({ terminalID: activeSession.info.id, path })
+        }}
+        onHide={() => (dock === 'left' ? setSidebar(false) : setFilesVisible(false))}
+      />
+    )
+  }
+
   return (
-    <div className="workbench">
+    <div className={`workbench ${resizingSidebar ? 'resizing-sidebar' : ''}`}>
       <div className="workbench-body">
         {sidebar && (
-          <HostSidebar
-            hosts={hosts}
-            sshConfigHosts={sshConfigHosts}
-            sshConfigLoading={sshConfigQuery.isFetching}
-            query={query}
-            onQuery={setQuery}
-            activeHost={active?.host.id}
-            connectedHosts={new Set(tabs.filter((tab) => tab.session).map((tab) => tab.host.id))}
-            onConnect={(host) => void startDirectConnect(host)}
-            onEdit={setHostDialog}
-            onCreate={() => setHostDialog('new')}
-            onImport={() => setImporting(true)}
-            onRefreshSSHConfig={() => void sshConfigQuery.refetch()}
-            localTerminal={localTerminalEnabled}
-            onLocalTerminal={openLocalTerminal}
-            searchShortcut={
-              currentBindings['hosts.search'] ? describe(currentBindings['hosts.search']) : ''
-            }
-          />
+          <div className="sidebar-shell" style={{ width: `${sidebarWidth}px` }}>
+            {effectiveSidebarView === 'files' ? (
+              renderFilePanel('left', sidebarModeTabs)
+            ) : (
+              <HostSidebar
+                hosts={hosts}
+                sshConfigHosts={sshConfigHosts}
+                sshConfigLoading={sshConfigQuery.isFetching}
+                query={query}
+                onQuery={setQuery}
+                activeHost={active?.host.id}
+                connectedHosts={new Set(tabs.filter((tab) => tab.session).map((tab) => tab.host.id))}
+                onConnect={(host) => void startDirectConnect(host)}
+                onEdit={setHostDialog}
+                onCreate={() => setHostDialog('new')}
+                onImport={() => setImporting(true)}
+                onRefreshSSHConfig={() => void sshConfigQuery.refetch()}
+                localTerminal={localTerminalEnabled}
+                onLocalTerminal={openLocalTerminal}
+                searchShortcut={
+                  currentBindings['hosts.search'] ? describe(currentBindings['hosts.search']) : ''
+                }
+                headerTabs={sidebarModeTabs}
+                onHide={() => setSidebar(false)}
+                projects={projects}
+                onOpenProject={openHostProject}
+                onOpenProjectVSCode={(host, path) => openInVSCode(host, path, notice)}
+              />
+            )}
+            <div
+              className={`sidebar-resizer ${resizingSidebar ? 'resizing' : ''}`}
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="调整侧边栏宽度"
+              title="拖动调整侧边栏宽度（双击恢复默认）"
+              onPointerDown={startSidebarResize}
+              onPointerMove={moveSidebarResize}
+              onPointerUp={endSidebarResize}
+              onPointerCancel={endSidebarResize}
+              onDoubleClick={resetSidebarWidth}
+            />
+          </div>
         )}
         <main className="main-workspace">
           <div className="tab-bar">
             <button
               className="icon-button sidebar-toggle"
-              aria-label={sidebar ? '收起主机列表' : '展开主机列表'}
-              title={sidebar ? '收起主机列表' : '展开主机列表'}
+              aria-label={
+                sidebar
+                  ? effectiveSidebarView === 'files'
+                    ? '收起文件树'
+                    : '收起主机列表'
+                  : effectiveSidebarView === 'files'
+                    ? '展开文件树'
+                    : '展开主机列表'
+              }
+              title={
+                sidebar
+                  ? effectiveSidebarView === 'files'
+                    ? '收起文件树'
+                    : '收起主机列表'
+                  : effectiveSidebarView === 'files'
+                    ? '展开文件树'
+                    : '展开主机列表'
+              }
               onClick={() => setSidebar(!sidebar)}
             >
               {sidebar ? <PanelLeftClose size={16} /> : <PanelLeftOpen size={16} />}
@@ -1184,6 +1621,7 @@ export function Workbench({
                   aria-label="取消连接"
                   onClick={() => {
                     directAttempt.cancel()
+                    pendingProjectRef.current = null
                     setQuickConnecting(null)
                   }}
                 >
@@ -1259,13 +1697,13 @@ export function Workbench({
                   </button>
                 </div>
               )}
-              {active && activeSession && !isLocalHost(active.host) && (
+              {activeSSH && (
                 <button
-                  className={`topbar-chip ${filesVisible ? 'active' : ''}`}
+                  className={`topbar-chip ${filesPanelActive ? 'active' : ''}`}
                   aria-label="切换文件面板"
-                  aria-pressed={filesVisible}
-                  title="SFTP 文件管理"
-                  onClick={() => setFilesVisible(!filesVisible)}
+                  aria-pressed={filesPanelActive}
+                  title="远端文件树（SFTP）"
+                  onClick={toggleFilesPanel}
                 >
                   <Files size={14} />
                   <span>文件</span>
@@ -1361,32 +1799,7 @@ export function Workbench({
                   onDirtyChange={setDirty}
                 />
               )}
-              {active && activeSession && !isLocalHost(active.host) && filesVisible && (
-                <FilePanel
-                  key={activeSession.info.id}
-                  terminalID={activeSession.info.id}
-                  hostLabel={`${active.host.username}@${active.host.hostname}:${active.host.port}`}
-                  initialPath={directories[activeSession.info.id] ?? '.'}
-                  cwd={cwd[activeSession.info.id]?.path}
-                  revealRequest={
-                    fileReveal?.terminalID === activeSession.info.id ? fileReveal : undefined
-                  }
-                  onDirectory={(path) =>
-                    setDirectories((previous) =>
-                      previous[activeSession.info.id] === path
-                        ? previous
-                        : { ...previous, [activeSession.info.id]: path },
-                    )
-                  }
-                  onUpload={(items, directory) => prepareUpload(active, items, directory)}
-                  onEdit={(path) => {
-                    if (editor && !canCloseEditor()) return
-                    editorDirty.current = false
-                    setEditor({ terminalID: activeSession.info.id, path })
-                  }}
-                  onHide={() => setFilesVisible(false)}
-                />
-              )}
+              {filesDock === 'right' && filesVisible && renderFilePanel('right')}
             </div>
           )}
           {drawer === 'transfers' && (
@@ -1440,7 +1853,10 @@ export function Workbench({
           initialError={connecting.initialError}
           promptMode={connecting.promptMode}
           purpose={{ kind: 'terminal', rows: 28, cols: 100 }}
-          onClose={() => setConnecting(null)}
+          onClose={() => {
+            pendingProjectRef.current = null
+            setConnecting(null)
+          }}
           onConnected={connected}
         />
       )}
@@ -1491,13 +1907,42 @@ export function Workbench({
           target={peekTarget}
           onNavigate={setPeekTarget}
           onOpenInFiles={(directory) => {
+            const targetTab = tabsRef.current.find(
+              (item) => item.session?.info.id === peekTarget.terminalID,
+            )
+            if (targetTab && !focusTab(targetTab.key)) return
             setDirectories((previous) => ({ ...previous, [peekTarget.terminalID]: directory }))
             setFileReveal((prev) => ({
               terminalID: peekTarget.terminalID,
               path: directory,
               serial: (prev?.serial ?? 0) + 1,
             }))
-            setFilesVisible(true)
+            if (filesDock === 'left') {
+              setSidebar(true)
+              chooseSidebarView('files')
+            } else {
+              setFilesVisible(true)
+            }
+          }}
+          onInsertPath={(path) => insertPathIntoTerminal(peekTarget.terminalID, path, true)}
+          onOpenInVSCode={(directory) => {
+            const targetTab = tabsRef.current.find(
+              (item) => item.session?.info.id === peekTarget.terminalID,
+            )
+            if (targetTab) openInVSCode(targetTab.host, directory, notice)
+          }}
+          isPathPinned={(path) => {
+            const targetTab = tabsRef.current.find(
+              (item) => item.session?.info.id === peekTarget.terminalID,
+            )
+            return targetTab ? isProjectPinned(projects, targetTab.host.id, path) : false
+          }}
+          onTogglePinProject={(path) => {
+            const targetTab = tabsRef.current.find(
+              (item) => item.session?.info.id === peekTarget.terminalID,
+            )
+            if (!targetTab) return
+            togglePinForHost(targetTab.host.id, path)
           }}
           onOpenInEditor={(path) => {
             if (editor && !canCloseEditor()) return
