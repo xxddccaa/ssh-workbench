@@ -154,6 +154,24 @@ func (sf *SessionForwards) Discover(ctx context.Context, owner, terminalID strin
 	}, nil
 }
 
+func (sf *SessionForwards) ListOwner(owner string) []SessionForward {
+	sf.mu.Lock()
+	defer sf.mu.Unlock()
+	result := make([]SessionForward, 0)
+	for _, r := range sf.runtimes {
+		if r.owner == owner {
+			result = append(result, r.snapshot())
+		}
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].TerminalID != result[j].TerminalID {
+			return result[i].TerminalID < result[j].TerminalID
+		}
+		return result[i].RemotePort < result[j].RemotePort
+	})
+	return result
+}
+
 func (sf *SessionForwards) listLockedCopy(owner, terminalID string) []SessionForward {
 	sf.mu.Lock()
 	defer sf.mu.Unlock()
@@ -218,12 +236,19 @@ func (sf *SessionForwards) Start(ctx context.Context, owner, terminalID string, 
 		started:    time.Now().UTC(),
 	}
 	sf.mu.Lock()
-	if sf.closed || ctx.Err() != nil {
+	if sf.closed {
 		sf.mu.Unlock()
 		cancel()
 		_ = listener.Close()
 		_ = forwarder.Close()
 		return SessionForward{}, fault.New(409, "service_closed", "服务正在退出。")
+	}
+	if ctx.Err() != nil {
+		sf.mu.Unlock()
+		cancel()
+		_ = listener.Close()
+		_ = forwarder.Close()
+		return SessionForward{}, fault.New(408, "request_canceled", "请求已取消。")
 	}
 	for _, existing := range sf.runtimes {
 		if existing.owner == owner && existing.terminalID == terminalID && existing.remotePort == remotePort {
@@ -254,21 +279,42 @@ func listenLocalWithFallback(remotePort, requestedLocalPort int) (net.Listener, 
 	if requestedLocalPort > 0 {
 		listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(requestedLocalPort)))
 		if err != nil {
-			if isAddrInUse(err) {
+			switch {
+			case isAddrInUse(err):
 				return nil, 0, fault.New(409, "port_in_use", "本机端口 "+strconv.Itoa(requestedLocalPort)+" 已被占用。")
+			case isListenPermissionDenied(err):
+				return nil, 0, fault.New(403, "port_permission_denied", "当前用户无权监听本机端口 "+strconv.Itoa(requestedLocalPort)+"。")
+			default:
+				return nil, 0, fault.New(502, "listen_failed", "无法监听本机端口。")
 			}
-			return nil, 0, fault.New(502, "listen_failed", "无法监听本机端口。")
 		}
 		return listener, listener.Addr().(*net.TCPAddr).Port, nil
 	}
-	// VS Code style: prefer matching remotePort when free, otherwise allocate
-	// an ephemeral loopback port automatically.
-	listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(remotePort)))
-	if err != nil {
-		listener, err = net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			return nil, 0, fault.New(502, "listen_failed", "无法分配本地转发端口。")
+	// VS Code style: try remotePort first, then +1 and +2 sequentially when
+	// occupied/unavailable (capped at 65535), and fall back to an OS-assigned
+	// ephemeral loopback port if all three fail.
+	// Only fall back on occupied / permission-denied errors; surface other OS
+	// failures immediately.
+	candidates := make([]int, 0, 3)
+	for offset := 0; offset <= 2; offset++ {
+		port := remotePort + offset
+		if port > 65535 {
+			break
 		}
+		candidates = append(candidates, port)
+	}
+	for _, port := range candidates {
+		listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+		if err == nil {
+			return listener, listener.Addr().(*net.TCPAddr).Port, nil
+		}
+		if !isAddrInUse(err) && !isListenPermissionDenied(err) {
+			return nil, 0, fault.New(502, "listen_failed", "无法监听本机端口。")
+		}
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, 0, fault.New(502, "listen_failed", "无法分配本地转发端口。")
 	}
 	return listener, listener.Addr().(*net.TCPAddr).Port, nil
 }

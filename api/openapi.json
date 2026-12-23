@@ -1137,6 +1137,29 @@
         ]
       }
     },
+    "/api/v1/forwards": {
+      "get": {
+        "operationId": "listForwards",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SessionForward"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        }
+      }
+    },
     "/api/v1/tunnels": {
       "get": {
         "operationId": "listTunnels",

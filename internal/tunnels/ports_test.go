@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"sshworkbench/internal/connections"
+	"sshworkbench/internal/fault"
 	"sshworkbench/internal/hosts"
 )
 
@@ -185,5 +186,108 @@ func TestSessionForwardsAutoFallbackAndRelay(test *testing.T) {
 	}
 	// Closing the shared SSH transport stops the session forward automatically.
 	close(done)
+	if len(sf.ListOwner("other")) != 0 {
+		test.Fatal("expected other owner to see zero forwards")
+	}
+	if got := sf.ListOwner("owner"); len(got) != 1 || got[0].ID != started.ID {
+		test.Fatalf("expected owner to list active forward, got %+v", got)
+	}
 	_ = sf.Stop("owner", "t1", started.ID)
+	if got := sf.ListOwner("owner"); len(got) != 0 {
+		test.Fatalf("expected zero forwards after stop, got %+v", got)
+	}
+}
+
+func TestListenLocalWithFallbackStrategy(test *testing.T) {
+	// Pick three adjacent free ports by probing base, base+1, and base+2.
+	var first, second, third net.Listener
+	var base int
+	for range 30 {
+		l1, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			test.Fatal(err)
+		}
+		p := l1.Addr().(*net.TCPAddr).Port
+		if p >= 65534 {
+			_ = l1.Close()
+			continue
+		}
+		l2, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p+1)))
+		if err != nil {
+			_ = l1.Close()
+			continue
+		}
+		l3, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p+2)))
+		if err != nil {
+			_ = l1.Close()
+			_ = l2.Close()
+			continue
+		}
+		first, second, third, base = l1, l2, l3, p
+		break
+	}
+	if first == nil || second == nil || third == nil {
+		test.Fatal("failed to allocate three adjacent test ports")
+	}
+	test.Cleanup(func() { _ = first.Close() })
+	test.Cleanup(func() { _ = second.Close() })
+	test.Cleanup(func() { _ = third.Close() })
+
+	// 0. Explicit requestedLocalPort while busy returns 409 port_in_use.
+	if _, _, err := listenLocalWithFallback(base, base); err == nil || fault.As(err).Status != 409 {
+		test.Fatalf("expected 409 port_in_use for explicit busy port, got %v", err)
+	}
+
+	// 1. All three occupied -> random fallback port (none of base, base+1, base+2).
+	fallback, fallbackPort, err := listenLocalWithFallback(base, 0)
+	if err != nil {
+		test.Fatal(err)
+	}
+	fallback.Close()
+	if fallbackPort == base || fallbackPort == base+1 || fallbackPort == base+2 || fallbackPort <= 0 {
+		test.Fatalf("expected random port when %d-%d are busy, got %d", base, base+2, fallbackPort)
+	}
+
+	// 2. base and base+1 occupied, base+2 free -> increments to base+2.
+	_ = third.Close()
+	plusTwo, plusTwoPort, err := listenLocalWithFallback(base, 0)
+	if err != nil {
+		test.Fatal(err)
+	}
+	plusTwo.Close()
+	if plusTwoPort != base+2 {
+		test.Fatalf("expected +2 fallback port %d, got %d", base+2, plusTwoPort)
+	}
+
+	// 3. base occupied, base+1 free -> increments to base+1.
+	_ = second.Close()
+	plusOne, plusOnePort, err := listenLocalWithFallback(base, 0)
+	if err != nil {
+		test.Fatal(err)
+	}
+	plusOne.Close()
+	if plusOnePort != base+1 {
+		test.Fatalf("expected +1 fallback port %d, got %d", base+1, plusOnePort)
+	}
+
+	// 4. base free -> keeps matching base port.
+	_ = first.Close()
+	same, samePort, err := listenLocalWithFallback(base, 0)
+	if err != nil {
+		test.Fatal(err)
+	}
+	same.Close()
+	if samePort != base {
+		test.Fatalf("expected matching port %d, got %d", base, samePort)
+	}
+
+	// 5. Max port 65535 skips 65536/65537 and succeeds on either 65535 or a random port.
+	maxListener, maxPort, err := listenLocalWithFallback(65535, 0)
+	if err != nil {
+		test.Fatal(err)
+	}
+	maxListener.Close()
+	if maxPort < 1 || maxPort > 65535 {
+		test.Fatalf("unexpected port for 65535 fallback: %d", maxPort)
+	}
 }

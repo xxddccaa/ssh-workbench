@@ -196,6 +196,7 @@ export const api = {
     request<CredentialRecord>('/credentials', json('POST', { label, credentials })),
   deleteCredential: (credentialID: string) =>
     request<void>(`/credentials/${encoded(credentialID)}`, { method: 'DELETE' }),
+  forwards: () => request<SessionForward[]>('/forwards'),
   tunnels: () => request<Tunnel[]>('/tunnels'),
   saveTunnel: (input: TunnelInput, tunnelID?: string) =>
     request<Tunnel>(

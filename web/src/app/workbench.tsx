@@ -223,6 +223,11 @@ export function Workbench({
     queryFn: api.tunnels,
     refetchInterval: 15000,
   })
+  const forwardsQuery = useQuery({
+    queryKey: ['forwards'],
+    queryFn: api.forwards,
+    refetchInterval: 15000,
+  })
   const snippetsQuery = useQuery({ queryKey: ['snippets'], queryFn: api.snippets })
   const retained = useQuery({
     queryKey: ['retained'],
@@ -827,9 +832,9 @@ export function Workbench({
   const pendingCount = transfers.transfers.filter((transfer) =>
     ['queued', 'uploading'].includes(transfer.status),
   ).length
-  const runningTunnels = (tunnelsQuery.data ?? []).filter(
-    (tunnel) => tunnel.status.state === 'running',
-  ).length
+  const runningTunnels =
+    (tunnelsQuery.data ?? []).filter((tunnel) => tunnel.status.state === 'running').length +
+    (forwardsQuery.data?.length ?? 0)
   const allKnownHosts = useMemo(() => [...sshProfiles, ...hosts], [sshProfiles, hosts])
   const hostByID = useMemo(
     () => new Map(allKnownHosts.map((host) => [host.id, host])),
@@ -1395,6 +1400,11 @@ export function Workbench({
           )}
           {drawer === 'tunnels' && (
             <TunnelDrawer
+              key={
+                active && activeSession && !isLocalHost(active.host)
+                  ? activeSession.info.id
+                  : 'none'
+              }
               auth={auth}
               hosts={allKnownHosts}
               activeTerminalID={
@@ -1403,7 +1413,11 @@ export function Workbench({
                   : undefined
               }
               activeHostName={active?.host.name}
-              onClose={() => setDrawer(null)}
+              toggleKeys={currentBindings['tunnels.toggle']}
+              onClose={() => {
+                setDrawer(null)
+                activeSession?.controller.focus()
+              }}
             />
           )}
         </main>

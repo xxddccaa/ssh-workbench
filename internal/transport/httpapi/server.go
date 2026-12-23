@@ -127,6 +127,7 @@ func New(config Config, services Services, assets fs.FS) (http.Handler, error) {
 	protected("GET /api/v1/credentials", server.listCredentials)
 	protected("POST /api/v1/credentials", server.createCredential)
 	protected("DELETE /api/v1/credentials/{credentialID}", server.deleteCredential)
+	protected("GET /api/v1/forwards", server.listForwards)
 	protected("GET /api/v1/tunnels", server.listTunnels)
 	protected("POST /api/v1/tunnels", server.saveTunnel)
 	protected("PUT /api/v1/tunnels/{tunnelID}", server.saveTunnel)

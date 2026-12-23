@@ -366,11 +366,42 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
 
   await test.step('local port forwarding runs independently of terminals', async () => {
     const port = 41000 + Math.floor(Math.random() * 2000)
-    await page.getByRole('button', { name: '显示端口转发隧道' }).click()
-    const drawer = page.getByRole('region', { name: '端口转发隧道' })
+    const tunnelButton = page.getByRole('button', { name: '显示端口转发隧道' })
+    const paneBefore = await page.locator('.terminal-pane.active').boundingBox()
+    await tunnelButton.click()
+    const drawer = page.getByRole('dialog', { name: '端口转发隧道' })
     await expect(drawer).toContainText('不对外公开')
+    // One-field quick forward submitted via Enter uses echoPort -> +1 (or random)
+    // fallback since echoPort is already bound locally by the echo fixture.
+    const echoPortNum = Number(echoPort())
+    const quickInput = drawer.getByLabel('服务器端口')
+    await quickInput.fill(String(echoPortNum))
+    await quickInput.press('Enter')
+    await expect(drawer).toContainText(`:${echoPortNum}`)
+    await expect(drawer).toContainText('1 已转发')
+    const endpointLink = drawer.locator('.discovered-link').first()
+    await expect(endpointLink).toBeVisible()
+    const forwardedURL = await endpointLink.getAttribute('href')
+    const forwardedPort = Number(new URL(forwardedURL!).port)
+    expect(forwardedPort).not.toBe(echoPortNum)
+    expect(await echoThrough(forwardedPort, '快速转发 quick')).toBe('快速转发 quick')
+    // Floating overlay must not shrink or jump the main terminal height after data renders.
+    const paneAfter = await page.locator('.terminal-pane.active').boundingBox()
+    expect(paneAfter?.height).toBe(paneBefore?.height)
+    // Toolbar badge reflects the active session forward even when the modal is closed.
+    await drawer.getByRole('button', { name: '关闭对话框' }).click()
+    await expect(tunnelButton).toContainText('1')
+    await tunnelButton.click()
+    await expect(drawer).toContainText('1 已转发')
+    await drawer.getByRole('button', { name: `停止转发端口 ${echoPortNum}` }).click()
+    await expect(drawer).not.toContainText('1 已转发')
+    // Verify nested dialog Escape closes only the child dialog.
     await drawer.getByRole('button', { name: '新建隧道' }).click()
     const dialog = page.getByRole('dialog', { name: '新建隧道' })
+    await page.keyboard.press('Escape')
+    await expect(dialog).not.toBeVisible()
+    await expect(drawer).toBeVisible()
+    await drawer.getByRole('button', { name: '新建隧道' }).click()
     await dialog.getByLabel('名称').fill('回声服务')
     await dialog
       .getByLabel('SSH 主机')
@@ -390,7 +421,7 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
     await page.screenshot({ path: join(screenshots, 'tunnels.png') })
     await drawer.getByRole('button', { name: '停止隧道 回声服务' }).click()
     await expect(drawer).toContainText('已停止')
-    await drawer.getByRole('button', { name: '收起端口转发隧道' }).click()
+    await drawer.getByRole('button', { name: '关闭对话框' }).click()
   })
 
   await test.step('CLI edit opens a local file directly without token gate', async () => {

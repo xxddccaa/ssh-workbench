@@ -10,6 +10,7 @@ import (
 	"sshworkbench/internal/fault"
 	"sshworkbench/internal/files"
 	contract "sshworkbench/internal/transport/httpapi/generated"
+	"sshworkbench/internal/tunnels"
 )
 
 func owner(request *http.Request) string {
@@ -201,6 +202,14 @@ func (server *Server) archive(response http.ResponseWriter, request *http.Reques
 		return writer
 	})
 	server.finishAttachment(response, writer, err)
+}
+
+func (server *Server) listForwards(response http.ResponseWriter, request *http.Request) {
+	if server.SessionForwards == nil {
+		writeJSON(response, 200, []tunnels.SessionForward{})
+		return
+	}
+	writeJSON(response, 200, server.SessionForwards.ListOwner(owner(request)))
 }
 
 func (server *Server) listSessionPorts(response http.ResponseWriter, request *http.Request) {
