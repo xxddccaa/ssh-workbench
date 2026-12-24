@@ -25,8 +25,10 @@ const (
 	StateRunning = "running"
 	StateFailed  = "failed"
 
-	connectionLimit = 64
-	tunnelLimit     = 32
+	connectionLimit           = 64
+	tunnelLimit               = 32
+	tunnelDialTimeout         = 2 * time.Minute
+	sessionForwardDialTimeout = 2 * time.Minute
 )
 
 type Spec struct {
@@ -147,7 +149,10 @@ func (service *Service) status(identifier string) Status {
 		return Status{State: StateStopped}
 	}
 	started := active.started
-	return Status{State: StateRunning, Listen: active.listener.Addr().String(), ActiveConnections: active.active.Load(), TotalConnections: active.total.Load(), BytesSent: active.sent.Load(), BytesReceived: active.received.Load(), StartedAt: &started}
+	active.mu.Lock()
+	lastFailure := active.failure
+	active.mu.Unlock()
+	return Status{State: StateRunning, Listen: active.listener.Addr().String(), ActiveConnections: active.active.Load(), TotalConnections: active.total.Load(), BytesSent: active.sent.Load(), BytesReceived: active.received.Load(), StartedAt: &started, Error: lastFailure}
 }
 
 func Validate(spec Spec) error {
@@ -305,7 +310,7 @@ func (service *Service) accept(ctx context.Context, identifier string, active *r
 
 func (service *Service) forward(ctx context.Context, active *runtime, local net.Conn, address string) {
 	defer local.Close()
-	dialContext, cancel := context.WithTimeout(ctx, 15*time.Second)
+	dialContext, cancel := context.WithTimeout(ctx, tunnelDialTimeout)
 	remote, err := active.forwarder.DialContext(dialContext, "tcp", address)
 	cancel()
 	if err != nil {
@@ -314,6 +319,9 @@ func (service *Service) forward(ctx context.Context, active *runtime, local net.
 		active.mu.Unlock()
 		return
 	}
+	active.mu.Lock()
+	active.failure = nil
+	active.mu.Unlock()
 	defer remote.Close()
 	stop := context.AfterFunc(ctx, func() {
 		local.Close()
@@ -352,6 +360,17 @@ func (service *Service) stop(identifier string, active *runtime, failure *fault.
 		active.forwarder.Close()
 		close(active.done)
 	})
+}
+
+func (service *Service) StopOwned(owner, identifier string) error {
+	service.mu.Lock()
+	active := service.runtimes[identifier]
+	service.mu.Unlock()
+	if active == nil || active.owner != owner {
+		return fault.New(404, "tunnel_not_running", "隧道没有在运行。")
+	}
+	service.stop(identifier, active, nil)
+	return nil
 }
 
 func (service *Service) Stop(identifier string) error {

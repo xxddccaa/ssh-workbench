@@ -60,7 +60,7 @@ func TestStreamBackpressureAndCancellation(test *testing.T) {
 		test.Fatal(err)
 	}
 	chunk, err := stream.Next(context.Background(), 4)
-	if err != nil || string(chunk.Data) != "5678" {
+	if err != nil || string(chunk.Data) != "567890" {
 		test.Fatalf("resume mismatch: %q %v", chunk.Data, err)
 	}
 	if err := stream.Ack(11); !errors.Is(err, ErrOffsetUnavailable) {
@@ -86,5 +86,54 @@ func TestClosingStreamUnblocksProducer(test *testing.T) {
 		}
 	case <-time.After(time.Second):
 		test.Fatal("producer leaked")
+	}
+}
+
+func TestStreamCoalescesSmallWritesAndWrapsRing(test *testing.T) {
+	stream := NewStream(64 * 1024)
+	ctx := context.Background()
+	const writes = 400
+	line := bytes.Repeat([]byte("a"), 100) // 40,000 bytes total < 64 KiB
+	for i := 0; i < writes; i++ {
+		if err := stream.Append(ctx, line); err != nil {
+			test.Fatal(err)
+		}
+	}
+	// Coalesced Next() should deliver a full 32 KiB frame in one call instead of 327 tiny chunks.
+	first, err := stream.Next(ctx, 0)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if len(first.Data) != FrameLimit {
+		test.Fatalf("expected coalesced %d-byte frame, got %d", FrameLimit, len(first.Data))
+	}
+	if err := stream.Ack(uint64(len(first.Data))); err != nil {
+		test.Fatal(err)
+	}
+	// Wrap around the ring buffer with another 40,000 bytes.
+	for i := 0; i < writes; i++ {
+		if err := stream.Append(ctx, line); err != nil {
+			test.Fatal(err)
+		}
+	}
+	stream.Close()
+	offset := uint64(len(first.Data))
+	received := len(first.Data)
+	for {
+		chunk, err := stream.Next(ctx, offset)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			test.Fatal(err)
+		}
+		received += len(chunk.Data)
+		offset += uint64(len(chunk.Data))
+		if err := stream.Ack(offset); err != nil {
+			test.Fatal(err)
+		}
+	}
+	if received != 2*writes*len(line) {
+		test.Fatalf("ring wrap lost bytes: got %d, want %d", received, 2*writes*len(line))
 	}
 }

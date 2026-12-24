@@ -6,6 +6,7 @@ import {
   ClipboardCopy,
   CornerDownLeft,
   Download,
+  Eye,
   FileArchive,
   FileCode2,
   FileText,
@@ -21,6 +22,7 @@ import { api, messageOf } from '../../shared/api/client'
 import type { FileEntry } from '../../shared/api/types'
 import { formatBytes, shortDate } from '../../shared/lib/format'
 import { REMOTE_PATH_MIME } from '../../shared/lib/remote-path'
+import { isRenderablePath } from '../peek/preview-kind'
 
 export type SortKey = 'name' | 'size' | 'modified'
 
@@ -47,6 +49,7 @@ export interface FileTreeHandlers {
   onToggleDir: (path: string) => void
   onSetRoot: (path: string) => void
   onEdit: (path: string) => void
+  onPreview?: (path: string) => void
   onCopyPath: (path: string) => void
   onInsertPath?: (path: string) => void
   onChmod: (entry: FileEntry) => void
@@ -69,6 +72,7 @@ function FileTreeRows({
     onToggleDir,
     onSetRoot,
     onEdit,
+    onPreview,
     onCopyPath,
     onInsertPath,
     onChmod,
@@ -168,6 +172,17 @@ function FileTreeRows({
                       onClick={() => onInsertPath(entry.path)}
                     >
                       <CornerDownLeft size={12} />
+                    </button>
+                  )}
+                  {onPreview && !entry.symlink && !entry.directory && isRenderablePath(entry.name) && (
+                    <button
+                      type="button"
+                      className="icon-button"
+                      title="预览 Markdown / HTML"
+                      aria-label={`预览 ${entry.name}`}
+                      onClick={() => onPreview(entry.path)}
+                    >
+                      <Eye size={12} />
                     </button>
                   )}
                   {isDir && (

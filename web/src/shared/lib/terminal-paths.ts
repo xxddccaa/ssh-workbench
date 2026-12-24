@@ -119,6 +119,9 @@ const COMMON_ROOT_DIRS = new Set([
 const URL_SCHEME_BEFORE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/$/
 const NEXT_LINE_SUFFIX = /^([A-Za-z0-9._-]{1,24})/
 const DOT_BRANCH_SKIP_BEFORE = new Set(['/', '\\', '.', '~', '^', '$'])
+const MAX_JOINED_LINK_CHARS = 4096
+
+let lastScanCache: { joined: string; nextLine: string; matches: PathMatch[] } | null = null
 
 function firstPathSegment(absPath: string): string {
   const rest = absPath.slice(1)
@@ -189,6 +192,7 @@ function isPlausiblePath(candidate: string): boolean {
  * a hard-wrap continuation candidate (`alt`) from the following row.
  */
 export function extractPathMatches(text: string, nextLineText = ''): PathMatch[] {
+  if (text.length === 0 || text.length > MAX_JOINED_LINK_CHARS) return []
   const matches: PathMatch[] = []
   PATH_PATTERN.lastIndex = 0
   let match: RegExpExecArray | null
@@ -362,6 +366,7 @@ export function detectBufferLinks(
       const width = cell.getWidth()
       if (width === 0) continue
       const chars = cell.getChars() || ' '
+      if (joined.length + chars.length > MAX_JOINED_LINK_CHARS) return []
       const startX = col + 1
       const endX = col + Math.max(1, width)
       for (let i = 0; i < chars.length; i++) {
@@ -371,8 +376,19 @@ export function detectBufferLinks(
     }
   }
 
+  if (joined.length === 0 || !joined.includes('/')) return []
   const nextLine = last + 1 < lineCount ? (getLine(last + 1)?.translateToString(true) ?? '') : ''
-  const matches = extractPathMatches(joined, nextLine)
+  let matches: PathMatch[]
+  if (
+    lastScanCache &&
+    lastScanCache.joined === joined &&
+    lastScanCache.nextLine === nextLine
+  ) {
+    matches = lastScanCache.matches
+  } else {
+    matches = extractPathMatches(joined, nextLine)
+    lastScanCache = { joined, nextLine, matches }
+  }
   const links: DetectedLink[] = []
   for (const match of matches) {
     if (match.start < 0 || match.end <= match.start || match.end > coords.length) continue

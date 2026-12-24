@@ -121,26 +121,26 @@ func (service *Service) Peek(ctx context.Context, owner, terminalID, rawPath, ba
 		}
 		return PeekLocal(rawPath, base, alt)
 	}
-	remote, release, err := service.open(ctx, owner, terminalID)
-	if err != nil {
-		return PeekResult{}, err
-	}
-	defer release()
-	candidates := uniqueCandidates(rawPath, alt)
-	var lastErr error
-	for _, candidate := range candidates {
-		resolved, resolveErr := resolveRemoteCandidate(remote, candidate, base)
-		if resolveErr != nil {
-			lastErr = resolveErr
-			continue
+	var result PeekResult
+	err = service.withControl(ctx, owner, terminalID, true, func(remote Remote) error {
+		candidates := uniqueCandidates(rawPath, alt)
+		var lastErr error
+		for _, candidate := range candidates {
+			resolved, resolveErr := resolveRemoteCandidate(remote, candidate, base)
+			if resolveErr != nil {
+				lastErr = resolveErr
+				continue
+			}
+			peeked, peekErr := peekRemote(ctx, remote, resolved)
+			if peekErr == nil {
+				result = peeked
+				return nil
+			}
+			lastErr = peekErr
 		}
-		result, peekErr := peekRemote(ctx, remote, resolved)
-		if peekErr == nil {
-			return result, nil
-		}
-		lastErr = peekErr
-	}
-	return PeekResult{}, lastErr
+		return lastErr
+	})
+	return result, err
 }
 
 func uniqueCandidates(rawPath, alt string) []string {

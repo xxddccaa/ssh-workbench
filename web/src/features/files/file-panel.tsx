@@ -63,6 +63,7 @@ export function FilePanel({
   onDirectory,
   onUpload,
   onEdit,
+  onPreview,
   onHide,
 }: {
   terminalID: string
@@ -85,6 +86,7 @@ export function FilePanel({
   onDirectory: (path: string) => void
   onUpload: (items: UploadItem[], directory: string) => void
   onEdit: (path: string) => void
+  onPreview?: (path: string) => void
   onHide: () => void
 }) {
   const [directory, setDirectory] = useState(initialPath || '.')
@@ -689,6 +691,7 @@ export function FilePanel({
               onToggleDir: toggleDir,
               onSetRoot: navigate,
               onEdit,
+              onPreview,
               onCopyPath: (path) => void copyPath(path),
               onInsertPath,
               onChmod: (entry) => void openOperation({ kind: 'chmod', entry }),

@@ -9,9 +9,33 @@ import (
 
 	"sshworkbench/internal/credentials"
 	"sshworkbench/internal/fault"
+	"sshworkbench/internal/hosts"
 	"sshworkbench/internal/snippets"
 	"sshworkbench/internal/tunnels"
 )
+
+func (store *Store) ListCredentialRecords(ctx context.Context) ([]credentials.Record, error) {
+	rows, err := store.database.QueryContext(ctx, "SELECT id,label,kind,created_at FROM credentials ORDER BY label COLLATE NOCASE, id")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make([]credentials.Record, 0)
+	for rows.Next() {
+		var item credentials.Record
+		var created string
+		if err := rows.Scan(&item.ID, &item.Label, &item.Kind, &created); err != nil {
+			return nil, err
+		}
+		parsed, err := time.Parse(time.RFC3339Nano, created)
+		if err != nil {
+			return nil, err
+		}
+		item.CreatedAt = parsed
+		result = append(result, item)
+	}
+	return result, rows.Err()
+}
 
 func (store *Store) ListCredentials(ctx context.Context) ([]credentials.Sealed, error) {
 	rows, err := store.database.QueryContext(ctx, "SELECT id,label,kind,secret,created_at FROM credentials ORDER BY label COLLATE NOCASE, id")
@@ -63,6 +87,60 @@ func (store *Store) DeleteCredential(ctx context.Context, identifier string) err
 func (store *Store) DeleteAllCredentials(ctx context.Context) error {
 	_, err := store.database.ExecContext(ctx, "DELETE FROM credentials")
 	return err
+}
+
+// ResetCredentialsAndUnlinkHosts deletes all sealed credentials and clears
+// every host profile's credentialId reference atomically in one transaction.
+func (store *Store) ResetCredentialsAndUnlinkHosts(ctx context.Context) error {
+	tx, err := store.database.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "DELETE FROM credentials"); err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT id, document FROM hosts")
+	if err != nil {
+		return err
+	}
+	type hostUpdate struct {
+		id       string
+		document string
+	}
+	var updates []hostUpdate
+	for rows.Next() {
+		var id, document string
+		if err := rows.Scan(&id, &document); err != nil {
+			rows.Close()
+			return err
+		}
+		var profile hosts.Profile
+		if err := json.Unmarshal([]byte(document), &profile); err != nil {
+			rows.Close()
+			return err
+		}
+		if profile.CredentialID != "" {
+			profile.CredentialID = ""
+			encoded, err := json.Marshal(profile)
+			if err != nil {
+				rows.Close()
+				return err
+			}
+			updates = append(updates, hostUpdate{id: id, document: string(encoded)})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, item := range updates {
+		if _, err := tx.ExecContext(ctx, "UPDATE hosts SET document=? WHERE id=?", item.document, item.id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (store *Store) deleteRow(ctx context.Context, statement, identifier string, missing error) error {

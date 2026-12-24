@@ -35,6 +35,14 @@ sshw status
 sshw stop
 sshw --foreground
 
+# 开机 / 登录后自动启动（macOS LaunchAgent、Linux systemd --user、Windows 登录启动项）
+sshw autostart enable
+sshw autostart status
+sshw autostart disable
+
+# 自启动时沿用 serve 参数，例如监听所有网卡
+sshw autostart enable --listen 0.0.0.0:8622
+
 # 局域网 / 服务器部署（监听所有网卡，HTTP 直接访问，不弹出登录拦截）
 sshw --listen 0.0.0.0:8622
 

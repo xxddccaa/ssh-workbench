@@ -16,6 +16,11 @@ import (
 	"sshworkbench/internal/terminals"
 )
 
+const (
+	wsPingInterval = 15 * time.Second
+	wsPongTimeout  = 10 * time.Second
+)
+
 func (server *Server) terminalSocket(response http.ResponseWriter, request *http.Request) {
 	session, err := server.Terminals.Get(owner(request), request.PathValue("terminalID"))
 	if err != nil {
@@ -56,8 +61,10 @@ func (server *Server) terminalSocket(response http.ResponseWriter, request *http
 	defer cancel()
 	var acknowledged atomic.Uint64
 	var sent atomic.Uint64
+	var lastActivity atomic.Int64
 	acknowledged.Store(offset)
 	sent.Store(offset)
+	lastActivity.Store(time.Now().UnixNano())
 	credit := make(chan struct{}, 1)
 	go func() {
 		defer cancel()
@@ -67,6 +74,7 @@ func (server *Server) terminalSocket(response http.ResponseWriter, request *http
 			if err != nil {
 				return
 			}
+			lastActivity.Store(time.Now().UnixNano())
 			if messageType == websocket.MessageBinary {
 				if len(data) < 2 || data[0] != 2 || len(data)-1 > terminals.FrameLimit {
 					return
@@ -112,14 +120,20 @@ func (server *Server) terminalSocket(response http.ResponseWriter, request *http
 		}
 	}()
 	go func() {
-		ticker := time.NewTicker(15 * time.Second)
+		ticker := time.NewTicker(wsPingInterval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				pingContext, cancelPing := context.WithTimeout(ctx, 5*time.Second)
+				// Skip ping probes while the client is actively sending ACKs or
+				// input during heavy output bursts so brief rendering load does
+				// not spuriously tear down a healthy WebSocket.
+				if time.Since(time.Unix(0, lastActivity.Load())) < wsPingInterval {
+					continue
+				}
+				pingContext, cancelPing := context.WithTimeout(ctx, wsPongTimeout)
 				err := connection.Ping(pingContext)
 				cancelPing()
 				if err != nil {

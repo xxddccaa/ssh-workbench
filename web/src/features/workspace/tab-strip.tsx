@@ -43,6 +43,15 @@ function SortableTab({
       ref={setNodeRef}
       style={{ transform: CSS.Translate.toString(transform), transition }}
       className={`session-tab host-${tab.color} ${tab.focused ? 'selected' : ''} ${tab.visible ? 'visible' : ''} ${isDragging ? 'dragging' : ''} ${tab.production ? 'production' : ''}`}
+      onMouseDown={(event) => {
+        if (event.button === 1) event.preventDefault()
+      }}
+      onAuxClick={(event) => {
+        if (event.button === 1) {
+          event.preventDefault()
+          onClose()
+        }
+      }}
     >
       <button
         className="tab-select"

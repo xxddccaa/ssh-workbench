@@ -1,7 +1,10 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
-import { ExternalLink, FileCode2, LoaderCircle, RotateCcw, Save, X } from 'lucide-react'
+import { ExternalLink, Eye, FileCode2, LoaderCircle, Pencil, RotateCcw, Save, X } from 'lucide-react'
 import { api, messageOf } from '../../shared/api/client'
 import type { RemoteDocument } from '../../shared/api/types'
+import { MarkdownView } from '../peek/markdown-view'
+import { isHtmlPath, isMarkdownPath, isRenderablePath } from '../peek/preview-kind'
+import '../peek/quick-peek.css'
 
 const MonacoEditor = lazy(() => import('./monaco-editor'))
 
@@ -39,11 +42,22 @@ export function EditorPanel({
   const [saving, setSaving] = useState(false)
   const [loading, setLoading] = useState(true)
   const [saved, setSaved] = useState(false)
+  const [previewing, setPreviewing] = useState(false)
   const normalized = (value: string) => value.replace(/\r\n/g, '\n')
+  const sourceKind = source.kind
+  const remoteTerminalID = source.kind === 'remote' ? source.terminalID : ''
+  const remotePath = source.kind === 'remote' ? source.path : ''
+  const localDocumentID = source.kind === 'local' ? source.documentID : ''
   const sourceKey =
-    source.kind === 'remote' ? `${source.terminalID}:${source.path}` : `local:${source.documentID}`
-  const path = source.kind === 'remote' ? source.path : (document?.path ?? '本机文件')
+    sourceKind === 'remote' ? `${remoteTerminalID}:${remotePath}` : `local:${localDocumentID}`
+  const path = sourceKind === 'remote' ? remotePath : (document?.path ?? '本机文件')
+  const markdown = isMarkdownPath(path)
+  const htmlFile = isHtmlPath(path)
+  const renderable = isRenderablePath(path)
   const dirty = document !== null && normalized(content) !== normalized(document.content)
+  useEffect(() => {
+    setPreviewing(false)
+  }, [sourceKey])
   useEffect(() => {
     onDirtyChange?.(dirty)
   }, [dirty, onDirtyChange])
@@ -52,7 +66,11 @@ export function EditorPanel({
       setLoading(true)
       setError('')
       try {
-        const loaded = await loadFrom(source, signal)
+        const target: DocumentSource =
+          sourceKind === 'remote'
+            ? { kind: 'remote', terminalID: remoteTerminalID, path: remotePath }
+            : { kind: 'local', documentID: localDocumentID }
+        const loaded = await loadFrom(target, signal)
         setDocument(loaded)
         setContent(loaded.content)
         setSaved(false)
@@ -62,7 +80,7 @@ export function EditorPanel({
         if (!signal?.aborted) setLoading(false)
       }
     },
-    [sourceKey],
+    [sourceKind, remoteTerminalID, remotePath, localDocumentID],
   )
   useEffect(() => {
     const abort = new AbortController()
@@ -119,6 +137,28 @@ export function EditorPanel({
           </strong>
           <span title={path}>{path}</span>
         </div>
+        {renderable && document && (
+          <>
+            {htmlFile && previewing && (
+              <span
+                className="subtle-badge"
+                title="在隔离沙箱中渲染 HTML/CSS/SVG，禁用脚本且无法访问工作台或会话凭据"
+              >
+                沙箱预览
+              </span>
+            )}
+            <button
+              type="button"
+              className="button secondary small"
+              aria-pressed={previewing}
+              title={previewing ? '返回代码编辑' : '预览 Markdown / HTML 渲染效果'}
+              onClick={() => setPreviewing((current) => !current)}
+            >
+              {previewing ? <Pencil size={14} /> : <Eye size={14} />}
+              {previewing ? '编辑' : '预览'}
+            </button>
+          </>
+        )}
         <button
           className="icon-button"
           title="重新读取"
@@ -164,19 +204,35 @@ export function EditorPanel({
           <p>读取文本…</p>
         </div>
       ) : document ? (
-        <Suspense fallback={<div className="editor-loading">加载本地编辑器资源…</div>}>
-          <MonacoEditor
-            path={path}
-            value={content}
-            theme={theme}
-            readOnly={saving || document.lineEnding === 'mixed'}
-            onChange={(value) => {
-              setContent(value)
-              setSaved(false)
-            }}
-            onSave={() => void save()}
-          />
-        </Suspense>
+        previewing && markdown ? (
+          <div className="editor-preview" role="region" aria-label="Markdown 预览">
+            <MarkdownView content={content} />
+          </div>
+        ) : previewing && htmlFile ? (
+          <div className="editor-preview html-preview" role="region" aria-label="HTML 沙箱预览">
+            <iframe
+              sandbox=""
+              referrerPolicy="no-referrer"
+              title={path.split('/').pop() ?? 'HTML 预览'}
+              className="quick-peek-html-frame"
+              srcDoc={content}
+            />
+          </div>
+        ) : (
+          <Suspense fallback={<div className="editor-loading">加载本地编辑器资源…</div>}>
+            <MonacoEditor
+              path={path}
+              value={content}
+              theme={theme}
+              readOnly={saving || document.lineEnding === 'mixed'}
+              onChange={(value) => {
+                setContent(value)
+                setSaved(false)
+              }}
+              onSave={() => void save()}
+            />
+          </Suspense>
+        )
       ) : (
         <div className="editor-loading">
           <FileCode2 size={32} />

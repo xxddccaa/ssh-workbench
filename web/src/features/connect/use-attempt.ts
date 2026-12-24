@@ -4,38 +4,67 @@ import type { Attempt, AttemptRequest } from '../../shared/api/types'
 
 const finished = new Set(['connected', 'failed', 'cancelled'])
 
+function abortedError(): DOMException {
+  return new DOMException('连接已取消。', 'AbortError')
+}
+
 /**
  * Drives one asynchronous connection attempt: start, long-poll for state
- * changes, answer prompts and cancel. The hook owns the polling loop so a
- * closed dialog never leaves an attempt waiting for an answer.
+ * changes, answer prompts and cancel. Explicit cancel() terminates the backend
+ * attempt; unmount cleanup aborts only local polling so React StrictMode's
+ * simulated unmount does not kill a handed-over initialAttempt.
  */
 export function useAttempt() {
   const [attempt, setAttempt] = useState<Attempt | null>(null)
-  const active = useRef<{ id: string; abort: AbortController } | null>(null)
+  const active = useRef<{ id: string | null; abort: AbortController } | null>(null)
+
+  const abortPolling = useCallback(() => {
+    const current = active.current
+    active.current = null
+    if (!current) return
+    current.abort.abort()
+  }, [])
 
   const cancel = useCallback(() => {
     const current = active.current
     active.current = null
     if (!current) return
     current.abort.abort()
-    void api.cancelAttempt(current.id).catch(() => undefined)
+    if (current.id) {
+      void api.cancelAttempt(current.id).catch(() => undefined)
+    }
   }, [])
 
-  useEffect(() => cancel, [cancel])
+  useEffect(() => abortPolling, [abortPolling])
 
   const start = useCallback(
-    async (input: AttemptRequest): Promise<Attempt> => {
+    async (
+      input: AttemptRequest,
+      options?: { stopOnPrompt?: boolean },
+    ): Promise<Attempt> => {
       cancel()
       const abort = new AbortController()
-      let view = await api.startAttempt(input)
-      active.current = { id: view.id, abort }
+      const token: { id: string | null; abort: AbortController } = { id: null, abort }
+      active.current = token
+      let view = await api.startAttempt(input, abort.signal)
+      if (abort.signal.aborted || active.current !== token) {
+        void api.cancelAttempt(view.id).catch(() => undefined)
+        throw abortedError()
+      }
+      token.id = view.id
       setAttempt(view)
       while (!finished.has(view.state)) {
+        if (options?.stopOnPrompt && view.state === 'prompt') {
+          if (active.current === token) active.current = null
+          return view
+        }
         view = await api.waitAttempt(view.id, view.version, abort.signal)
-        if (abort.signal.aborted) break
+        if (abort.signal.aborted || active.current !== token) {
+          throw abortedError()
+        }
         setAttempt(view)
       }
-      if (active.current?.id === view.id) active.current = null
+      if (active.current === token) active.current = null
       return view
     },
     [cancel],
@@ -43,20 +72,23 @@ export function useAttempt() {
 
   const resume = useCallback(
     async (initial: Attempt): Promise<Attempt> => {
-      cancel()
+      abortPolling()
       const abort = new AbortController()
+      const token: { id: string | null; abort: AbortController } = { id: initial.id, abort }
+      active.current = token
       let view = initial
-      active.current = { id: view.id, abort }
       setAttempt(view)
       while (!finished.has(view.state)) {
         view = await api.waitAttempt(view.id, view.version, abort.signal)
-        if (abort.signal.aborted) break
+        if (abort.signal.aborted || active.current !== token) {
+          throw abortedError()
+        }
         setAttempt(view)
       }
-      if (active.current?.id === view.id) active.current = null
+      if (active.current === token) active.current = null
       return view
     },
-    [cancel],
+    [abortPolling],
   )
 
   const answer = useCallback(

@@ -14,20 +14,11 @@ import (
 
 const portDiscoveryLimit = 256 * 1024
 
-// Fixed, read-only script executed in an isolated SSH exec channel so the
-// user's interactive PTY shell is never touched.
-const portDiscoveryScript = `if command -v ss >/dev/null 2>&1; then
-  ss -tlnpH 2>/dev/null || ss -tlnH 2>/dev/null
-elif [ -r /proc/net/tcp ]; then
-  echo "__PROC_TCP__"
-  cat /proc/net/tcp 2>/dev/null
-  [ -r /proc/net/tcp6 ] && echo "__PROC_TCP6__" && cat /proc/net/tcp6 2>/dev/null
-elif command -v lsof >/dev/null 2>&1; then
-  echo "__LSOF__"
-  lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null
-else
-  echo "__UNSUPPORTED__"
-fi`
+// Fixed, read-only single-line script executed via `sh -c '...'` in an isolated
+// SSH exec channel so the user's interactive PTY shell is never touched and
+// non-POSIX login shells (fish, csh, tcsh — where newlines inside single quotes
+// are a syntax error) execute the POSIX script cleanly.
+const portDiscoveryScript = `sh -c 'if command -v ss >/dev/null 2>&1; then ss -tlnpH 2>/dev/null || ss -tlnH 2>/dev/null; elif [ -r /proc/net/tcp ]; then echo "__PROC_TCP__"; cat /proc/net/tcp 2>/dev/null; [ -r /proc/net/tcp6 ] && echo "__PROC_TCP6__" && cat /proc/net/tcp6 2>/dev/null; elif command -v lsof >/dev/null 2>&1; then echo "__LSOF__"; lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null; else echo "__UNSUPPORTED__"; fi'`
 
 // DiscoverPorts lists TCP listening sockets on the remote host by running a
 // read-only command over a fresh exec channel on the terminal's SSH transport.

@@ -53,6 +53,13 @@ type SessionPortAdapter interface {
 	OpenSharedForwarder(target connections.Target) (Forwarder, error)
 }
 
+// SessionForwardAdapter is an optional extension allowing adapters to provide
+// compressed or port-aware forwarders (for example OpenSSH zlib@openssh.com)
+// while falling back transparently to OpenSharedForwarder.
+type SessionForwardAdapter interface {
+	OpenSessionForwarder(ctx context.Context, target connections.Target, remotePort int) (Forwarder, error)
+}
+
 type sessionForwardRuntime struct {
 	owner      string
 	terminalID string
@@ -213,7 +220,12 @@ func (sf *SessionForwards) Start(ctx context.Context, owner, terminalID string, 
 	}
 	sf.mu.Unlock()
 
-	forwarder, err := sf.adapter.OpenSharedForwarder(target)
+	var forwarder Forwarder
+	if portAware, ok := sf.adapter.(SessionForwardAdapter); ok {
+		forwarder, err = portAware.OpenSessionForwarder(ctx, target, remotePort)
+	} else {
+		forwarder, err = sf.adapter.OpenSharedForwarder(target)
+	}
 	if err != nil {
 		return SessionForward{}, err
 	}
@@ -337,7 +349,7 @@ func (sf *SessionForwards) accept(ctx context.Context, r *sessionForwardRuntime,
 		go func() {
 			defer r.active.Add(-1)
 			defer conn.Close()
-			dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			dialCtx, cancel := context.WithTimeout(ctx, sessionForwardDialTimeout)
 			remote, err := r.forwarder.DialContext(dialCtx, "tcp", remoteAddr)
 			cancel()
 			if err != nil {

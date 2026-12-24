@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -389,5 +390,132 @@ func TestPlainPasswordPromptsOnly(test *testing.T) {
 		if plainPasswordPrompt(prompt) {
 			test.Errorf("answered %q with the account password", prompt)
 		}
+	}
+}
+
+type closeWriteTracker struct {
+	net.Conn
+	called atomic.Bool
+}
+
+func (c *closeWriteTracker) CloseWrite() error {
+	c.called.Store(true)
+	return nil
+}
+
+func TestActivityConnTracksReadsAndPreservesCloseWrite(test *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	tracked := &closeWriteTracker{Conn: a}
+	var lastRead atomic.Int64
+	wrapped := newActivityConn(tracked, &lastRead)
+	initial := time.Now().Add(-5 * time.Second).UnixNano()
+	lastRead.Store(initial)
+
+	go func() {
+		_, _ = b.Write([]byte("hello"))
+	}()
+	buf := make([]byte, 16)
+	n, err := wrapped.Read(buf)
+	if err != nil || n != 5 {
+		test.Fatalf("read failed: n=%d err=%v", n, err)
+	}
+	if lastRead.Load() <= initial {
+		test.Fatalf("expected lastRead to advance past %d, got %d", initial, lastRead.Load())
+	}
+	if hc, ok := wrapped.(interface{ CloseWrite() error }); !ok {
+		test.Fatal("wrapped conn lost CloseWrite interface")
+	} else if err := hc.CloseWrite(); err != nil || !tracked.called.Load() {
+		test.Fatalf("CloseWrite not delegated: called=%v err=%v", tracked.called.Load(), err)
+	}
+}
+
+func TestKeepAliveSparesActiveTransfersAndClosesWhenIdle(test *testing.T) {
+	signer := newSigner(test)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		test.Fatal(err)
+	}
+	defer listener.Close()
+	stalled := make(chan struct{}, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		cfg := &ssh.ServerConfig{NoClientAuth: true}
+		cfg.AddHostKey(signer)
+		_, chans, reqs, err := ssh.NewServerConn(conn, cfg)
+		if err != nil {
+			return
+		}
+		go func() {
+			for ch := range chans {
+				_ = ch.Reject(ssh.Prohibited, "unused")
+			}
+		}()
+		// Intentionally withhold replies to keepalive@openssh.com to simulate a
+		// congested or half-open transport.
+		for req := range reqs {
+			if req.Type == "keepalive@openssh.com" {
+				select {
+				case stalled <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}()
+
+	raw, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		test.Fatal(err)
+	}
+	var lastRead atomic.Int64
+	wrapped := newActivityConn(raw, &lastRead)
+	clientConn, chans, reqs, err := ssh.NewClientConn(wrapped, listener.Addr().String(), &ssh.ClientConfig{
+		User:            "test",
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+	})
+	if err != nil {
+		_ = raw.Close()
+		test.Fatal(err)
+	}
+	client := ssh.NewClient(clientConn, chans, reqs)
+	transport := &lease{closed: make(chan struct{}), client: client, closers: []io.Closer{wrapped, client}}
+	defer transport.Close()
+
+	// While lastRead stays fresh, keepAliveWith must not probe or close.
+	transport.keepAliveWith(client, &lastRead, 40*time.Millisecond, 80*time.Millisecond)
+	keepFreshStop := make(chan struct{})
+	go func() {
+		tick := time.NewTicker(15 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-keepFreshStop:
+				return
+			case <-tick.C:
+				lastRead.Store(time.Now().UnixNano())
+			}
+		}
+	}()
+	time.Sleep(160 * time.Millisecond)
+	close(keepFreshStop)
+	if !transport.Alive() {
+		test.Fatal("keepAlive closed transport despite active reads")
+	}
+	select {
+	case <-stalled:
+		test.Fatal("keepAlive sent blocking probe during active reads")
+	default:
+	}
+
+	// Once reads stop and keepalive replies stall, transport closes cleanly.
+	select {
+	case <-transport.closed:
+	case <-time.After(3 * time.Second):
+		test.Fatal("keepAlive did not close idle unresponsive transport")
 	}
 }

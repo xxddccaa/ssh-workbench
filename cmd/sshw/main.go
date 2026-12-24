@@ -25,7 +25,7 @@ import (
 	"sshworkbench/internal/terminals"
 )
 
-var version = "0.5.0"
+var version = "0.6.0"
 
 func main() {
 	logging.Install(os.Stderr)
@@ -58,6 +58,9 @@ func run(arguments []string) error {
 	if len(arguments) > 0 && arguments[0] == "stop" {
 		return stopCommand(arguments[1:], defaultDataDirectory)
 	}
+	if len(arguments) > 0 && arguments[0] == "autostart" {
+		return autostartCommand(arguments[1:], defaultDataDirectory)
+	}
 	if len(arguments) > 0 && (arguments[0] == "open" || arguments[0] == "edit") {
 		return controlCommand(arguments[0], arguments[1:], defaultDataDirectory)
 	}
@@ -68,21 +71,7 @@ func run(arguments []string) error {
 	var config bootstrap.Config
 	var noBrowser bool
 	var foreground bool
-	flags.StringVar(&config.Listen, "listen", "127.0.0.1:8622", "HTTP listen address")
-	flags.StringVar(&config.DataDir, "data-dir", defaultDataDirectory, "private application data directory")
-	flags.BoolVar(&config.Auth, "auth", false, "require bootstrap token or owner password authentication")
-	flags.BoolVar(&config.Remote, "remote", false, "enable authenticated HTTPS mode")
-	flags.StringVar(&config.Origin, "origin", "", "exact public HTTPS origin in remote mode")
-	flags.StringVar(&config.DevOrigin, "dev-origin", "", "explicit loopback Vite origin, local development only")
-	flags.StringVar(&config.TLSCert, "tls-cert", "", "TLS certificate PEM")
-	flags.StringVar(&config.TLSKey, "tls-key", "", "TLS private key PEM")
-	flags.BoolVar(&config.AllowAgent, "allow-agent", false, "explicitly allow server-side SSH agent in remote mode")
-	flags.BoolVar(&config.DisableLocalSSH, "no-local-ssh", false, "disable reading ~/.ssh/config, ~/.ssh keys, and SSH agent")
-	flags.IntVar(&config.MaxTerminals, "max-terminals", terminals.DefaultMaxSessions, "maximum concurrent terminals (0 for unlimited)")
-	flags.DurationVar(&config.SessionTTL, "session-ttl", 0, "idle detach retention duration before closing terminals (0 keeps them alive until closed)")
-	flags.IntVar(&config.VTScrollback, "vt-scrollback", terminals.DefaultVTScrollback, "scrollback lines retained per backend VT screen (older lines evicted silently)")
-	flags.BoolVar(&noBrowser, "no-browser", false, "do not open the browser")
-	flags.BoolVar(&foreground, "foreground", false, "run server in the foreground instead of detaching")
+	registerServeFlags(flags, &config, &noBrowser, &foreground, defaultDataDirectory)
 	if err := flags.Parse(arguments); err != nil {
 		return err
 	}
@@ -143,6 +132,24 @@ func run(arguments []string) error {
 		reportReady(daemonMessage{Error: err.Error()})
 	}
 	return err
+}
+
+func registerServeFlags(flags *flag.FlagSet, config *bootstrap.Config, noBrowser, foreground *bool, defaultDataDirectory string) {
+	flags.StringVar(&config.Listen, "listen", "127.0.0.1:8622", "HTTP listen address")
+	flags.StringVar(&config.DataDir, "data-dir", defaultDataDirectory, "private application data directory")
+	flags.BoolVar(&config.Auth, "auth", false, "require bootstrap token or owner password authentication")
+	flags.BoolVar(&config.Remote, "remote", false, "enable authenticated HTTPS mode")
+	flags.StringVar(&config.Origin, "origin", "", "exact public HTTPS origin in remote mode")
+	flags.StringVar(&config.DevOrigin, "dev-origin", "", "explicit loopback Vite origin, local development only")
+	flags.StringVar(&config.TLSCert, "tls-cert", "", "TLS certificate PEM")
+	flags.StringVar(&config.TLSKey, "tls-key", "", "TLS private key PEM")
+	flags.BoolVar(&config.AllowAgent, "allow-agent", false, "explicitly allow server-side SSH agent in remote mode")
+	flags.BoolVar(&config.DisableLocalSSH, "no-local-ssh", false, "disable reading ~/.ssh/config, ~/.ssh keys, and SSH agent")
+	flags.IntVar(&config.MaxTerminals, "max-terminals", terminals.DefaultMaxSessions, "maximum concurrent terminals (0 for unlimited)")
+	flags.DurationVar(&config.SessionTTL, "session-ttl", 0, "idle detach retention duration before closing terminals (0 keeps them alive until closed)")
+	flags.IntVar(&config.VTScrollback, "vt-scrollback", terminals.DefaultVTScrollback, "scrollback lines retained per backend VT screen (older lines evicted silently)")
+	flags.BoolVar(noBrowser, "no-browser", false, "do not open the browser")
+	flags.BoolVar(foreground, "foreground", false, "run server in the foreground instead of detaching")
 }
 
 func launchBackground(config bootstrap.Config, arguments []string, noBrowser bool) error {

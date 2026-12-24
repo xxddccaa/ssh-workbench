@@ -42,12 +42,17 @@ export function useTransfers() {
         transfer.percent = 0
         active.current.add(identifier)
         publish()
+        let lastProgressPublish = 0
         void uploadFile(
           transfer.terminalID,
           transfer.directory,
           item.file,
           job.abort.signal,
           (percent) => {
+            if (percent === transfer.percent) return
+            const now = Date.now()
+            if (percent < 100 && now - lastProgressPublish < 120) return
+            lastProgressPublish = now
             transfer.percent = percent
             publish()
           },

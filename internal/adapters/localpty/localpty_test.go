@@ -85,3 +85,20 @@ func TestOpenCommandCloseTerminatesRunningShell(test *testing.T) {
 		test.Fatal("shell did not exit after Close")
 	}
 }
+
+func TestOpenCommandCloseWithoutWaitReapsPromptly(test *testing.T) {
+	shell, err := OpenCommand(context.Background(), "/bin/sh", []string{"-c", "sleep 30"}, 24, 80)
+	if err != nil {
+		test.Fatalf("open local pty: %v", err)
+	}
+	started := time.Now()
+	if err := shell.Close(); err != nil {
+		test.Fatalf("close shell: %v", err)
+	}
+	// Internal reaper goroutine should close shell.done as soon as SIGHUP kills
+	// the child rather than stalling the full 300ms fallback timeout.
+	if elapsed := time.Since(started); elapsed > time.Second {
+		test.Fatalf("Close took too long (%s)", elapsed)
+	}
+	_ = shell.Wait()
+}

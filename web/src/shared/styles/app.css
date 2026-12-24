@@ -1766,6 +1766,19 @@ svg {
   min-height: 0;
   overflow: hidden;
 }
+.editor-preview {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 20px 28px;
+  background: var(--bg);
+}
+.editor-preview.html-preview {
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  background: #ffffff;
+}
 .editor-loading {
   display: flex;
   flex: 1;

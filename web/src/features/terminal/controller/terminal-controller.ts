@@ -33,6 +33,9 @@ export interface ExitState {
   signal?: string
 }
 
+const MAX_WRITE_BATCH = 128 * 1024
+const ACK_COALESCE_THRESHOLD = 32 * 1024
+
 const darkTheme = {
   background: '#101419',
   foreground: '#d5dce5',
@@ -85,6 +88,7 @@ export class TerminalController {
   private readonly encoder = new TextEncoder()
   private socket: WebSocket | null = null
   private webgl?: WebglAddon
+  private webglFallback = false
   private resizeObserver?: ResizeObserver
   private resizeTimer = 0
   private resizeFrame = 0
@@ -94,17 +98,31 @@ export class TerminalController {
   private retryCount = 0
   private generation = 0
   private appliedOffset = 0n
+  private writtenOffset = 0n
   private queuedOffset = 0n
+  private ackedOffset = 0n
   private pendingWrites = 0
+  private writeInFlight = false
+  private outputQueue: Uint8Array[] = []
+  private flushTimer = 0
+  private flushFrame = 0
+  private snapshotTimer = 0
   private restoring = false
   private resumeOnConnect: boolean
   private awaitingSnapshot = false
+  private helloReceived = false
+  private helloRows = 0
+  private helloCols = 0
+  private suppressResizeSend = false
   private opened = false
   private disposed = false
   private hoverTooltip?: HTMLDivElement
   private status: TerminalStatus = 'connecting'
   private exit: ExitState = {}
   private lastInputNotice = 0
+  private lastDisconnectAt = 0
+  private remoteEnded = false
+  private autoReattachBlocked = false
   private metaCSendsInterrupt: boolean
 
   constructor(
@@ -257,10 +275,66 @@ export class TerminalController {
       },
       true,
     )
+    document.addEventListener('visibilitychange', this.onVisibilityChange)
+    window.addEventListener('online', this.onOnline)
   }
 
   /** Called by the workbench when the pane gains focus. */
   private trackFocus = () => this.callbacks.focused?.()
+
+  /**
+   * When a tab moves to the background while an rAF flush is pending, the
+   * browser suspends rAF indefinitely. Switch immediately to setTimeout so
+   * output keeps draining and ACKs keep flowing without stalling the PTY.
+   * When returning to visibility after laptop sleep/network drop, attempt one
+   * seamless VT snapshot re-attach if the session disconnected.
+   */
+  private onVisibilityChange = () => {
+    if (this.disposed) return
+    if (document.visibilityState !== 'visible' && this.flushFrame !== 0) {
+      cancelAnimationFrame(this.flushFrame)
+      this.flushFrame = 0
+      this.scheduleFlush(this.generation)
+    } else if (
+      document.visibilityState === 'visible' &&
+      this.status === 'disconnected' &&
+      !this.remoteEnded &&
+      !this.autoReattachBlocked &&
+      Date.now() - this.lastDisconnectAt >= 3000
+    ) {
+      this.reattach(false)
+    }
+  }
+
+  private onOnline = () => {
+    if (this.disposed) return
+    if (this.status === 'disconnected' && !this.remoteEnded && !this.autoReattachBlocked) {
+      this.reattach(false)
+    }
+  }
+
+  isRemoteEnded = () => this.remoteEnded
+
+  /**
+   * Attempts to re-attach to the still-running backend terminal via VT snapshot
+   * without spawning a new remote shell (useful after laptop sleep or network recovery).
+   */
+  reattach(manual = true) {
+    if (
+      this.disposed ||
+      this.remoteEnded ||
+      this.status === 'exited' ||
+      this.status === 'connected'
+    )
+      return
+    if (manual) this.autoReattachBlocked = false
+    clearTimeout(this.retryTimer)
+    this.retryTimer = 0
+    this.retryCount = 0
+    this.resumeOnConnect = true
+    this.setStatus('reconnecting')
+    this.connect()
+  }
 
   subscribe = (listener: () => void) => {
     this.listeners.add(listener)
@@ -277,36 +351,56 @@ export class TerminalController {
     for (const listener of this.listeners) listener()
   }
 
+  private attachWebgl() {
+    if (this.disposed || !this.opened || this.webgl || this.webglFallback) return
+    try {
+      const webgl = new WebglAddon()
+      webgl.onContextLoss(() => {
+        if (this.webgl === webgl) {
+          this.webgl = undefined
+          this.webglFallback = true
+          webgl.dispose()
+        }
+      })
+      this.terminal.loadAddon(webgl)
+      this.webgl = webgl
+    } catch {
+      this.webgl = undefined
+      this.webglFallback = true
+    }
+  }
+
+  private detachWebgl() {
+    const webgl = this.webgl
+    if (!webgl) return
+    // Clear reference before dispose so intentional unmount does not mark webglFallback.
+    this.webgl = undefined
+    webgl.dispose()
+  }
+
   mount(container: HTMLElement) {
     if (this.disposed) return
     container.append(this.surface)
     if (!this.opened) {
       this.terminal.open(this.surface)
       this.opened = true
-      try {
-        const webgl = new WebglAddon()
-        webgl.onContextLoss(() => {
-          webgl.dispose()
-          if (this.webgl === webgl) this.webgl = undefined
-        })
-        this.terminal.loadAddon(webgl)
-        this.webgl = webgl
-      } catch {
-        this.webgl = undefined
-      }
       this.terminal.textarea?.addEventListener('focus', this.trackFocus)
+      void document.fonts.ready.then(() => {
+        if (!this.disposed) this.resize(true)
+      })
       this.connect()
     }
+    this.attachWebgl()
     this.resizeObserver?.disconnect()
     this.resizeObserver = new ResizeObserver(() => this.resize(false))
     this.resizeObserver.observe(container)
-    void document.fonts.ready.then(() => this.resize(true))
     this.resize(true)
   }
 
   unmount() {
     this.hideHoverTooltip()
     this.resizeObserver?.disconnect()
+    this.detachWebgl()
     this.surface.remove()
   }
 
@@ -341,11 +435,19 @@ export class TerminalController {
   }
 
   private fitNow() {
-    if (this.disposed || this.surface.clientWidth < 40 || this.surface.clientHeight < 30) return
+    if (
+      this.disposed ||
+      this.restoring ||
+      this.awaitingSnapshot ||
+      this.surface.clientWidth < 40 ||
+      this.surface.clientHeight < 30
+    )
+      return
     this.fit.fit()
   }
 
   private sendResize(rows: number, cols: number) {
+    if (this.suppressResizeSend) return
     if (this.socket?.readyState !== WebSocket.OPEN) return
     if (rows === this.lastSentRows && cols === this.lastSentCols) return
     this.lastSentRows = rows
@@ -461,16 +563,184 @@ export class TerminalController {
     if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(message))
   }
 
+  private clearOutputQueue() {
+    clearTimeout(this.flushTimer)
+    this.flushTimer = 0
+    cancelAnimationFrame(this.flushFrame)
+    this.flushFrame = 0
+    this.outputQueue = []
+  }
+
+  private scheduleFlush(generation: number) {
+    if (
+      this.disposed ||
+      generation !== this.generation ||
+      this.writeInFlight ||
+      this.restoring ||
+      this.outputQueue.length === 0 ||
+      this.flushFrame !== 0 ||
+      this.flushTimer !== 0
+    ) {
+      return
+    }
+    const run = () => {
+      this.flushFrame = 0
+      this.flushTimer = 0
+      this.flushOutput(generation)
+    }
+    if (document.visibilityState === 'visible') {
+      this.flushFrame = requestAnimationFrame(run)
+    } else {
+      this.flushTimer = window.setTimeout(run, 16)
+    }
+  }
+
+  private takeBatch(maxBytes: number): Uint8Array {
+    if (this.outputQueue.length === 0) return new Uint8Array(0)
+    const first = this.outputQueue[0]
+    if (first.length > maxBytes) {
+      const head = first.subarray(0, maxBytes)
+      this.outputQueue[0] = first.subarray(maxBytes)
+      return head
+    }
+    if (this.outputQueue.length === 1 || first.length === maxBytes) {
+      this.outputQueue.shift()
+      return first
+    }
+    let total = 0
+    let count = 0
+    while (count < this.outputQueue.length && total + this.outputQueue[count].length <= maxBytes) {
+      total += this.outputQueue[count].length
+      count++
+    }
+    if (count === 1) {
+      return this.outputQueue.shift()!
+    }
+    const merged = new Uint8Array(total)
+    let cursor = 0
+    for (let i = 0; i < count; i++) {
+      const chunk = this.outputQueue[i]
+      merged.set(chunk, cursor)
+      cursor += chunk.length
+    }
+    this.outputQueue.splice(0, count)
+    return merged
+  }
+
+  private flushOutput(generation: number) {
+    if (
+      this.disposed ||
+      generation !== this.generation ||
+      this.writeInFlight ||
+      this.restoring ||
+      this.outputQueue.length === 0
+    ) {
+      return
+    }
+    const batch = this.takeBatch(MAX_WRITE_BATCH)
+    if (batch.length === 0) return
+    const end = this.writtenOffset + BigInt(batch.length)
+    this.writtenOffset = end
+    this.writeInFlight = true
+    this.pendingWrites++
+    this.terminal.write(batch, () => {
+      this.pendingWrites--
+      this.writeInFlight = false
+      if (end > this.appliedOffset) this.appliedOffset = end
+      if (!this.disposed && generation === this.generation) {
+        const shouldAck =
+          this.outputQueue.length === 0 ||
+          this.appliedOffset - this.ackedOffset >= BigInt(ACK_COALESCE_THRESHOLD)
+        if (shouldAck && this.appliedOffset > this.ackedOffset) {
+          this.ackedOffset = this.appliedOffset
+          this.control({ type: 'ack', offset: this.appliedOffset.toString() })
+        }
+        if (this.outputQueue.length > 0) {
+          this.scheduleFlush(generation)
+        }
+      }
+    })
+  }
+
+  private writeSnapshotInChunks(
+    bytes: Uint8Array,
+    snapshotOffset: bigint,
+    generation: number,
+  ) {
+    const finish = () => {
+      this.restoring = false
+      if (!this.disposed && generation === this.generation) {
+        this.ackedOffset = snapshotOffset
+        this.control({ type: 'ack', offset: snapshotOffset.toString() })
+        this.fitNow()
+        this.sendResize(this.terminal.rows, this.terminal.cols)
+        if (this.outputQueue.length > 0) this.scheduleFlush(generation)
+      }
+    }
+    if (bytes.length === 0) {
+      this.pendingWrites++
+      this.terminal.write(bytes, () => {
+        this.pendingWrites--
+        finish()
+      })
+      return
+    }
+    let pos = 0
+    const writeNext = () => {
+      if (this.disposed || generation !== this.generation) {
+        this.restoring = false
+        return
+      }
+      const nextPos = Math.min(pos + MAX_WRITE_BATCH, bytes.length)
+      const slice = bytes.subarray(pos, nextPos)
+      pos = nextPos
+      this.pendingWrites++
+      this.terminal.write(slice, () => {
+        this.pendingWrites--
+        if (this.disposed || generation !== this.generation) {
+          this.restoring = false
+          return
+        }
+        if (pos < bytes.length) {
+          // Yield back to the event loop between snapshot chunks so input
+          // and layout stay responsive on dense snapshots. Use a dedicated
+          // timer so clearOutputQueue() can never cancel an active restore.
+          this.snapshotTimer = window.setTimeout(() => {
+            this.snapshotTimer = 0
+            writeNext()
+          }, 0)
+        } else {
+          finish()
+        }
+      })
+    }
+    writeNext()
+  }
+
   private connect() {
     if (this.disposed) return
-    if (this.pendingWrites > 0) {
+    if (this.outputQueue.length > 0 && !this.writeInFlight && !this.restoring) {
+      // Drain any queued frames immediately in case a backgrounded tab paused rAF.
+      clearTimeout(this.flushTimer)
+      this.flushTimer = 0
+      cancelAnimationFrame(this.flushFrame)
+      this.flushFrame = 0
+      this.flushOutput(this.generation)
+    }
+    if (this.pendingWrites > 0 || this.outputQueue.length > 0 || this.restoring) {
       this.retryTimer = window.setTimeout(() => this.connect(), 100)
       return
     }
+    this.clearOutputQueue()
+    this.writtenOffset = this.appliedOffset
     this.queuedOffset = this.appliedOffset
+    this.ackedOffset = this.appliedOffset
     const generation = ++this.generation
     const useResume = this.resumeOnConnect
     this.awaitingSnapshot = useResume
+    this.helloReceived = false
+    this.helloRows = 0
+    this.helloCols = 0
     const address = new URL(`/ws/terminals/${encodeURIComponent(this.id)}`, location.href)
     address.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
     if (useResume) address.searchParams.set('resume', '1')
@@ -487,8 +757,8 @@ export class TerminalController {
       }
       this.retryCount = 0
       this.setStatus('connected')
-      this.fitNow()
       if (!this.awaitingSnapshot) {
+        this.fitNow()
         this.sendResize(this.terminal.rows, this.terminal.cols)
       }
     }
@@ -502,9 +772,26 @@ export class TerminalController {
           if (message.type === 'hello') {
             if (!('version' in message) || message.version !== 1)
               throw new Error('终端协议版本不兼容。')
+            this.helloReceived = true
+            this.autoReattachBlocked = false
+            if (!this.awaitingSnapshot) {
+              this.resumeOnConnect = false
+            }
+            if (
+              'snapshot' in message &&
+              message.snapshot === true &&
+              'rows' in message &&
+              typeof message.rows === 'number' &&
+              'cols' in message &&
+              typeof message.cols === 'number'
+            ) {
+              this.helloRows = message.rows
+              this.helloCols = message.cols
+            }
             return
           }
           if (message.type === 'state') {
+            this.remoteEnded = true
             this.exit = {
               code:
                 'exitCode' in message && typeof message.exitCode === 'number'
@@ -524,33 +811,38 @@ export class TerminalController {
         const frame = serverFrame(event.data)
         if (frame.kind === 'snapshot') {
           this.awaitingSnapshot = false
+          this.resumeOnConnect = false
           this.restoring = true
-          this.queuedOffset = frame.offset
-          this.appliedOffset = frame.offset
-          this.pendingWrites++
-          this.terminal.write(frame.bytes, () => {
-            this.pendingWrites--
-            this.restoring = false
-            if (!this.disposed && generation === this.generation) {
-              this.control({ type: 'ack', offset: frame.offset.toString() })
-              this.fitNow()
-              this.sendResize(this.terminal.rows, this.terminal.cols)
+          this.clearOutputQueue()
+          // Match backend snapshot dimensions before writing so full-width
+          // lines and cursor coordinates cannot wrap or shift out of place.
+          if (
+            this.helloRows >= 1 &&
+            this.helloCols >= 2 &&
+            (this.terminal.rows !== this.helloRows || this.terminal.cols !== this.helloCols)
+          ) {
+            this.suppressResizeSend = true
+            try {
+              this.terminal.resize(this.helloCols, this.helloRows)
+            } finally {
+              this.suppressResizeSend = false
             }
-          })
+          }
+          this.queuedOffset = frame.offset
+          this.writtenOffset = frame.offset
+          this.appliedOffset = frame.offset
+          this.ackedOffset = frame.offset
+          this.writeSnapshotInChunks(frame.bytes, frame.offset, generation)
           return
         }
         const end = frame.offset + BigInt(frame.bytes.length)
         if (end <= this.queuedOffset) return
         if (frame.offset > this.queuedOffset) throw new Error('终端输出出现间断，请重新连接。')
         const skip = Number(this.queuedOffset - frame.offset)
+        const payload = skip === 0 ? frame.bytes : frame.bytes.subarray(skip)
         this.queuedOffset = end
-        this.pendingWrites++
-        this.terminal.write(frame.bytes.subarray(skip), () => {
-          this.pendingWrites--
-          if (end > this.appliedOffset) this.appliedOffset = end
-          if (!this.disposed && generation === this.generation)
-            this.control({ type: 'ack', offset: end.toString() })
-        })
+        this.outputQueue.push(payload)
+        this.scheduleFlush(generation)
       } catch (error) {
         this.callbacks.notice(error instanceof Error ? error.message : '终端通道错误。')
         socket.close(1002, 'protocol error')
@@ -558,15 +850,31 @@ export class TerminalController {
     }
     socket.onclose = (event) => {
       if (this.disposed || generation !== this.generation) return
+      const missedSnapshot = this.awaitingSnapshot
+      this.awaitingSnapshot = false
+      if (this.remoteEnded) {
+        return
+      }
       if ([1000, 1002, 1008, 4001].includes(event.code) || this.status === 'exited') {
-        this.setStatus(this.status === 'exited' || event.code === 1000 ? 'exited' : 'disconnected')
+        const nextStatus =
+          this.status === 'exited' || event.code === 1000 ? 'exited' : 'disconnected'
+        if (nextStatus === 'disconnected') {
+          this.lastDisconnectAt = Date.now()
+          if (!this.helloReceived) this.autoReattachBlocked = true
+        }
+        this.setStatus(nextStatus)
         return
       }
       if (this.retryCount >= 7) {
+        this.lastDisconnectAt = Date.now()
+        if (!this.helloReceived) this.autoReattachBlocked = true
         this.setStatus('disconnected')
         return
       }
-      this.resumeOnConnect = true
+      // Prefer lossless offset-based resume when a healthy connection drops
+      // transiently; fall back to a backend VT snapshot if the offset handshake
+      // itself was rejected or if a requested snapshot never arrived.
+      this.resumeOnConnect = !this.helloReceived || missedSnapshot
       this.setStatus('reconnecting')
       this.retryTimer = window.setTimeout(
         () => this.connect(),
@@ -582,14 +890,19 @@ export class TerminalController {
     this.generation++
     clearTimeout(this.retryTimer)
     clearTimeout(this.resizeTimer)
+    clearTimeout(this.snapshotTimer)
+    this.snapshotTimer = 0
+    this.restoring = false
     cancelAnimationFrame(this.resizeFrame)
+    this.clearOutputQueue()
+    document.removeEventListener('visibilitychange', this.onVisibilityChange)
+    window.removeEventListener('online', this.onOnline)
     this.resizeObserver?.disconnect()
     this.terminal.textarea?.removeEventListener('focus', this.trackFocus)
     this.socket?.close(1000, 'view closed')
     this.listeners.clear()
     this.hideHoverTooltip()
-    this.webgl?.dispose()
-    this.webgl = undefined
+    this.detachWebgl()
     this.terminal.dispose()
     this.surface.remove()
   }

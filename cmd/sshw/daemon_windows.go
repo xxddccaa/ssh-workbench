@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sys/windows"
+
 	"sshworkbench/internal/adapters/platform"
 	"sshworkbench/internal/ident"
 )
@@ -77,9 +79,17 @@ func spawnDaemon(dataDir string, arguments []string) (daemonMessage, int, string
 		return daemonMessage{}, 0, "", err
 	}
 	pid := cmd.Process.Pid
-
-	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
+	// Acquire an independent Windows process handle for non-blocking exit
+	// polling so we never race cmd.Wait() against cmd.Process.Release().
+	probeHandle, openErr := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if openErr == nil {
+		defer windows.CloseHandle(probeHandle)
+	}
+	defer func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Release()
+		}
+	}()
 
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
@@ -88,26 +98,25 @@ func spawnDaemon(dataDir string, arguments []string) (daemonMessage, int, string
 			if err := json.Unmarshal(raw, &message); err != nil {
 				return daemonMessage{}, pid, logPath, fmt.Errorf("解析后台服务状态失败：%w", err)
 			}
-			if message.Error == "" && !message.AlreadyRunning && message.Existing == nil {
-				_ = cmd.Process.Release()
-			}
 			return message, pid, logPath, nil
 		}
-		select {
-		case waitErr := <-exited:
-			if raw, err := os.ReadFile(readyPath); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
-				var message daemonMessage
-				if jsonErr := json.Unmarshal(raw, &message); jsonErr == nil {
-					return message, pid, logPath, nil
+		if openErr == nil {
+			status, waitErr := windows.WaitForSingleObject(probeHandle, 0)
+			if waitErr == nil && status == windows.WAIT_OBJECT_0 {
+				if raw, err := os.ReadFile(readyPath); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
+					var message daemonMessage
+					if jsonErr := json.Unmarshal(raw, &message); jsonErr == nil {
+						return message, pid, logPath, nil
+					}
 				}
+				var exitCode uint32
+				if codeErr := windows.GetExitCodeProcess(probeHandle, &exitCode); codeErr == nil && exitCode != 0 {
+					return daemonMessage{}, pid, logPath, fmt.Errorf("后台服务启动失败（退出码 %d），请查看日志：%s", exitCode, logPath)
+				}
+				return daemonMessage{}, pid, logPath, fmt.Errorf("后台服务启动失败，请查看日志：%s", logPath)
 			}
-			if waitErr != nil {
-				return daemonMessage{}, pid, logPath, fmt.Errorf("后台服务启动失败（%v），请查看日志：%s", waitErr, logPath)
-			}
-			return daemonMessage{}, pid, logPath, fmt.Errorf("后台服务启动失败，请查看日志：%s", logPath)
-		case <-time.After(25 * time.Millisecond):
 		}
+		time.Sleep(25 * time.Millisecond)
 	}
-	_ = cmd.Process.Release()
 	return daemonMessage{}, pid, logPath, fmt.Errorf("等待后台服务就绪超时，请查看日志：%s", logPath)
 }

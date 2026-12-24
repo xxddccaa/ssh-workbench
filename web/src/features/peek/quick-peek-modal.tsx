@@ -22,6 +22,7 @@ import { formatBytes, parentPath, shortDate } from '../../shared/lib/format'
 import { Modal } from '../../shared/ui/modal'
 import { useNotice } from '../../shared/ui/notices'
 import { MarkdownView } from './markdown-view'
+import { isHtmlPath, isMarkdownPath, isRenderablePath } from './preview-kind'
 import './quick-peek.css'
 
 export interface PeekRequest {
@@ -34,19 +35,10 @@ export interface PeekRequest {
   line?: number
 }
 
-function isMarkdownPath(value: string): boolean {
-  return /\.(md|markdown|mdx)$/i.test(value)
-}
-
-function isHtmlPath(value: string): boolean {
-  return /\.(html|htm)$/i.test(value)
-}
-
-function isRenderablePath(value: string): boolean {
-  return isMarkdownPath(value) || isHtmlPath(value)
-}
-
 const PEEK_SIZE_STORAGE = 'sshw.quickPeekSize.v1'
+const PEEK_LINE_HEIGHT = 20
+const PEEK_VIRTUAL_THRESHOLD = 400
+const PEEK_OVERSCAN = 40
 
 interface PeekSize {
   width: number
@@ -138,6 +130,10 @@ export function QuickPeekModal({
     isRenderablePath(target.alt ?? target.path) && !target.line ? 'rendered' : 'source',
   )
   const highlightedLineRef = useRef<HTMLDivElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
+  const jumpedKeyRef = useRef('')
+  const [scrollTop, setScrollTop] = useState(0)
+  const [viewportHeight, setViewportHeight] = useState(600)
 
   useEffect(() => {
     const onResize = () => setSize((current) => clampPeekSize(current))
@@ -214,16 +210,58 @@ export function QuickPeekModal({
     }
   }, [data?.path, data?.kind, target.line])
 
-  useEffect(() => {
-    if (viewMode === 'source' && target.line && highlightedLineRef.current) {
-      highlightedLineRef.current.scrollIntoView({ block: 'center' })
-    }
-  }, [viewMode, target.line, data?.content])
-
   const lines = useMemo(
     () => (data?.content !== undefined ? data.content.split('\n') : []),
     [data?.content],
   )
+  const virtualized = viewMode === 'source' && lines.length > PEEK_VIRTUAL_THRESHOLD
+
+  useEffect(() => {
+    const element = contentRef.current
+    if (!element) return
+    const updateHeight = () => {
+      if (element.clientHeight > 0) setViewportHeight(element.clientHeight)
+    }
+    updateHeight()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(updateHeight)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [size.height, expanded, viewMode, data?.path])
+
+  useEffect(() => {
+    setScrollTop(0)
+    jumpedKeyRef.current = ''
+    if (contentRef.current) contentRef.current.scrollTop = 0
+  }, [data?.path, viewMode])
+
+  useEffect(() => {
+    if (viewMode !== 'source' || !target.line || data?.content === undefined) return
+    const jumpKey = `${data.path}:${target.line}:${viewMode}`
+    if (jumpedKeyRef.current === jumpKey) return
+    jumpedKeyRef.current = jumpKey
+    if (virtualized && contentRef.current) {
+      const container = contentRef.current
+      const height = container.clientHeight || 600
+      const nextTop = Math.max(0, (target.line - 1) * PEEK_LINE_HEIGHT - Math.floor(height / 2))
+      container.scrollTop = nextTop
+      setScrollTop(nextTop)
+      return
+    }
+    if (highlightedLineRef.current) {
+      highlightedLineRef.current.scrollIntoView({ block: 'center' })
+    }
+  }, [viewMode, target.line, data?.path, data?.content, virtualized])
+
+  const visibleStart = virtualized
+    ? Math.max(0, Math.floor(scrollTop / PEEK_LINE_HEIGHT) - PEEK_OVERSCAN)
+    : 0
+  const visibleEnd = virtualized
+    ? Math.min(lines.length, Math.ceil((scrollTop + viewportHeight) / PEEK_LINE_HEIGHT) + PEEK_OVERSCAN)
+    : lines.length
+  const visibleLines = virtualized ? lines.slice(visibleStart, visibleEnd) : lines
+  const topSpacer = virtualized ? visibleStart * PEEK_LINE_HEIGHT : 0
+  const bottomSpacer = virtualized ? (lines.length - visibleEnd) * PEEK_LINE_HEIGHT : 0
 
   const activePath = data?.path ?? target.alt ?? target.path
   const description = data
@@ -418,7 +456,16 @@ export function QuickPeekModal({
         </div>
 
         <div
+          ref={contentRef}
           className={`quick-peek-content ${viewMode === 'rendered' && htmlFile && !data?.truncated ? 'html-preview' : ''}`}
+          onScroll={
+            virtualized
+              ? (event) => {
+                  const next = event.currentTarget.scrollTop
+                  setScrollTop(next)
+                }
+              : undefined
+          }
         >
           {peek.isPending ? (
             <div className="quick-peek-state" role="status">
@@ -500,9 +547,18 @@ export function QuickPeekModal({
               srcDoc={data?.content ?? ''}
             />
           ) : (
-            <div className="quick-peek-code" role="region" aria-label="文件内容">
-              {lines.map((line, index) => {
-                const number = index + 1
+            <div
+              className="quick-peek-code"
+              role="region"
+              aria-label="文件内容"
+              style={
+                virtualized
+                  ? { paddingTop: `${topSpacer}px`, paddingBottom: `${bottomSpacer}px` }
+                  : undefined
+              }
+            >
+              {visibleLines.map((line, index) => {
+                const number = visibleStart + index + 1
                 const active = target.line === number
                 return (
                   <div

@@ -52,7 +52,7 @@ func (server *Server) deleteTunnel(response http.ResponseWriter, request *http.R
 }
 
 func (server *Server) stopTunnel(response http.ResponseWriter, request *http.Request) {
-	if err := server.Tunnels.Stop(request.PathValue("tunnelID")); err != nil {
+	if err := server.Tunnels.StopOwned(owner(request), request.PathValue("tunnelID")); err != nil {
 		writeError(response, err)
 		return
 	}

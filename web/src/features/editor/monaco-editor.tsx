@@ -10,20 +10,164 @@ import 'monaco-editor/languages/definitions/python/register.js'
 
 self.MonacoEnvironment = { getWorker: () => new EditorWorker() }
 
-function languageOf(path: string) {
-  const extension = path.split('.').pop() ?? ''
-  const languages: Record<string, string> = {
-    go: 'go',
-    sh: 'shell',
-    bash: 'shell',
-    yaml: 'yaml',
-    yml: 'yaml',
-    md: 'markdown',
-    js: 'javascript',
-    ts: 'javascript',
-    py: 'python',
-  }
-  return languages[extension] ?? 'plaintext'
+let jsonRegistered = false
+
+function ensureJsonLanguage() {
+  if (jsonRegistered) return
+  jsonRegistered = true
+  monaco.languages.register({ id: 'json' })
+  monaco.languages.setMonarchTokensProvider('json', {
+    tokenizer: {
+      root: [
+        [/\/\/.*$/, 'comment'],
+        [/\/\*/, 'comment', '@comment'],
+        [/"([^"\\]|\\.)*"(?=\s*:)/, 'type.identifier'],
+        [/"([^"\\]|\\.)*"/, 'string'],
+        [/-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/, 'number'],
+        [/\b(?:true|false|null)\b/, 'keyword'],
+        [/[{}[\],:]/, 'delimiter'],
+      ],
+      comment: [
+        [/[^/*]+/, 'comment'],
+        [/\*\//, 'comment', '@pop'],
+        [/[/*]/, 'comment'],
+      ],
+    },
+  })
+}
+
+const lazyLanguageLoaders: Record<string, () => Promise<unknown>> = {
+  typescript: () => import('monaco-editor/languages/definitions/typescript/register.js'),
+  dockerfile: () => import('monaco-editor/languages/definitions/dockerfile/register.js'),
+  ini: () => import('monaco-editor/languages/definitions/ini/register.js'),
+  sql: () => import('monaco-editor/languages/definitions/sql/register.js'),
+  html: () => import('monaco-editor/languages/definitions/html/register.js'),
+  css: () => import('monaco-editor/languages/definitions/css/register.js'),
+  scss: () => import('monaco-editor/languages/definitions/scss/register.js'),
+  xml: () => import('monaco-editor/languages/definitions/xml/register.js'),
+  rust: () => import('monaco-editor/languages/definitions/rust/register.js'),
+  cpp: () => import('monaco-editor/languages/definitions/cpp/register.js'),
+  java: () => import('monaco-editor/languages/definitions/java/register.js'),
+  kotlin: () => import('monaco-editor/languages/definitions/kotlin/register.js'),
+  ruby: () => import('monaco-editor/languages/definitions/ruby/register.js'),
+  php: () => import('monaco-editor/languages/definitions/php/register.js'),
+  lua: () => import('monaco-editor/languages/definitions/lua/register.js'),
+  perl: () => import('monaco-editor/languages/definitions/perl/register.js'),
+  powershell: () => import('monaco-editor/languages/definitions/powershell/register.js'),
+  bat: () => import('monaco-editor/languages/definitions/bat/register.js'),
+  hcl: () => import('monaco-editor/languages/definitions/hcl/register.js'),
+  protobuf: () => import('monaco-editor/languages/definitions/protobuf/register.js'),
+  graphql: () => import('monaco-editor/languages/definitions/graphql/register.js'),
+}
+
+const loadedLanguages = new Set<string>([
+  'plaintext',
+  'go',
+  'shell',
+  'yaml',
+  'markdown',
+  'javascript',
+  'python',
+])
+
+const basenameLanguages: Record<string, string> = {
+  dockerfile: 'dockerfile',
+  containerfile: 'dockerfile',
+  makefile: 'shell',
+  gnumakefile: 'shell',
+  vagrantfile: 'ruby',
+  gemfile: 'ruby',
+  rakefile: 'ruby',
+  '.bashrc': 'shell',
+  '.bash_profile': 'shell',
+  '.zshrc': 'shell',
+  '.zprofile': 'shell',
+  '.profile': 'shell',
+  '.env': 'ini',
+  '.gitconfig': 'ini',
+  '.npmrc': 'ini',
+  '.editorconfig': 'ini',
+  '.gitignore': 'ini',
+  '.dockerignore': 'ini',
+}
+
+const extensionLanguages: Record<string, string> = {
+  go: 'go',
+  sh: 'shell',
+  bash: 'shell',
+  zsh: 'shell',
+  ksh: 'shell',
+  fish: 'shell',
+  yaml: 'yaml',
+  yml: 'yaml',
+  md: 'markdown',
+  markdown: 'markdown',
+  js: 'javascript',
+  mjs: 'javascript',
+  cjs: 'javascript',
+  jsx: 'javascript',
+  ts: 'typescript',
+  mts: 'typescript',
+  cts: 'typescript',
+  tsx: 'typescript',
+  py: 'python',
+  pyw: 'python',
+  json: 'json',
+  jsonc: 'json',
+  toml: 'ini',
+  ini: 'ini',
+  cfg: 'ini',
+  conf: 'ini',
+  properties: 'ini',
+  service: 'ini',
+  socket: 'ini',
+  timer: 'ini',
+  env: 'ini',
+  dockerfile: 'dockerfile',
+  sql: 'sql',
+  html: 'html',
+  htm: 'html',
+  svg: 'xml',
+  xml: 'xml',
+  plist: 'xml',
+  css: 'css',
+  scss: 'scss',
+  rs: 'rust',
+  c: 'cpp',
+  h: 'cpp',
+  cc: 'cpp',
+  cpp: 'cpp',
+  cxx: 'cpp',
+  hpp: 'cpp',
+  java: 'java',
+  kt: 'kotlin',
+  kts: 'kotlin',
+  rb: 'ruby',
+  php: 'php',
+  lua: 'lua',
+  pl: 'perl',
+  pm: 'perl',
+  ps1: 'powershell',
+  psm1: 'powershell',
+  bat: 'bat',
+  cmd: 'bat',
+  tf: 'hcl',
+  tfvars: 'hcl',
+  hcl: 'hcl',
+  proto: 'protobuf',
+  graphql: 'graphql',
+  gql: 'graphql',
+}
+
+export function languageOf(path: string): string {
+  const filename = (path.split(/[\\/]/).pop() ?? '').toLowerCase()
+  if (filename in basenameLanguages) return basenameLanguages[filename]
+  if (filename.startsWith('dockerfile.')) return 'dockerfile'
+  if (filename.startsWith('.env.')) return 'ini'
+  const dot = filename.lastIndexOf('.')
+  if (dot <= 0) return 'plaintext'
+  const extension = filename.slice(dot + 1)
+  return extensionLanguages[extension] ?? 'plaintext'
 }
 
 export default function MonacoEditor({
@@ -47,9 +191,15 @@ export default function MonacoEditor({
   callbacks.current = { onChange, onSave }
   useEffect(() => {
     if (!container.current) return
+    const targetLanguage = languageOf(path)
+    if (targetLanguage === 'json') {
+      ensureJsonLanguage()
+      loadedLanguages.add('json')
+    }
+    const initialLanguage = loadedLanguages.has(targetLanguage) ? targetLanguage : 'plaintext'
     const instance = monaco.editor.create(container.current, {
       value,
-      language: languageOf(path),
+      language: initialLanguage,
       theme: theme === 'dark' ? 'vs-dark' : 'vs',
       readOnly,
       automaticLayout: true,
@@ -63,6 +213,16 @@ export default function MonacoEditor({
       fixedOverflowWidgets: true,
     })
     editor.current = instance
+    let cancelled = false
+    if (initialLanguage === 'plaintext' && targetLanguage in lazyLanguageLoaders) {
+      void lazyLanguageLoaders[targetLanguage]()
+        .then(() => {
+          loadedLanguages.add(targetLanguage)
+          const model = instance.getModel()
+          if (!cancelled && model) monaco.editor.setModelLanguage(model, targetLanguage)
+        })
+        .catch(() => undefined)
+    }
     const subscription = instance.onDidChangeModelContent(() =>
       callbacks.current.onChange(instance.getValue()),
     )
@@ -70,6 +230,7 @@ export default function MonacoEditor({
       callbacks.current.onSave(),
     )
     return () => {
+      cancelled = true
       subscription.dispose()
       instance.getModel()?.dispose()
       instance.dispose()

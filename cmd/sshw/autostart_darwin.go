@@ -1,0 +1,207 @@
+//go:build darwin
+
+package main
+
+import (
+	"bytes"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+const launchAgentLabel = "com.sshworkbench.sshw"
+
+func autostartStartsNow() bool { return true }
+
+func launchAgentPlistPath() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, "Library", "LaunchAgents", launchAgentLabel+".plist"), nil
+}
+
+func launchdDomain() string {
+	return fmt.Sprintf("gui/%d", os.Getuid())
+}
+
+func launchdService() string {
+	return launchdDomain() + "/" + launchAgentLabel
+}
+
+func installAutostart(spec autostartSpec) (string, error) {
+	plistPath, err := launchAgentPlistPath()
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(spec.DataDir, 0700); err != nil {
+		return "", fmt.Errorf("create data directory: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(plistPath), 0755); err != nil {
+		return "", fmt.Errorf("create LaunchAgents directory: %w", err)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	data, err := renderLaunchAgentPlist(spec, home)
+	if err != nil {
+		return "", err
+	}
+	temporary, err := os.CreateTemp(filepath.Dir(plistPath), ".sshw-*.plist")
+	if err != nil {
+		return "", err
+	}
+	temporaryPath := temporary.Name()
+	defer os.Remove(temporaryPath)
+	if _, err := temporary.Write(data); err != nil {
+		temporary.Close()
+		return "", err
+	}
+	if err := temporary.Chmod(0644); err != nil {
+		temporary.Close()
+		return "", err
+	}
+	if err := temporary.Close(); err != nil {
+		return "", err
+	}
+	if output, err := exec.Command("plutil", "-lint", temporaryPath).CombinedOutput(); err != nil {
+		return "", fmt.Errorf("invalid LaunchAgent plist: %s: %w", strings.TrimSpace(string(output)), err)
+	}
+	_, _ = runLaunchctl("bootout", launchdService())
+	if err := os.Rename(temporaryPath, plistPath); err != nil {
+		return "", err
+	}
+	if output, err := runLaunchctl("enable", launchdService()); err != nil {
+		return "", fmt.Errorf("launchctl enable failed: %s: %w", output, err)
+	}
+	if output, err := runLaunchctl("bootstrap", launchdDomain(), plistPath); err != nil {
+		return "", fmt.Errorf("launchctl bootstrap failed: %s: %w", output, err)
+	}
+	return plistPath, nil
+}
+
+func uninstallAutostart() (string, bool, error) {
+	plistPath, err := launchAgentPlistPath()
+	if err != nil {
+		return "", false, err
+	}
+	removed := false
+	if _, statErr := os.Stat(plistPath); statErr == nil {
+		removed = true
+	}
+	_, _ = runLaunchctl("bootout", launchdService())
+	if err := os.Remove(plistPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return plistPath, removed, err
+	}
+	return plistPath, removed, nil
+}
+
+func queryAutostart() (autostartState, error) {
+	plistPath, err := launchAgentPlistPath()
+	if err != nil {
+		return autostartState{}, err
+	}
+	state := autostartState{Path: plistPath}
+	if _, statErr := os.Stat(plistPath); statErr == nil {
+		state.Installed = true
+	}
+	if !state.Installed {
+		return state, nil
+	}
+	if output, err := runLaunchctl("list", launchAgentLabel); err == nil {
+		state.Loaded = true
+		state.PID = parseLaunchdPID(output)
+	}
+	return state, nil
+}
+
+func runLaunchctl(arguments ...string) (string, error) {
+	output, err := exec.Command("launchctl", arguments...).CombinedOutput()
+	return strings.TrimSpace(string(output)), err
+}
+
+var launchdPIDExpression = regexp.MustCompile(`(?m)(?:"PID"\s*=\s*|pid\s*=\s*)(\d+)`)
+
+func parseLaunchdPID(output string) int {
+	if matches := launchdPIDExpression.FindStringSubmatch(output); len(matches) == 2 {
+		if pid, err := strconv.Atoi(matches[1]); err == nil {
+			return pid
+		}
+	}
+	fields := strings.Fields(output)
+	if len(fields) > 0 && fields[0] != "-" {
+		if pid, err := strconv.Atoi(fields[0]); err == nil {
+			return pid
+		}
+	}
+	return 0
+}
+
+func renderLaunchAgentPlist(spec autostartSpec, home string) ([]byte, error) {
+	programArguments := autostartProgramArguments(spec, true)
+	logPath := filepath.Join(spec.DataDir, "sshw.log")
+	var buffer bytes.Buffer
+	buffer.WriteString("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+	buffer.WriteString("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+	buffer.WriteString("<plist version=\"1.0\">\n")
+	buffer.WriteString("<dict>\n")
+	if err := writePlistString(&buffer, "  ", "Label", launchAgentLabel); err != nil {
+		return nil, err
+	}
+	buffer.WriteString("  <key>ProgramArguments</key>\n  <array>\n")
+	for _, argument := range programArguments {
+		if err := writePlistString(&buffer, "    ", "", argument); err != nil {
+			return nil, err
+		}
+	}
+	buffer.WriteString("  </array>\n")
+	if err := writePlistString(&buffer, "  ", "WorkingDirectory", home); err != nil {
+		return nil, err
+	}
+	buffer.WriteString("  <key>RunAtLoad</key>\n  <true/>\n")
+	buffer.WriteString("  <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>\n")
+	buffer.WriteString("  <key>ThrottleInterval</key>\n  <integer>10</integer>\n")
+	buffer.WriteString("  <key>ProcessType</key>\n  <string>Background</string>\n")
+	if err := writePlistString(&buffer, "  ", "StandardOutPath", logPath); err != nil {
+		return nil, err
+	}
+	if err := writePlistString(&buffer, "  ", "StandardErrorPath", logPath); err != nil {
+		return nil, err
+	}
+	if len(spec.Environment) > 0 {
+		buffer.WriteString("  <key>EnvironmentVariables</key>\n  <dict>\n")
+		for _, key := range sortedAutostartKeys(spec.Environment) {
+			if err := writePlistString(&buffer, "    ", key, spec.Environment[key]); err != nil {
+				return nil, err
+			}
+		}
+		buffer.WriteString("  </dict>\n")
+	}
+	buffer.WriteString("</dict>\n</plist>\n")
+	return buffer.Bytes(), nil
+}
+
+func writePlistString(buffer *bytes.Buffer, indent, key, value string) error {
+	if key != "" {
+		buffer.WriteString(indent)
+		buffer.WriteString("<key>")
+		if err := xml.EscapeText(buffer, []byte(key)); err != nil {
+			return err
+		}
+		buffer.WriteString("</key>\n")
+	}
+	buffer.WriteString(indent)
+	buffer.WriteString("<string>")
+	if err := xml.EscapeText(buffer, []byte(value)); err != nil {
+		return err
+	}
+	buffer.WriteString("</string>\n")
+	return nil
+}

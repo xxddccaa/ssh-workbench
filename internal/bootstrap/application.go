@@ -306,10 +306,12 @@ func Compose(ctx context.Context, store *sqlite.Store, options Options) (httpapi
 	if localFiles {
 		sshConfigResolver = importService
 	}
+	fileService := files.New(connector, terminalService)
+	terminalService.OnSessionClose(fileService.EvictTerminal)
 	services := httpapi.Services{
-		Hosts:       hostService,
-		Terminals:   terminalService,
-		Files:       files.New(connector, terminalService),
+		Hosts:           hostService,
+		Terminals:       terminalService,
+		Files:           fileService,
 		Attempts:    attempts,
 		Launch:      launch.New(hostService, credentialService, attempts, terminalService, tunnelService, sshConfigResolver, localTerminal),
 		Vault:       secrets,
@@ -337,6 +339,7 @@ func Compose(ctx context.Context, store *sqlite.Store, options Options) (httpapi
 		services.Auth.Close()
 		sessionForwards.Close()
 		tunnelService.Close()
+		fileService.Close()
 		terminalService.Close()
 		secrets.Lock()
 	}

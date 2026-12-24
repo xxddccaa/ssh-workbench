@@ -23,7 +23,11 @@ import (
 	"sshworkbench/internal/terminals"
 )
 
-const handshakeTimeout = 20 * time.Second
+const (
+	handshakeTimeout  = 20 * time.Second
+	keepAliveInterval = 30 * time.Second
+	keepAliveTimeout  = 3 * time.Minute
+)
 
 type Options struct {
 	// AllowAgent permits the server-side SSH agent (local mode, or remote
@@ -102,18 +106,50 @@ func (transport *lease) Close() error {
 	return nil
 }
 
-func (transport *lease) keepAlive(client *ssh.Client) {
+func (transport *lease) keepAlive(client *ssh.Client, lastRead *atomic.Int64) {
+	transport.keepAliveWith(client, lastRead, keepAliveInterval, keepAliveTimeout)
+}
+
+func (transport *lease) keepAliveWith(client *ssh.Client, lastRead *atomic.Int64, interval, timeout time.Duration) {
 	go func() {
-		ticker := time.NewTicker(20 * time.Second)
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-transport.closed:
 				return
 			case <-ticker.C:
-				deadline := time.AfterFunc(10*time.Second, func() { transport.Close() })
+				// Do not queue blocking keepalive probes behind active bulk transfers
+				// (e.g. large port-forwarded HTTP responses or SFTP downloads).
+				if time.Since(time.Unix(0, lastRead.Load())) < interval {
+					continue
+				}
+				var done atomic.Bool
+				var mu sync.Mutex
+				var deadline *time.Timer
+				var onTimeout func()
+				onTimeout = func() {
+					if done.Load() || !transport.Alive() {
+						return
+					}
+					if time.Since(time.Unix(0, lastRead.Load())) < timeout {
+						mu.Lock()
+						if !done.Load() && transport.Alive() {
+							deadline.Reset(interval)
+						}
+						mu.Unlock()
+						return
+					}
+					transport.Close()
+				}
+				mu.Lock()
+				deadline = time.AfterFunc(timeout, onTimeout)
+				mu.Unlock()
 				_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
+				done.Store(true)
+				mu.Lock()
 				deadline.Stop()
+				mu.Unlock()
 				if err != nil {
 					transport.Close()
 					return
@@ -125,6 +161,43 @@ func (transport *lease) keepAlive(client *ssh.Client) {
 		client.Wait()
 		transport.Close()
 	}()
+}
+
+// activityConn records the timestamp of the latest successful Read on the SSH
+// carrier connection so keepalive probes never tear down active bulk streams.
+type activityConn struct {
+	net.Conn
+	lastRead *atomic.Int64
+}
+
+func newActivityConn(conn net.Conn, lastRead *atomic.Int64) net.Conn {
+	lastRead.Store(time.Now().UnixNano())
+	return &activityConn{Conn: conn, lastRead: lastRead}
+}
+
+func (c *activityConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.lastRead.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+func (c *activityConn) CloseWrite() error {
+	if hc, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return hc.CloseWrite()
+	}
+	return nil
+}
+
+func proxyStderrFromConn(conn net.Conn) string {
+	if ac, ok := conn.(*activityConn); ok {
+		conn = ac.Conn
+	}
+	if pc, ok := conn.(*proxyConn); ok {
+		return pc.stderrTail()
+	}
+	return ""
 }
 
 func (connector *Connector) dial(ctx context.Context, target connections.Target) (*lease, error) {
@@ -160,10 +233,12 @@ func (connector *Connector) dial(ctx context.Context, target connections.Target)
 		if pc, ok := connection.(*proxyConn); ok {
 			pc.detachDialContext()
 		}
+		lastRead := &atomic.Int64{}
+		connection = newActivityConn(connection, lastRead)
 		if !transport.add(connection) {
 			return nil, ctx.Err()
 		}
-		client, err := connector.handshake(ctx, role, connection, hop, target.Interaction, transport)
+		client, err := connector.handshake(ctx, role, connection, hop, target.Interaction)
 		if err != nil {
 			transport.Close()
 			return nil, describe(role, err)
@@ -174,7 +249,7 @@ func (connector *Connector) dial(ctx context.Context, target connections.Target)
 		transport.mu.Lock()
 		transport.client = client
 		transport.mu.Unlock()
-		transport.keepAlive(client)
+		transport.keepAlive(client, lastRead)
 	}
 	if ctx.Err() != nil {
 		transport.Close()
@@ -196,18 +271,49 @@ func describe(role string, err error) error {
 	return err
 }
 
-func (connector *Connector) handshake(ctx context.Context, role string, connection net.Conn, hop connections.Hop, interaction connections.Interaction, transport *lease) (*ssh.Client, error) {
+func (connector *Connector) handshake(ctx context.Context, role string, connection net.Conn, hop connections.Hop, interaction connections.Interaction) (*ssh.Client, error) {
 	// Channels opened through a jump host do not support deadlines, so a
 	// timer closes the connection instead. It pauses while a person answers.
 	var timedOut atomic.Bool
+	var hsCloserMu sync.Mutex
+	var hsClosers []io.Closer
+	var hsClosed bool
+	addHandshakeCloser := func(c io.Closer) bool {
+		hsCloserMu.Lock()
+		defer hsCloserMu.Unlock()
+		if hsClosed {
+			_ = c.Close()
+			return false
+		}
+		hsClosers = append(hsClosers, c)
+		return true
+	}
+	closeHandshakeClosers := func() {
+		hsCloserMu.Lock()
+		if hsClosed {
+			hsCloserMu.Unlock()
+			return
+		}
+		hsClosed = true
+		list := hsClosers
+		hsClosers = nil
+		hsCloserMu.Unlock()
+		for _, c := range list {
+			_ = c.Close()
+		}
+	}
+	defer closeHandshakeClosers()
+	stopCtxClosers := context.AfterFunc(ctx, closeHandshakeClosers)
+	defer stopCtxClosers()
 	timer := time.AfterFunc(handshakeTimeout, func() {
 		timedOut.Store(true)
+		closeHandshakeClosers()
 		connection.Close()
 	})
 	defer timer.Stop()
 	deadline := func() { timer.Reset(handshakeTimeout) }
 	waitForUser := func() { timer.Stop() }
-	methods, sawEncryptedKey, err := connector.authMethods(ctx, role, hop, interaction, transport, waitForUser, deadline)
+	methods, sawEncryptedKey, err := connector.authMethods(ctx, role, hop, interaction, addHandshakeCloser, waitForUser, deadline)
 	if err != nil {
 		return nil, err
 	}
@@ -288,12 +394,30 @@ func (connector *Connector) handshake(ctx context.Context, role string, connecti
 				return nil, fault.New(401, "password_required", "需要输入 SSH 密码完成登录。")
 			}
 		}
-		return nil, handshakeError(ctx, err)
+		mapped := handshakeError(ctx, err)
+		if tail := proxyStderrFromConn(connection); tail != "" {
+			var problem *fault.Error
+			if errors.As(mapped, &problem) && problem.Status >= 500 {
+				copyErr := *problem
+				copyErr.Message = problem.Message + " ProxyCommand 输出：" + clean(tail)
+				return nil, &copyErr
+			}
+		}
+		return nil, mapped
 	}
 	return ssh.NewClient(clientConnection, channels, requests), nil
 }
 
-func (connector *Connector) authMethods(ctx context.Context, role string, hop connections.Hop, interaction connections.Interaction, transport *lease, waitForUser, deadline func()) ([]ssh.AuthMethod, bool, error) {
+const agentQueryTimeout = 5 * time.Second
+
+func queryAgentSigners(conn net.Conn) ([]ssh.Signer, error) {
+	_ = conn.SetDeadline(time.Now().Add(agentQueryTimeout))
+	signers, err := agent.NewClient(conn).Signers()
+	_ = conn.SetDeadline(time.Time{})
+	return signers, err
+}
+
+func (connector *Connector) authMethods(ctx context.Context, role string, hop connections.Hop, interaction connections.Interaction, addCloser func(io.Closer) bool, waitForUser, deadline func()) ([]ssh.AuthMethod, bool, error) {
 	credentials := hop.Credentials
 	if len(credentials.Password) > 4096 || len(credentials.Passphrase) > 4096 || len(credentials.PrivateKey) > 256*1024 {
 		return nil, false, fault.New(400, "credentials_too_large", "凭据超过大小限制。")
@@ -360,8 +484,8 @@ func (connector *Connector) authMethods(ctx context.Context, role string, hop co
 		}
 		if !hop.Host.IdentitiesOnly && connector.options.AllowAgent {
 			if connection, err := dialAgent(ctx); err == nil {
-				if transport.add(connection) {
-					if agentSigners, err := agent.NewClient(connection).Signers(); err == nil {
+				if addCloser(connection) {
+					if agentSigners, err := queryAgentSigners(connection); err == nil {
 						for _, signer := range agentSigners {
 							addSigner(signer)
 						}
@@ -431,10 +555,12 @@ func (connector *Connector) authMethods(ctx context.Context, role string, hop co
 		if err != nil {
 			return nil, false, fault.New(400, "agent_unavailable", "无法连接本机 SSH agent，请确认 agent 已启动并加载密钥。")
 		}
-		if !transport.add(connection) {
+		if !addCloser(connection) {
 			return nil, false, context.Canceled
 		}
-		return []ssh.AuthMethod{ssh.PublicKeysCallback(agent.NewClient(connection).Signers)}, false, nil
+		return []ssh.AuthMethod{ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
+			return queryAgentSigners(connection)
+		})}, false, nil
 	case hosts.AuthKeyboardInteractive:
 		if interaction == nil {
 			return nil, false, fault.New(401, "interaction_required", "此主机需要交互式认证，后台操作不能代替你回答，请重新连接。")

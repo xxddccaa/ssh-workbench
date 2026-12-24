@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { ArrowDown, ArrowUp, Maximize2, Minimize2, RotateCcw, Search, X } from 'lucide-react'
+import { memo, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { ArrowDown, ArrowUp, Maximize2, Minimize2, PlugZap, RotateCcw, Search, X } from 'lucide-react'
 import type { TerminalController } from '../controller/terminal-controller'
 import { useNotice } from '../../../shared/ui/notices'
 import { fromDataTransfer, type UploadItem } from '../../../shared/lib/upload-items'
@@ -13,7 +13,10 @@ const states = {
   disconnected: '连接已断开',
 }
 
-export function TerminalPane({
+export const TerminalPane = memo(function TerminalPane({
+  slot,
+  tabKey,
+  sessionID,
   controller,
   title,
   protocol = 'SSH',
@@ -21,6 +24,7 @@ export function TerminalPane({
   focused,
   canZoom = false,
   zoomed = false,
+  allowDrop = false,
   onToggleZoom,
   searchRequest,
   onFocus,
@@ -28,6 +32,9 @@ export function TerminalPane({
   onInsertPath,
   onReconnect,
 }: {
+  slot: number
+  tabKey: string
+  sessionID: string
   controller: TerminalController
   title: string
   protocol?: string
@@ -35,12 +42,13 @@ export function TerminalPane({
   focused: boolean
   canZoom?: boolean
   zoomed?: boolean
-  onToggleZoom?: () => void
+  allowDrop?: boolean
+  onToggleZoom?: (slot: number) => void
   searchRequest: number
-  onFocus: () => void
-  onDrop?: (items: UploadItem[]) => void
-  onInsertPath?: (path: string) => void
-  onReconnect: () => void
+  onFocus: (slot: number) => void
+  onDrop?: (tabKey: string, items: UploadItem[]) => void
+  onInsertPath?: (sessionID: string, path: string) => void
+  onReconnect: (tabKey: string) => void
 }) {
   const container = useRef<HTMLDivElement>(null)
   const [find, setFind] = useState(false)
@@ -71,7 +79,7 @@ export function TerminalPane({
     <section
       className={`terminal-pane ${focused ? 'active focused' : ''} ${production ? 'production' : ''}`}
       aria-label={`终端 ${title}`}
-      onMouseDown={onFocus}
+      onMouseDown={() => onFocus(slot)}
       onDragOver={(event) => {
         if (onInsertPath && event.dataTransfer.types.includes(REMOTE_PATH_MIME)) {
           event.preventDefault()
@@ -79,7 +87,7 @@ export function TerminalPane({
           setDropKind('path')
           return
         }
-        if (onDrop && event.dataTransfer.types.includes('Files')) {
+        if (allowDrop && onDrop && event.dataTransfer.types.includes('Files')) {
           event.preventDefault()
           setDropKind('upload')
         }
@@ -95,15 +103,15 @@ export function TerminalPane({
           const rawPath =
             event.dataTransfer.getData(REMOTE_PATH_MIME) ||
             event.dataTransfer.getData('text/plain')
-          if (rawPath) onInsertPath(rawPath)
+          if (rawPath) onInsertPath(sessionID, rawPath)
           return
         }
         if (!event.dataTransfer.types.includes('Files')) return
         event.preventDefault()
         setDropKind(null)
-        if (!onDrop) return
+        if (!allowDrop || !onDrop) return
         fromDataTransfer(event.dataTransfer)
-          .then(onDrop)
+          .then((items) => onDrop(tabKey, items))
           .catch((problem: unknown) =>
             notice(problem instanceof Error ? problem.message : '无法读取拖入的文件。'),
           )
@@ -115,12 +123,22 @@ export function TerminalPane({
         {production && <span className="production-badge">生产</span>}
         <span>{label}</span>
         <span className="terminal-protocol">{protocol} / UTF-8</span>
+        {status === 'disconnected' && !controller.isRemoteEnded() && (
+          <button
+            className="icon-button"
+            title="尝试恢复原后台会话（不新建 Shell）"
+            aria-label={`恢复原会话 ${title}`}
+            onClick={() => controller.reattach(true)}
+          >
+            <PlugZap size={14} />
+          </button>
+        )}
         {ended && (
           <button
             className="icon-button"
             title="重新连接此主机（新的 Shell，不会恢复原会话）"
             aria-label={`重新连接 ${title}`}
-            onClick={onReconnect}
+            onClick={() => onReconnect(tabKey)}
           >
             <RotateCcw size={14} />
           </button>
@@ -131,7 +149,7 @@ export function TerminalPane({
             title={zoomed ? '还原分屏' : '放大此分屏'}
             aria-label={zoomed ? `还原分屏 ${title}` : `放大分屏 ${title}`}
             aria-pressed={zoomed}
-            onClick={onToggleZoom}
+            onClick={() => onToggleZoom(slot)}
           >
             {zoomed ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
           </button>
@@ -215,4 +233,4 @@ export function TerminalPane({
       )}
     </section>
   )
-}
+})

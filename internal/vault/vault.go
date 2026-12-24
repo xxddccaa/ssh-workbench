@@ -6,6 +6,7 @@
 package vault
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -71,12 +72,18 @@ type Vault struct {
 	settings    Settings
 	keyring     Keyring
 	key         []byte
+	generation  uint64
 	failures    int
 	lockedUntil time.Time
+	kdfWorkers  chan struct{}
 }
 
 func New(settings Settings, keyring Keyring) *Vault {
-	return &Vault{settings: settings, keyring: keyring}
+	return &Vault{
+		settings:   settings,
+		keyring:    keyring,
+		kdfWorkers: make(chan struct{}, 2),
+	}
 }
 
 var (
@@ -103,6 +110,52 @@ func (vault *Vault) loadHeader(ctx context.Context) (*header, error) {
 	return &stored, nil
 }
 
+func (vault *Vault) fetchKeyringKey(stored *header) ([]byte, bool) {
+	encoded, err := vault.keyring.Get(keyringService, stored.Account)
+	if err != nil {
+		return nil, false
+	}
+	key, err := hex.DecodeString(encoded)
+	if err != nil || len(key) != keyLength || !verify(key, stored) {
+		return nil, false
+	}
+	return key, true
+}
+
+func (vault *Vault) tryUnlockKeyring(ctx context.Context, stored *header) bool {
+	vault.mu.Lock()
+	if vault.key != nil {
+		vault.mu.Unlock()
+		return true
+	}
+	gen := vault.generation
+	vault.mu.Unlock()
+
+	// Never hold vault.mu across OS keychain subprocesses/IPC.
+	key, ok := vault.fetchKeyringKey(stored)
+	if !ok {
+		return false
+	}
+	vault.mu.Lock()
+	defer vault.mu.Unlock()
+	if vault.generation != gen {
+		clear(key)
+		return vault.key != nil
+	}
+	if vault.key != nil {
+		clear(key)
+		return true
+	}
+	// Re-verify the stored header wasn't reset or replaced while keyring IPC ran.
+	latest, loadErr := vault.loadHeader(ctx)
+	if loadErr != nil || latest == nil || latest.Mode != ModeKeyring || latest.Account != stored.Account || !bytes.Equal(latest.Check, stored.Check) {
+		clear(key)
+		return false
+	}
+	vault.key = key
+	return true
+}
+
 // Status reports the vault state. A keyring-protected vault unlocks itself
 // here when the operating system store is reachable.
 func (vault *Vault) Status(ctx context.Context) (Status, error) {
@@ -111,16 +164,23 @@ func (vault *Vault) Status(ctx context.Context) (Status, error) {
 		return Status{}, err
 	}
 	vault.mu.Lock()
-	defer vault.mu.Unlock()
-	if vault.key == nil && stored.Mode == ModeKeyring {
-		vault.unlockKeyringLocked(stored)
+	unlocked := vault.key != nil
+	vault.mu.Unlock()
+	if !unlocked && stored.Mode == ModeKeyring {
+		unlocked = vault.tryUnlockKeyring(ctx, stored)
 	}
-	return Status{Initialized: true, Mode: stored.Mode, Unlocked: vault.key != nil}, nil
+	return Status{Initialized: true, Mode: stored.Mode, Unlocked: unlocked}, nil
 }
 
 func (vault *Vault) Setup(ctx context.Context, mode, password string) error {
-	vault.mu.Lock()
-	defer vault.mu.Unlock()
+	if mode != ModeKeyring && mode != ModePassword {
+		return fault.New(400, "invalid_vault_mode", "凭据库保护方式须为系统凭据存储或主密码。")
+	}
+	if mode == ModePassword {
+		if err := validatePassword(password); err != nil {
+			return err
+		}
+	}
 	existing, err := vault.loadHeader(ctx)
 	if err != nil {
 		return err
@@ -128,6 +188,7 @@ func (vault *Vault) Setup(ctx context.Context, mode, password string) error {
 	if existing != nil {
 		return fault.New(409, "vault_exists", "凭据库已经启用。")
 	}
+
 	key := make([]byte, keyLength)
 	if _, err := rand.Read(key); err != nil {
 		return err
@@ -137,45 +198,85 @@ func (vault *Vault) Setup(ctx context.Context, mode, password string) error {
 	case ModeKeyring:
 		stored.Account = "vault-" + ident.New()
 		if err := vault.keyring.Set(keyringService, stored.Account, hex.EncodeToString(key)); err != nil {
+			clear(key)
 			return fault.New(503, "keyring_unavailable", "系统凭据存储不可用（例如无图形会话的 Linux）。请改用主密码模式。")
 		}
 		readBack, err := vault.keyring.Get(keyringService, stored.Account)
 		if err != nil || subtle.ConstantTimeCompare([]byte(readBack), []byte(hex.EncodeToString(key))) != 1 {
 			vault.keyring.Delete(keyringService, stored.Account)
+			clear(key)
 			return fault.New(503, "keyring_unavailable", "系统凭据存储未能保存密钥。请改用主密码模式。")
 		}
 	case ModePassword:
-		if err := validatePassword(password); err != nil {
-			return err
-		}
 		stored.Salt = make([]byte, 16)
 		if _, err := rand.Read(stored.Salt); err != nil {
+			clear(key)
 			return err
 		}
 		stored.Time, stored.Memory, stored.Threads = 3, 64*1024, 4
-		wrapped, err := seal(derive(password, &stored), key, []byte("vault-key"))
-		if err != nil {
-			return err
+		select {
+		case vault.kdfWorkers <- struct{}{}:
+			derived := derive(password, &stored)
+			<-vault.kdfWorkers
+			wrapped, wrapErr := seal(derived, key, []byte("vault-key"))
+			clear(derived)
+			if wrapErr != nil {
+				clear(key)
+				return wrapErr
+			}
+			stored.WrappedKey = wrapped
+		default:
+			clear(key)
+			return fault.New(429, "vault_busy", "凭据库正在处理密钥派生，请稍后重试。")
 		}
-		stored.WrappedKey = wrapped
-	default:
-		return fault.New(400, "invalid_vault_mode", "凭据库保护方式须为系统凭据存储或主密码。")
 	}
 	stored.Check, err = seal(key, []byte(checkPlaintext), []byte("check"))
 	if err != nil {
+		if mode == ModeKeyring {
+			vault.keyring.Delete(keyringService, stored.Account)
+		}
+		clear(key)
 		return err
 	}
 	document, err := json.Marshal(stored)
 	if err != nil {
-		return err
-	}
-	if err := vault.settings.PutSetting(ctx, headerSetting, string(document)); err != nil {
 		if mode == ModeKeyring {
 			vault.keyring.Delete(keyringService, stored.Account)
 		}
+		clear(key)
+		return err
+	}
+
+	vault.mu.Lock()
+	existing, err = vault.loadHeader(ctx)
+	if err != nil {
+		vault.mu.Unlock()
+		if mode == ModeKeyring {
+			_ = vault.keyring.Delete(keyringService, stored.Account)
+		}
+		clear(key)
+		return err
+	}
+	if existing != nil {
+		vault.mu.Unlock()
+		if mode == ModeKeyring {
+			_ = vault.keyring.Delete(keyringService, stored.Account)
+		}
+		clear(key)
+		return fault.New(409, "vault_exists", "凭据库已经启用。")
+	}
+	if err := vault.settings.PutSetting(ctx, headerSetting, string(document)); err != nil {
+		vault.mu.Unlock()
+		if mode == ModeKeyring {
+			_ = vault.keyring.Delete(keyringService, stored.Account)
+		}
+		clear(key)
 		return fault.New(503, "vault_unavailable", "无法保存凭据库配置。")
 	}
+	vault.generation++
+	clear(vault.key)
 	vault.key = key
+	vault.mu.Unlock()
 	return nil
 }
 
@@ -188,19 +289,6 @@ func validatePassword(password string) error {
 
 func derive(password string, stored *header) []byte {
 	return argon2.IDKey([]byte(password), stored.Salt, stored.Time, stored.Memory, stored.Threads, keyLength)
-}
-
-func (vault *Vault) unlockKeyringLocked(stored *header) bool {
-	encoded, err := vault.keyring.Get(keyringService, stored.Account)
-	if err != nil {
-		return false
-	}
-	key, err := hex.DecodeString(encoded)
-	if err != nil || len(key) != keyLength || !verify(key, stored) {
-		return false
-	}
-	vault.key = key
-	return true
 }
 
 func verify(key []byte, stored *header) bool {
@@ -218,31 +306,71 @@ func (vault *Vault) Unlock(ctx context.Context, password string) error {
 	if stored == nil {
 		return errUninitiated
 	}
-	vault.mu.Lock()
-	defer vault.mu.Unlock()
-	if vault.key != nil {
-		return nil
-	}
 	if stored.Mode == ModeKeyring {
-		if !vault.unlockKeyringLocked(stored) {
+		if !vault.tryUnlockKeyring(ctx, stored) {
 			return fault.New(503, "keyring_unavailable", "无法从系统凭据存储读取凭据库密钥。")
 		}
 		return nil
 	}
+	vault.mu.Lock()
+	if vault.key != nil {
+		vault.mu.Unlock()
+		return nil
+	}
 	if time.Now().Before(vault.lockedUntil) {
+		vault.mu.Unlock()
 		return fault.New(429, "vault_rate_limited", "解锁失败次数过多，请一分钟后重试。")
 	}
+	gen := vault.generation
+	vault.mu.Unlock()
+
 	if len(password) > 1024 {
 		return fault.New(400, "invalid_master_password", "主密码不正确。")
 	}
-	key, err := open(derive(password, stored), stored.WrappedKey, []byte("vault-key"))
-	if err != nil || !verify(key, stored) {
+	// Run Argon2id outside vault.mu with bounded concurrency so concurrent
+	// Status()/Lock() calls never block on CPU-intensive KDF work.
+	select {
+	case vault.kdfWorkers <- struct{}{}:
+		defer func() { <-vault.kdfWorkers }()
+	default:
+		return fault.New(429, "vault_busy", "凭据库正在解锁，请稍后重试。")
+	}
+	derived := derive(password, stored)
+	key, openErr := open(derived, stored.WrappedKey, []byte("vault-key"))
+	clear(derived)
+	valid := openErr == nil && verify(key, stored)
+
+	vault.mu.Lock()
+	defer vault.mu.Unlock()
+	if vault.generation != gen {
+		clear(key)
+		if vault.key != nil {
+			return nil
+		}
+		return errLocked
+	}
+	if vault.key != nil {
+		clear(key)
+		return nil
+	}
+	if time.Now().Before(vault.lockedUntil) {
+		clear(key)
+		return fault.New(429, "vault_rate_limited", "解锁失败次数过多，请一分钟后重试。")
+	}
+	if !valid {
+		clear(key)
 		vault.failures++
 		if vault.failures >= failureLimit {
 			vault.failures = 0
 			vault.lockedUntil = time.Now().Add(lockoutPeriod)
 		}
 		return fault.New(401, "invalid_master_password", "主密码不正确。")
+	}
+	// Re-verify the stored header wasn't replaced while KDF ran.
+	latest, loadErr := vault.loadHeader(ctx)
+	if loadErr != nil || latest == nil || !bytes.Equal(latest.Check, stored.Check) {
+		clear(key)
+		return errLocked
 	}
 	vault.failures = 0
 	vault.key = key
@@ -252,6 +380,7 @@ func (vault *Vault) Unlock(ctx context.Context, password string) error {
 func (vault *Vault) Lock() {
 	vault.mu.Lock()
 	defer vault.mu.Unlock()
+	vault.generation++
 	clear(vault.key)
 	vault.key = nil
 }
@@ -265,14 +394,25 @@ func (vault *Vault) currentKey(ctx context.Context) ([]byte, error) {
 		return nil, errUninitiated
 	}
 	vault.mu.Lock()
-	defer vault.mu.Unlock()
-	if vault.key == nil && stored.Mode == ModeKeyring {
-		vault.unlockKeyringLocked(stored)
+	if vault.key != nil {
+		copyKey := append([]byte(nil), vault.key...)
+		vault.mu.Unlock()
+		return copyKey, nil
 	}
-	if vault.key == nil {
-		return nil, errLocked
+	vault.mu.Unlock()
+
+	if stored.Mode == ModeKeyring {
+		if vault.tryUnlockKeyring(ctx, stored) {
+			vault.mu.Lock()
+			if vault.key != nil {
+				copyKey := append([]byte(nil), vault.key...)
+				vault.mu.Unlock()
+				return copyKey, nil
+			}
+			vault.mu.Unlock()
+		}
 	}
-	return append([]byte(nil), vault.key...), nil
+	return nil, errLocked
 }
 
 func (vault *Vault) Seal(ctx context.Context, plaintext, additional []byte) ([]byte, error) {
@@ -301,19 +441,23 @@ func (vault *Vault) Open(ctx context.Context, sealed, additional []byte) ([]byte
 // become permanently unreadable.
 func (vault *Vault) Reset(ctx context.Context) error {
 	vault.mu.Lock()
-	defer vault.mu.Unlock()
 	stored, err := vault.loadHeader(ctx)
 	var problem *fault.Error
 	if err != nil && (!errors.As(err, &problem) || problem.Code != "vault_corrupted") {
+		vault.mu.Unlock()
 		return err
 	}
-	if stored != nil && stored.Mode == ModeKeyring {
-		vault.keyring.Delete(keyringService, stored.Account)
-	}
+	vault.generation++
 	clear(vault.key)
 	vault.key = nil
 	vault.failures = 0
-	return vault.settings.DeleteSetting(ctx, headerSetting)
+	vault.lockedUntil = time.Time{}
+	deleteErr := vault.settings.DeleteSetting(ctx, headerSetting)
+	vault.mu.Unlock()
+	if stored != nil && stored.Mode == ModeKeyring {
+		_ = vault.keyring.Delete(keyringService, stored.Account)
+	}
+	return deleteErr
 }
 
 func seal(key, plaintext, additional []byte) ([]byte, error) {

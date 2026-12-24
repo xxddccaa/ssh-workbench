@@ -270,12 +270,14 @@
     Consolas,
     monospace;
   white-space: pre;
-  overflow-x: auto;
+  min-width: max-content;
 }
 
 .peek-code-line {
   display: flex;
   gap: 14px;
+  height: 20px;
+  line-height: 20px;
   padding: 0 8px;
   border-radius: 3px;
 }

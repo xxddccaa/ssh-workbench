@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -24,6 +25,7 @@ const UploadLimit = 1024 * 1024 * 1024
 const ArchiveLimit = 4 * 1024 * 1024 * 1024
 const TreeEntryLimit = 10000
 const TreeDepthLimit = 32
+const controlIdleTTL = 60 * time.Second
 
 type Entry struct {
 	Name       string    `json:"name"`
@@ -63,15 +65,192 @@ type Usage struct {
 	Unsupported int    `json:"unsupported"`
 }
 
+type pooledRemote struct {
+	owner  string
+	remote Remote
+	timer  *time.Timer
+}
+
 type Service struct {
 	connector Connector
 	targets   TargetSource
 	slots     chan struct{}
 	uploads   chan struct{}
+	poolMu    sync.Mutex
+	idle      map[string]*pooledRemote
+	closed    bool
 }
 
 func New(connector Connector, targets TargetSource) *Service {
-	return &Service{connector: connector, targets: targets, slots: make(chan struct{}, 8), uploads: make(chan struct{}, 2)}
+	return &Service{
+		connector: connector,
+		targets:   targets,
+		slots:     make(chan struct{}, 8),
+		uploads:   make(chan struct{}, 2),
+		idle:      make(map[string]*pooledRemote),
+	}
+}
+
+// EvictTerminal closes and removes any cached idle SFTP control connection for
+// terminalID (called when the terminal session closes).
+func (service *Service) EvictTerminal(terminalID string) {
+	service.poolMu.Lock()
+	entry := service.idle[terminalID]
+	if entry != nil {
+		delete(service.idle, terminalID)
+		entry.timer.Stop()
+	}
+	service.poolMu.Unlock()
+	if entry != nil {
+		_ = entry.remote.Close()
+	}
+}
+
+// Close releases all cached idle SFTP control connections.
+func (service *Service) Close() {
+	service.poolMu.Lock()
+	service.closed = true
+	entries := service.idle
+	service.idle = make(map[string]*pooledRemote)
+	for _, entry := range entries {
+		entry.timer.Stop()
+	}
+	service.poolMu.Unlock()
+	for _, entry := range entries {
+		_ = entry.remote.Close()
+	}
+}
+
+func (service *Service) takeIdle(owner, terminalID string) Remote {
+	service.poolMu.Lock()
+	entry := service.idle[terminalID]
+	if entry != nil {
+		delete(service.idle, terminalID)
+		entry.timer.Stop()
+	}
+	service.poolMu.Unlock()
+	if entry == nil {
+		return nil
+	}
+	if entry.owner != owner {
+		_ = entry.remote.Close()
+		return nil
+	}
+	return entry.remote
+}
+
+func (service *Service) putIdle(owner, terminalID string, remote Remote) {
+	service.poolMu.Lock()
+	if service.closed {
+		service.poolMu.Unlock()
+		_ = remote.Close()
+		return
+	}
+	previous := service.idle[terminalID]
+	if previous != nil {
+		previous.timer.Stop()
+	}
+	entry := &pooledRemote{owner: owner, remote: remote}
+	entry.timer = time.AfterFunc(controlIdleTTL, func() {
+		service.poolMu.Lock()
+		if service.idle[terminalID] == entry {
+			delete(service.idle, terminalID)
+			service.poolMu.Unlock()
+			_ = remote.Close()
+			return
+		}
+		service.poolMu.Unlock()
+	})
+	service.idle[terminalID] = entry
+	service.poolMu.Unlock()
+	if previous != nil {
+		_ = previous.remote.Close()
+	}
+}
+
+func isTransportHealthy(err error) bool {
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrExist) || errors.Is(err, fs.ErrPermission) {
+		return true
+	}
+	var problem *fault.Error
+	if errors.As(err, &problem) && problem.Status >= 400 && problem.Status < 500 && problem.Status != 408 {
+		return true
+	}
+	return false
+}
+
+// withControl borrows a per-terminal idle SFTP client (opening a fresh one on
+// miss) for short metadata/document operations so expanding file trees or
+// clicking Quick Peek does not re-handshake SSH on every call. Bulk transfers
+// (Upload, Download, Archive) continue using dedicated connections via open().
+func (service *Service) withControl(ctx context.Context, owner, terminalID string, retryOnDrop bool, fn func(Remote) error) error {
+	for attempt := 0; attempt < 2; attempt++ {
+		remote, release, reused, err := service.openControl(ctx, owner, terminalID, attempt == 0)
+		if err != nil {
+			return err
+		}
+		err = fn(remote)
+		healthy := ctx.Err() == nil && isTransportHealthy(err)
+		release(healthy)
+		if err == nil || !reused || !retryOnDrop || healthy || ctx.Err() != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (service *Service) openControl(ctx context.Context, owner, terminalID string, allowReuse bool) (Remote, func(healthy bool), bool, error) {
+	select {
+	case service.slots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, nil, false, ctx.Err()
+	}
+	target, err := service.targets.Target(owner, terminalID)
+	if err != nil {
+		<-service.slots
+		return nil, nil, false, err
+	}
+	if target.Local {
+		<-service.slots
+		return nil, nil, false, fault.New(400, "local_terminal_no_sftp", "本地终端不支持 SFTP 文件面板。")
+	}
+	reused := false
+	var remote Remote
+	if allowReuse {
+		if cached := service.takeIdle(owner, terminalID); cached != nil {
+			remote = cached
+			reused = true
+		}
+	}
+	if remote == nil {
+		dialContext, cancel := context.WithTimeout(ctx, 20*time.Second)
+		remote, err = service.connector.OpenFiles(dialContext, target)
+		cancel()
+		if err != nil {
+			<-service.slots
+			return nil, nil, false, err
+		}
+	}
+	stop := context.AfterFunc(ctx, func() { remote.Close() })
+	return remote, func(healthy bool) {
+		stop()
+		<-service.slots
+		if healthy && ctx.Err() == nil {
+			if _, aliveErr := service.targets.Target(owner, terminalID); aliveErr == nil {
+				service.putIdle(owner, terminalID, remote)
+				// Re-check liveness after insertion to close the TOCTOU window
+				// with a concurrent EvictTerminal during terminal close/logout.
+				if _, stillAliveErr := service.targets.Target(owner, terminalID); stillAliveErr != nil {
+					service.EvictTerminal(terminalID)
+				}
+				return
+			}
+		}
+		_ = remote.Close()
+	}, reused, nil
 }
 
 func (service *Service) open(ctx context.Context, owner, terminalID string) (Remote, func(), error) {
@@ -113,42 +292,42 @@ func (service *Service) List(ctx context.Context, owner, terminalID, directory s
 	if err := ValidatePath(directory); err != nil {
 		return Listing{}, err
 	}
-	remote, release, err := service.open(ctx, owner, terminalID)
-	if err != nil {
-		return Listing{}, err
-	}
-	defer release()
-	canonical, err := remote.RealPath(directory)
-	if err != nil {
-		return Listing{}, FileError(err)
-	}
-	if err := ValidatePath(canonical); err != nil {
-		return Listing{}, fault.New(415, "unsupported_path_encoding", "远端返回了不支持的目录路径编码。")
-	}
-	items, err := remote.ReadDir(ctx, canonical)
-	if err != nil {
-		return Listing{}, FileError(err)
-	}
-	if len(items) > 10000 {
-		return Listing{}, fault.New(413, "directory_too_large", "目录超过 10,000 项，请使用终端筛选。")
-	}
-	listing := Listing{Path: canonical, Entries: make([]Entry, 0, len(items))}
-	for _, item := range items {
-		valid := utf8.ValidString(item.Name()) && !strings.ContainsAny(item.Name(), "\x00/\\")
-		entry := Entry{Name: item.Name(), Path: path.Join(canonical, item.Name()), Size: item.Size(), Directory: item.IsDir(), Symlink: item.Mode()&fs.ModeSymlink != 0, Accessible: valid, Mode: fmt.Sprintf("%04o", item.Mode().Perm()), ModifiedAt: item.ModTime().UTC()}
-		if !valid {
-			entry.Name = "[非 UTF-8 或不支持的文件名]"
-			entry.Path = ""
+	var listing Listing
+	err := service.withControl(ctx, owner, terminalID, true, func(remote Remote) error {
+		canonical, err := remote.RealPath(directory)
+		if err != nil {
+			return FileError(err)
 		}
-		listing.Entries = append(listing.Entries, entry)
-	}
-	sort.SliceStable(listing.Entries, func(first, second int) bool {
-		if listing.Entries[first].Directory != listing.Entries[second].Directory {
-			return listing.Entries[first].Directory
+		if err := ValidatePath(canonical); err != nil {
+			return fault.New(415, "unsupported_path_encoding", "远端返回了不支持的目录路径编码。")
 		}
-		return strings.ToLower(listing.Entries[first].Name) < strings.ToLower(listing.Entries[second].Name)
+		items, err := remote.ReadDir(ctx, canonical)
+		if err != nil {
+			return FileError(err)
+		}
+		if len(items) > 10000 {
+			return fault.New(413, "directory_too_large", "目录超过 10,000 项，请使用终端筛选。")
+		}
+		result := Listing{Path: canonical, Entries: make([]Entry, 0, len(items))}
+		for _, item := range items {
+			valid := utf8.ValidString(item.Name()) && !strings.ContainsAny(item.Name(), "\x00/\\")
+			entry := Entry{Name: item.Name(), Path: path.Join(canonical, item.Name()), Size: item.Size(), Directory: item.IsDir(), Symlink: item.Mode()&fs.ModeSymlink != 0, Accessible: valid, Mode: fmt.Sprintf("%04o", item.Mode().Perm()), ModifiedAt: item.ModTime().UTC()}
+			if !valid {
+				entry.Name = "[非 UTF-8 或不支持的文件名]"
+				entry.Path = ""
+			}
+			result.Entries = append(result.Entries, entry)
+		}
+		sort.SliceStable(result.Entries, func(first, second int) bool {
+			if result.Entries[first].Directory != result.Entries[second].Directory {
+				return result.Entries[first].Directory
+			}
+			return strings.ToLower(result.Entries[first].Name) < strings.ToLower(result.Entries[second].Name)
+		})
+		listing = result
+		return nil
 	})
-	return listing, nil
+	return listing, err
 }
 
 func (service *Service) Mutate(ctx context.Context, owner, terminalID string, mutation Mutation) error {
@@ -170,47 +349,45 @@ func (service *Service) Mutate(ctx context.Context, owner, terminalID string, mu
 		}
 		mode = parsed
 	}
-	remote, release, err := service.open(ctx, owner, terminalID)
-	if err != nil {
-		return err
-	}
-	defer release()
-	switch mutation.Operation {
-	case "mkdir":
-		err = remote.Mkdir(path.Join(mutation.Path, mutation.Name))
-	case "rename":
-		target := path.Join(path.Dir(mutation.Path), mutation.Name)
-		if _, statError := remote.Lstat(target); statError == nil {
-			return fault.New(409, "file_exists", "同名目标已经存在，不会覆盖。")
-		} else if !errors.Is(statError, fs.ErrNotExist) {
-			return FileError(statError)
-		}
-		err = remote.Rename(mutation.Path, target)
-	case "chmod":
-		info, statError := remote.Lstat(mutation.Path)
-		if statError != nil {
-			return FileError(statError)
-		}
-		if info.Mode()&fs.ModeSymlink != 0 {
-			return fault.New(400, "symlink_unsupported", "不修改符号链接的权限。")
-		}
-		err = remote.Chmod(mutation.Path, mode)
-	case "delete":
-		if protected(mutation.Path) {
-			return fault.New(400, "protected_path", "不能删除根目录或当前目录。")
-		}
-		switch {
-		case mutation.Directory && mutation.Recursive:
-			err = removeTree(ctx, remote, mutation.Path, mutation.Expected)
-		case mutation.Directory:
-			err = remote.RemoveDirectory(mutation.Path)
+	return service.withControl(ctx, owner, terminalID, false, func(remote Remote) error {
+		var err error
+		switch mutation.Operation {
+		case "mkdir":
+			err = remote.Mkdir(path.Join(mutation.Path, mutation.Name))
+		case "rename":
+			target := path.Join(path.Dir(mutation.Path), mutation.Name)
+			if _, statError := remote.Lstat(target); statError == nil {
+				return fault.New(409, "file_exists", "同名目标已经存在，不会覆盖。")
+			} else if !errors.Is(statError, fs.ErrNotExist) {
+				return FileError(statError)
+			}
+			err = remote.Rename(mutation.Path, target)
+		case "chmod":
+			info, statError := remote.Lstat(mutation.Path)
+			if statError != nil {
+				return FileError(statError)
+			}
+			if info.Mode()&fs.ModeSymlink != 0 {
+				return fault.New(400, "symlink_unsupported", "不修改符号链接的权限。")
+			}
+			err = remote.Chmod(mutation.Path, mode)
+		case "delete":
+			if protected(mutation.Path) {
+				return fault.New(400, "protected_path", "不能删除根目录或当前目录。")
+			}
+			switch {
+			case mutation.Directory && mutation.Recursive:
+				err = removeTree(ctx, remote, mutation.Path, mutation.Expected)
+			case mutation.Directory:
+				err = remote.RemoveDirectory(mutation.Path)
+			default:
+				err = remote.Remove(mutation.Path)
+			}
 		default:
-			err = remote.Remove(mutation.Path)
+			return fault.New(400, "invalid_file_operation", "不支持此文件操作。")
 		}
-	default:
-		return fault.New(400, "invalid_file_operation", "不支持此文件操作。")
-	}
-	return FileError(err)
+		return FileError(err)
+	})
 }
 
 func realDirectory(remote Remote, directory string) bool {
@@ -291,16 +468,16 @@ func (service *Service) Inspect(ctx context.Context, owner, terminalID, director
 	if err := ValidatePath(directory); err != nil {
 		return Usage{}, err
 	}
-	remote, release, err := service.open(ctx, owner, terminalID)
-	if err != nil {
-		return Usage{}, err
-	}
-	defer release()
-	usage := Usage{Path: directory}
-	if _, err := walkTree(ctx, remote, directory, &usage); err != nil {
-		return Usage{}, FileError(err)
-	}
-	return usage, nil
+	var usage Usage
+	err := service.withControl(ctx, owner, terminalID, true, func(remote Remote) error {
+		next := Usage{Path: directory}
+		if _, err := walkTree(ctx, remote, directory, &next); err != nil {
+			return FileError(err)
+		}
+		usage = next
+		return nil
+	})
+	return usage, err
 }
 
 // removeTree deletes children before parents and removes symlinks
@@ -343,12 +520,15 @@ func (service *Service) ReadDocument(ctx context.Context, owner, terminalID, fil
 	if err := ValidatePath(filename); err != nil {
 		return Document{}, err
 	}
-	remote, release, err := service.open(ctx, owner, terminalID)
-	if err != nil {
-		return Document{}, err
-	}
-	defer release()
-	document, _, err := readDocument(remote, filename)
+	var document Document
+	err := service.withControl(ctx, owner, terminalID, true, func(remote Remote) error {
+		doc, _, err := readDocument(remote, filename)
+		if err != nil {
+			return err
+		}
+		document = doc
+		return nil
+	})
 	return document, err
 }
 
@@ -382,65 +562,74 @@ func (service *Service) SaveDocument(ctx context.Context, owner, terminalID stri
 	if err := textdoc.ValidateContent(document.Content); err != nil {
 		return Document{}, err
 	}
-	remote, release, err := service.open(ctx, owner, terminalID)
-	if err != nil {
-		return Document{}, err
-	}
-	defer release()
-	current, info, err := readDocument(remote, document.Path)
-	if err != nil {
-		return Document{}, err
-	}
-	if document.Version != current.Version {
-		return Document{}, textdoc.Conflict()
-	}
-	content, err := textdoc.Encode(current, document.Content)
-	if err != nil {
-		return Document{}, err
-	}
-	// SFTP OPEN cannot set a mode, so a new file starts with the server's
-	// default (often 0644) until chmod. Writing inside a fresh 0700 sibling
-	// directory keeps other accounts from opening the content meanwhile; the
-	// rename then moves it into place on the same filesystem.
-	staging := path.Join(path.Dir(document.Path), ".sshwb-"+ident.New())
-	if err := remote.Mkdir(staging); err != nil {
-		return Document{}, FileError(err)
-	}
-	defer remote.RemoveDirectory(staging)
-	if err := remote.Chmod(staging, 0700); err != nil {
-		return Document{}, FileError(err)
-	}
-	if stagingInfo, err := remote.Lstat(staging); err != nil || !stagingInfo.IsDir() || stagingInfo.Mode()&fs.ModeSymlink != 0 {
-		return Document{}, fault.New(409, "staging_unsafe", "无法建立私有的临时目录，未保存。")
-	}
-	temporary := path.Join(staging, "content")
-	writer, err := remote.Create(temporary)
-	if err != nil {
-		return Document{}, FileError(err)
-	}
-	defer remote.Remove(temporary)
-	_, writeError := writer.Write(content)
-	closeError := writer.Close()
-	if writeError != nil {
-		return Document{}, FileError(writeError)
-	}
-	if closeError != nil {
-		return Document{}, FileError(closeError)
-	}
-	if err := remote.PreserveAttributes(temporary, info); err != nil {
-		return Document{}, FileError(err)
-	}
-	latest, _, err := readDocument(remote, document.Path)
-	if err != nil {
-		return Document{}, err
-	}
-	if latest.Version != current.Version {
-		return Document{}, textdoc.Conflict()
-	}
-	if err := remote.Replace(temporary, document.Path); err != nil {
-		return Document{}, fault.New(409, "atomic_replace_unavailable", "服务器不支持安全原子替换或拒绝写入，原文件未主动删除。请下载修改后处理。")
-	}
-	saved, _, err := readDocument(remote, document.Path)
+	var saved Document
+	err := service.withControl(ctx, owner, terminalID, false, func(remote Remote) error {
+		current, info, err := readDocument(remote, document.Path)
+		if err != nil {
+			return err
+		}
+		if document.Version != current.Version {
+			return textdoc.Conflict()
+		}
+		content, err := textdoc.Encode(current, document.Content)
+		if err != nil {
+			return err
+		}
+		// SFTP OPEN cannot set a mode, so a new file starts with the server's
+		// default (often 0644) until chmod. Writing inside a fresh 0700 sibling
+		// directory keeps other accounts from opening the content meanwhile; the
+		// rename then moves it into place on the same filesystem.
+		staging := path.Join(path.Dir(document.Path), ".sshwb-"+ident.New())
+		if err := remote.Mkdir(staging); err != nil {
+			return FileError(err)
+		}
+		defer remote.RemoveDirectory(staging)
+		if err := remote.Chmod(staging, 0700); err != nil {
+			return FileError(err)
+		}
+		if stagingInfo, err := remote.Lstat(staging); err != nil || !stagingInfo.IsDir() || stagingInfo.Mode()&fs.ModeSymlink != 0 {
+			return fault.New(409, "staging_unsafe", "无法建立私有的临时目录，未保存。")
+		}
+		temporary := path.Join(staging, "content")
+		writer, err := remote.Create(temporary)
+		if err != nil {
+			return FileError(err)
+		}
+		defer remote.Remove(temporary)
+		_, writeError := writer.Write(content)
+		closeError := writer.Close()
+		if writeError != nil {
+			return FileError(writeError)
+		}
+		if closeError != nil {
+			return FileError(closeError)
+		}
+		if err := remote.PreserveAttributes(temporary, info); err != nil {
+			return FileError(err)
+		}
+		latest, _, err := readDocument(remote, document.Path)
+		if err != nil {
+			return err
+		}
+		if latest.Version != current.Version {
+			return textdoc.Conflict()
+		}
+		if err := remote.Replace(temporary, document.Path); err != nil {
+			return fault.New(409, "atomic_replace_unavailable", "服务器不支持安全原子替换或拒绝写入，原文件未主动删除。请下载修改后处理。")
+		}
+		// Avoid a third full SFTP download: stat the replaced path and compute
+		// the updated Document directly from the exact bytes we just committed.
+		savedInfo, err := remote.Lstat(document.Path)
+		if err != nil {
+			return FileError(err)
+		}
+		next, err := textdoc.Decode(document.Path, content, savedInfo.ModTime(), savedInfo.Mode())
+		if err != nil {
+			return err
+		}
+		saved = next
+		return nil
+	})
 	return saved, err
 }
 
@@ -560,7 +749,15 @@ func (service *Service) Download(ctx context.Context, owner, terminalID, filenam
 		return FileError(err)
 	}
 	defer reader.Close()
-	_, err = io.Copy(destination, reader)
+	var source io.Reader = reader
+	if sized, ok := destination.(interface{ SetSize(int64) }); ok && info.Size() > 0 {
+		sized.SetSize(info.Size())
+		// Cap streaming bytes to the declared Content-Length so an actively
+		// growing file never triggers net/http ErrContentLength mid-download,
+		// while 0-byte virtual files (/proc/*) remain chunked.
+		source = io.LimitReader(reader, info.Size())
+	}
+	_, err = io.Copy(destination, source)
 	return FileError(err)
 }
 
@@ -592,6 +789,7 @@ func (service *Service) Archive(ctx context.Context, owner, terminalID, director
 	sort.SliceStable(entries, func(first, second int) bool { return entries[first].relative < entries[second].relative })
 	base := path.Base(path.Clean(directory))
 	archive := zip.NewWriter(begin(base + ".zip"))
+	var streamed int64
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -605,20 +803,35 @@ func (service *Service) Archive(ctx context.Context, owner, terminalID, director
 				return err
 			}
 		default:
+			// Open the remote file before emitting its zip header so a file
+			// removed between walkTree and archival does not corrupt the stream.
+			reader, err := remote.Open(entry.path)
+			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					continue
+				}
+				return err
+			}
+			remaining := ArchiveLimit - streamed
+			if remaining < 0 {
+				_ = reader.Close()
+				return fault.New(413, "archive_too_large", "目录总大小超过 4 GiB，请使用终端打包。")
+			}
 			header := &zip.FileHeader{Name: name, Modified: entry.info.ModTime(), Method: zip.Deflate}
 			header.SetMode(entry.info.Mode().Perm())
 			writer, err := archive.CreateHeader(header)
 			if err != nil {
+				_ = reader.Close()
 				return err
 			}
-			reader, err := remote.Open(entry.path)
+			copied, err := io.Copy(writer, io.LimitReader(reader, remaining+1))
+			_ = reader.Close()
 			if err != nil {
 				return err
 			}
-			_, err = io.Copy(writer, reader)
-			reader.Close()
-			if err != nil {
-				return err
+			streamed += copied
+			if streamed > ArchiveLimit {
+				return fault.New(413, "archive_too_large", "目录总大小超过 4 GiB，请使用终端打包。")
 			}
 		}
 	}

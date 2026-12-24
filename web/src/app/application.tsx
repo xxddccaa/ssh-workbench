@@ -1,11 +1,14 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { lazy, Suspense, useEffect, useState, type FormEvent } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowRight, LoaderCircle, LockKeyhole, ShieldCheck, Terminal } from 'lucide-react'
 import { api, messageOf, setCSRF } from '../shared/api/client'
 import type { AuthState } from '../shared/api/types'
 import { useNotice } from '../shared/ui/notices'
-import { Workbench } from './workbench'
-import { EditorPanel } from '../features/editor/editor-panel'
+
+const Workbench = lazy(() => import('./workbench').then((mod) => ({ default: mod.Workbench })))
+const EditorPanel = lazy(() =>
+  import('../features/editor/editor-panel').then((mod) => ({ default: mod.EditorPanel })),
+)
 
 const parameters = new URLSearchParams(location.hash.slice(1))
 const bootstrap = parameters.get('bootstrap')
@@ -111,13 +114,26 @@ export function Application() {
         }}
       />
     )
+  const routeFallback = (
+    <div className="startup">
+      <span className="brand-mark large">
+        <Terminal size={26} />
+      </span>
+      <LoaderCircle size={20} className="spin" />
+      <p>正在加载工作区模块…</p>
+    </div>
+  )
   if (location.pathname === '/editor') {
     const search = new URLSearchParams(location.search)
     const terminalID = search.get('terminal')
     const path = search.get('path')
     if (!terminalID || !path)
       return <div className="startup">编辑器链接不完整，请从 SFTP 文件面板打开。</div>
-    return <EditorPanel source={{ kind: 'remote', terminalID, path }} theme={theme} standalone />
+    return (
+      <Suspense fallback={routeFallback}>
+        <EditorPanel source={{ kind: 'remote', terminalID, path }} theme={theme} standalone />
+      </Suspense>
+    )
   }
   if (location.pathname === '/local-editor') {
     const documentID = new URLSearchParams(location.search).get('document')
@@ -125,15 +141,21 @@ export function Application() {
       return (
         <div className="startup">本机文件链接不完整，请在终端运行 sshw edit 文件路径。</div>
       )
-    return <EditorPanel source={{ kind: 'local', documentID }} theme={theme} standalone />
+    return (
+      <Suspense fallback={routeFallback}>
+        <EditorPanel source={{ kind: 'local', documentID }} theme={theme} standalone />
+      </Suspense>
+    )
   }
   return (
-    <Workbench
-      auth={authentication.data}
-      theme={theme}
-      toggleTheme={() => setTheme((previous) => (previous === 'dark' ? 'light' : 'dark'))}
-      onLogout={() => void logout()}
-    />
+    <Suspense fallback={routeFallback}>
+      <Workbench
+        auth={authentication.data}
+        theme={theme}
+        toggleTheme={() => setTheme((previous) => (previous === 'dark' ? 'light' : 'dark'))}
+        onLogout={() => void logout()}
+      />
+    </Suspense>
   )
 }
 

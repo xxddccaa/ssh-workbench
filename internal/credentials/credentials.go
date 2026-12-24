@@ -27,11 +27,15 @@ type Sealed struct {
 }
 
 type Repository interface {
-	ListCredentials(context.Context) ([]Sealed, error)
+	ListCredentialRecords(context.Context) ([]Record, error)
 	GetCredential(context.Context, string) (Sealed, error)
 	PutCredential(context.Context, Sealed) error
 	DeleteCredential(context.Context, string) error
 	DeleteAllCredentials(context.Context) error
+}
+
+type atomicResetter interface {
+	ResetCredentialsAndUnlinkHosts(context.Context) error
 }
 
 type Vault interface {
@@ -59,15 +63,7 @@ func additional(identifier string) []byte {
 }
 
 func (service *Service) List(ctx context.Context) ([]Record, error) {
-	stored, err := service.repository.ListCredentials(ctx)
-	if err != nil {
-		return nil, err
-	}
-	records := make([]Record, 0, len(stored))
-	for _, item := range stored {
-		records = append(records, item.Record)
-	}
-	return records, nil
+	return service.repository.ListCredentialRecords(ctx)
 }
 
 func (service *Service) Create(ctx context.Context, label string, secret connections.Credentials) (Record, error) {
@@ -84,7 +80,7 @@ func (service *Service) Create(ctx context.Context, label string, secret connect
 	if secret.PrivateKey != "" && !strings.Contains(secret.PrivateKey, "PRIVATE KEY") {
 		return Record{}, fault.New(400, "invalid_private_key", "所选文件不是受支持的私钥。")
 	}
-	stored, err := service.repository.ListCredentials(ctx)
+	stored, err := service.repository.ListCredentialRecords(ctx)
 	if err != nil {
 		return Record{}, err
 	}
@@ -143,7 +139,13 @@ func (service *Service) Delete(ctx context.Context, identifier string) error {
 // Reset destroys the vault key and every sealed credential. It is the only
 // way forward when a master password is lost.
 func (service *Service) Reset(ctx context.Context) error {
-	stored, err := service.repository.ListCredentials(ctx)
+	if atomicRepo, ok := service.repository.(atomicResetter); ok {
+		if err := service.vault.Reset(ctx); err != nil {
+			return err
+		}
+		return atomicRepo.ResetCredentialsAndUnlinkHosts(ctx)
+	}
+	stored, err := service.repository.ListCredentialRecords(ctx)
 	if err != nil {
 		return err
 	}

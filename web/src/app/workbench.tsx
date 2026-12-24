@@ -1,10 +1,11 @@
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
-  type PointerEvent as ReactPointerEvent,
 } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -18,7 +19,6 @@ import {
   Lock,
   Megaphone,
   Moon,
-  Network,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
@@ -72,32 +72,26 @@ import {
 } from '../shared/lib/saved-forwards'
 import type { UploadItem } from '../shared/lib/upload-items'
 import { HostSidebar } from '../features/hosts/host-sidebar'
-import { HostDialog } from '../features/hosts/host-dialog'
 import {
   isLocalHost,
   localHostProfile,
   quickTargetToProfile,
   sshConfigToProfile,
 } from '../features/hosts/host-helpers'
-import { ConnectionDialog } from '../features/connect/connection-dialog'
 import { useAttempt } from '../features/connect/use-attempt'
 import { TerminalController } from '../features/terminal/controller/terminal-controller'
 import { TerminalPane } from '../features/terminal/ui/terminal-pane'
 import { FilePanel } from '../features/files/file-panel'
-import { EditorPanel } from '../features/editor/editor-panel'
 import { useTransfers } from '../features/transfers/use-transfers'
-import { TransferDrawer } from '../features/transfers/transfer-drawer'
-import { UploadDialog } from '../features/transfers/upload-dialog'
-import { TunnelDrawer } from '../features/tunnels/tunnel-drawer'
-import { SnippetPanel, type CommandTarget } from '../features/snippets/snippet-panel'
-import { ImportDialog } from '../features/imports/import-dialog'
-import { CommandPalette } from '../features/palette/command-palette'
+import { TunnelBadgeButton } from '../features/tunnels/tunnel-badge-button'
+import type { CommandTarget } from '../features/snippets/snippet-panel'
 import type { PaletteItem } from '../features/palette/palette-items'
-import { QuickPeekModal, type PeekRequest } from '../features/peek/quick-peek-modal'
-import { SettingsDialog, type SettingsSection } from '../features/settings/settings-dialog'
+import type { PeekRequest } from '../features/peek/quick-peek-modal'
+import type { SettingsSection } from '../features/settings/settings-dialog'
 import { WelcomePage } from '../features/workspace/welcome-page'
 import { TabStrip } from '../features/workspace/tab-strip'
 import { PaneGrid } from '../features/workspace/pane-grid'
+import { useSidebarLayout } from '../features/workspace/use-sidebar-layout'
 import {
   nextIndex,
   placeTab,
@@ -106,6 +100,40 @@ import {
   type Slots,
   type Split,
 } from '../features/workspace/layout'
+
+const HostDialog = lazy(() =>
+  import('../features/hosts/host-dialog').then((mod) => ({ default: mod.HostDialog })),
+)
+const ConnectionDialog = lazy(() =>
+  import('../features/connect/connection-dialog').then((mod) => ({ default: mod.ConnectionDialog })),
+)
+const EditorPanel = lazy(() =>
+  import('../features/editor/editor-panel').then((mod) => ({ default: mod.EditorPanel })),
+)
+const TransferDrawer = lazy(() =>
+  import('../features/transfers/transfer-drawer').then((mod) => ({ default: mod.TransferDrawer })),
+)
+const UploadDialog = lazy(() =>
+  import('../features/transfers/upload-dialog').then((mod) => ({ default: mod.UploadDialog })),
+)
+const TunnelDrawer = lazy(() =>
+  import('../features/tunnels/tunnel-drawer').then((mod) => ({ default: mod.TunnelDrawer })),
+)
+const SnippetPanel = lazy(() =>
+  import('../features/snippets/snippet-panel').then((mod) => ({ default: mod.SnippetPanel })),
+)
+const ImportDialog = lazy(() =>
+  import('../features/imports/import-dialog').then((mod) => ({ default: mod.ImportDialog })),
+)
+const CommandPalette = lazy(() =>
+  import('../features/palette/command-palette').then((mod) => ({ default: mod.CommandPalette })),
+)
+const QuickPeekModal = lazy(() =>
+  import('../features/peek/quick-peek-modal').then((mod) => ({ default: mod.QuickPeekModal })),
+)
+const SettingsDialog = lazy(() =>
+  import('../features/settings/settings-dialog').then((mod) => ({ default: mod.SettingsDialog })),
+)
 
 interface Session {
   info: TerminalInfo
@@ -135,43 +163,6 @@ const defaultPreferences: Preferences = {
 }
 
 const TAB_SESSION_STORAGE = 'sshw.tabSessions.v1'
-const SIDEBAR_WIDTH_STORAGE = 'sshw.sidebarWidth.v1'
-const SIDEBAR_VIEW_STORAGE = 'sshw.sidebarView.v1'
-const FILES_DOCK_STORAGE = 'sshw.filesDock.v1'
-const DEFAULT_SIDEBAR_WIDTH = 280
-
-function clampSidebarWidth(width: number): number {
-  return Math.round(Math.min(560, Math.max(200, width)))
-}
-
-function loadSidebarWidth(): number {
-  try {
-    const raw = localStorage.getItem(SIDEBAR_WIDTH_STORAGE)
-    if (raw) {
-      const value = Number(raw)
-      if (Number.isFinite(value)) return clampSidebarWidth(value)
-    }
-  } catch {
-    // Ignore storage errors.
-  }
-  return DEFAULT_SIDEBAR_WIDTH
-}
-
-function loadSidebarView(): 'hosts' | 'files' {
-  try {
-    return localStorage.getItem(SIDEBAR_VIEW_STORAGE) === 'files' ? 'files' : 'hosts'
-  } catch {
-    return 'hosts'
-  }
-}
-
-function loadFilesDock(): 'left' | 'right' {
-  try {
-    return localStorage.getItem(FILES_DOCK_STORAGE) === 'right' ? 'right' : 'left'
-  } catch {
-    return 'left'
-  }
-}
 
 function loadTabSessions(): { hostId: string; terminalId: string }[] {
   try {
@@ -231,17 +222,25 @@ export function Workbench({
   const savedForwardsRef = useRef<WorkspaceForward[]>([])
   savedForwardsRef.current = savedForwards
   const pendingProjectRef = useRef<{ hostId: string; path: string } | null>(null)
+  const directConnectSeqRef = useRef(0)
   const [restored, setRestored] = useState(false)
   const [query, setQuery] = useState('')
-  const [sidebar, setSidebar] = useState(true)
-  const [sidebarWidth, setSidebarWidth] = useState(loadSidebarWidth)
-  const [sidebarView, setSidebarView] = useState<'hosts' | 'files'>(loadSidebarView)
-  const [filesDock, setFilesDock] = useState<'left' | 'right'>(loadFilesDock)
-  const [resizingSidebar, setResizingSidebar] = useState(false)
-  const sidebarDragRef = useRef<{ startX: number; startWidth: number } | null>(null)
-  const sidebarWidthRef = useRef(sidebarWidth)
-  sidebarWidthRef.current = sidebarWidth
-  const [filesVisible, setFilesVisible] = useState(false)
+  const {
+    sidebar,
+    setSidebar,
+    sidebarWidth,
+    sidebarView,
+    chooseSidebarView,
+    filesDock,
+    toggleFilesDock,
+    filesVisible,
+    setFilesVisible,
+    resizingSidebar,
+    startSidebarResize,
+    moveSidebarResize,
+    endSidebarResize,
+    resetSidebarWidth,
+  } = useSidebarLayout()
   const [hostDialog, setHostDialog] = useState<HostProfile | 'new' | null>(null)
   const [connecting, setConnecting] = useState<Connecting | null>(null)
   const [quickConnecting, setQuickConnecting] = useState<string | null>(null)
@@ -268,8 +267,11 @@ export function Workbench({
   const [cwd, setCwd] = useState<Record<string, { path: string; at: number }>>({})
   const directoriesRef = useRef(directories)
   directoriesRef.current = directories
-  const cwdRef = useRef(cwd)
-  cwdRef.current = cwd
+  // cwdRef always holds the latest OSC 7 timestamp without getting clobbered by
+  // throttled React state on re-render; cwdSyncedRef tracks the last commit to
+  // React state so repeated same-directory prompts refresh at most every 30s.
+  const cwdRef = useRef<Record<string, { path: string; at: number }>>({})
+  const cwdSyncedRef = useRef<Record<string, { path: string; at: number }>>({})
   const [upload, setUpload] = useState<{
     tab: Tab
     items: UploadItem[]
@@ -292,16 +294,6 @@ export function Workbench({
     queryKey: ['workspace'],
     queryFn: api.workspace,
     staleTime: Infinity,
-  })
-  const tunnelsQuery = useQuery({
-    queryKey: ['tunnels'],
-    queryFn: api.tunnels,
-    refetchInterval: 15000,
-  })
-  const forwardsQuery = useQuery({
-    queryKey: ['forwards'],
-    queryFn: api.forwards,
-    refetchInterval: 15000,
   })
   const snippetsQuery = useQuery({ queryKey: ['snippets'], queryFn: api.snippets })
   const retained = useQuery({
@@ -366,12 +358,15 @@ export function Workbench({
     },
     [],
   )
+  // Apply theme/option updates only when theme or terminalOptions actually
+  // change (new sessions already receive the latest values on construction),
+  // avoiding spurious resizes on every tab add/remove/reorder.
   useEffect(() => {
-    for (const tab of tabs) tab.session?.controller.setTheme(theme)
-  }, [theme, tabs])
+    for (const tab of tabsRef.current) tab.session?.controller.setTheme(theme)
+  }, [theme])
   useEffect(() => {
-    for (const tab of tabs) tab.session?.controller.setOptions(terminalOptions)
-  }, [terminalOptions, tabs])
+    for (const tab of tabsRef.current) tab.session?.controller.setOptions(terminalOptions)
+  }, [terminalOptions])
 
   // Keep tab labels and markers in sync with edited host profiles.
   useEffect(() => {
@@ -607,8 +602,14 @@ export function Workbench({
       info.id,
       host.hostname,
       {
-        directory: (path) =>
-          setCwd((previous) => ({ ...previous, [info.id]: { path, at: Date.now() } })),
+        directory: (path) => {
+          const now = Date.now()
+          cwdRef.current[info.id] = { path, at: now }
+          const synced = cwdSyncedRef.current[info.id]
+          if (synced && synced.path === path && now - synced.at < 30_000) return
+          cwdSyncedRef.current[info.id] = { path, at: now }
+          setCwd((current) => ({ ...current, [info.id]: { path, at: now } }))
+        },
         notice,
         shortcut: isShortcut,
         focused: () => {
@@ -750,12 +751,7 @@ export function Workbench({
       }
       if (filesDock === 'left') {
         setSidebar(true)
-        setSidebarView('files')
-        try {
-          localStorage.setItem(SIDEBAR_VIEW_STORAGE, 'files')
-        } catch {
-          // Ignore storage errors.
-        }
+        chooseSidebarView('files')
       } else {
         setFilesVisible(true)
       }
@@ -778,20 +774,28 @@ export function Workbench({
       ((host.authMode === 'password' && !host.credentialId) ||
         (host.authMode === 'key' && !host.identityFile && !host.credentialId))
     if (requiresExplicitInput) {
+      directConnectSeqRef.current++
+      directAttempt.cancel()
+      setQuickConnecting(null)
       setConnecting({ host, replaceKey: options?.replaceKey, quickConnect: options?.quickConnect })
       return
     }
+    const seq = ++directConnectSeqRef.current
     setQuickConnecting(host.name)
     try {
-      const final = await directAttempt.start({
-        purpose: 'terminal',
-        hostId: options?.quickConnect ? undefined : host.id,
-        quickConnect: options?.quickConnect,
-        rows: 28,
-        cols: 100,
-        credentials: {},
-        useSaved: !!host.credentialId,
-      })
+      const final = await directAttempt.start(
+        {
+          purpose: 'terminal',
+          hostId: options?.quickConnect ? undefined : host.id,
+          quickConnect: options?.quickConnect,
+          rows: 28,
+          cols: 100,
+          credentials: {},
+          useSaved: !!host.credentialId,
+        },
+        { stopOnPrompt: true },
+      )
+      if (seq !== directConnectSeqRef.current) return
       setQuickConnecting(null)
       if (final.state === 'connected' && final.result) {
         if (final.result.warning) notice(final.result.warning)
@@ -823,6 +827,7 @@ export function Workbench({
         })
       }
     } catch (problem) {
+      if (seq !== directConnectSeqRef.current) return
       setQuickConnecting(null)
       if (problem instanceof DOMException && problem.name === 'AbortError') {
         pendingProjectRef.current = null
@@ -883,12 +888,12 @@ export function Workbench({
 
   function prepareUpload(tab: Tab, items: UploadItem[], directory?: string) {
     if (!items.length || !tab.session) return
-    const report = cwd[tab.session.info.id]
+    const report = cwdRef.current[tab.session.info.id] ?? cwd[tab.session.info.id]
     const fromShell = !directory && !!report && Date.now() - report.at < 5 * 60 * 1000
     setUpload({
       tab,
       items,
-      directory: directory ?? (fromShell ? report.path : (directories[tab.session.info.id] ?? '')),
+      directory: directory ?? (fromShell ? report.path : (directoriesRef.current[tab.session.info.id] ?? '')),
       fromShell,
     })
   }
@@ -1053,9 +1058,10 @@ export function Workbench({
   const pendingCount = transfers.transfers.filter((transfer) =>
     ['queued', 'uploading'].includes(transfer.status),
   ).length
-  const runningTunnels =
-    (tunnelsQuery.data ?? []).filter((tunnel) => tunnel.status.state === 'running').length +
-    (forwardsQuery.data?.length ?? 0)
+  const connectedHosts = useMemo(
+    () => new Set(tabs.filter((tab) => tab.session).map((tab) => tab.host.id)),
+    [tabs],
+  )
   const allKnownHosts = useMemo(() => [...sshProfiles, ...hosts], [sshProfiles, hosts])
   const hostByID = useMemo(
     () => new Map(allKnownHosts.map((host) => [host.id, host])),
@@ -1078,6 +1084,42 @@ export function Workbench({
       : [],
   )
   const activeTarget = commandTargets.find((target) => target.id === activeSession?.info.id)
+
+  const paneActionsRef = useRef<{
+    toggleZoom: (slot: number) => void
+    prepareUpload: (tab: Tab, items: UploadItem[]) => void
+    insertPath: (sessionID: string, path: string) => void
+    reconnect: (tab: Tab) => void
+  }>({
+    toggleZoom: () => undefined,
+    prepareUpload: () => undefined,
+    insertPath: () => undefined,
+    reconnect: () => undefined,
+  })
+  paneActionsRef.current = {
+    toggleZoom: (slot) => toggleZoom(slot),
+    prepareUpload: (tab, items) => prepareUpload(tab, items),
+    insertPath: (sessionID, path) => insertPathIntoTerminal(sessionID, path),
+    reconnect: (tab) => void startDirectConnect(tab.host, { replaceKey: tab.key }),
+  }
+
+  const handlePaneFocus = useCallback((slot: number) => setFocusedSlot(slot), [])
+  const handlePaneToggleZoom = useCallback(
+    (slot: number) => paneActionsRef.current.toggleZoom(slot),
+    [],
+  )
+  const handlePaneDrop = useCallback((tabKey: string, items: UploadItem[]) => {
+    const tab = tabsRef.current.find((candidate) => candidate.key === tabKey)
+    if (tab) paneActionsRef.current.prepareUpload(tab, items)
+  }, [])
+  const handlePaneInsertPath = useCallback(
+    (sessionID: string, path: string) => paneActionsRef.current.insertPath(sessionID, path),
+    [],
+  )
+  const handlePaneReconnect = useCallback((tabKey: string) => {
+    const tab = tabsRef.current.find((candidate) => candidate.key === tabKey)
+    if (tab) paneActionsRef.current.reconnect(tab)
+  }, [])
 
   function renderSlot(slot: number) {
     const key = slots[slot]
@@ -1117,6 +1159,9 @@ export function Workbench({
     return (
       <TerminalPane
         key={session.info.id}
+        slot={slot}
+        tabKey={tab.key}
+        sessionID={session.info.id}
         controller={session.controller}
         title={tab.host.name}
         protocol={localTab ? 'LOCAL' : 'SSH'}
@@ -1124,12 +1169,13 @@ export function Workbench({
         focused={focused && !editor}
         canZoom={split !== 'single'}
         zoomed={zoomedSlot === slot}
-        onToggleZoom={() => toggleZoom(slot)}
+        allowDrop={!localTab}
+        onToggleZoom={handlePaneToggleZoom}
         searchRequest={focused ? searchRequest : 0}
-        onFocus={() => setFocusedSlot(slot)}
-        onDrop={localTab ? undefined : (items) => prepareUpload(tab, items)}
-        onInsertPath={(path) => insertPathIntoTerminal(session.info.id, path)}
-        onReconnect={() => void startDirectConnect(tab.host, { replaceKey: tab.key })}
+        onFocus={handlePaneFocus}
+        onDrop={handlePaneDrop}
+        onInsertPath={handlePaneInsertPath}
+        onReconnect={handlePaneReconnect}
       />
     )
   }
@@ -1160,15 +1206,6 @@ export function Workbench({
     activeSSH && filesDock === 'left' ? sidebarView : 'hosts'
   const filesPanelActive =
     activeSSH && (filesDock === 'left' ? sidebar && sidebarView === 'files' : filesVisible)
-
-  function chooseSidebarView(view: 'hosts' | 'files') {
-    setSidebarView(view)
-    try {
-      localStorage.setItem(SIDEBAR_VIEW_STORAGE, view)
-    } catch {
-      // Ignore storage errors.
-    }
-  }
 
   function toggleFilesPanel() {
     if (!activeSSH) return
@@ -1271,7 +1308,8 @@ export function Workbench({
     targetTab.session.controller.focus()
   }
 
-  const paletteItems: PaletteItem[] = [
+  const paletteItems: PaletteItem[] = paletteOpen
+    ? [
     ...tabs.map((tab) => ({
       id: `session:${tab.key}`,
       group: '会话' as const,
@@ -1471,62 +1509,7 @@ export function Workbench({
       run: () => setSettings('appearance'),
     },
   ]
-
-  function toggleFilesDock() {
-    const next = filesDock === 'left' ? 'right' : 'left'
-    setFilesDock(next)
-    try {
-      localStorage.setItem(FILES_DOCK_STORAGE, next)
-    } catch {
-      // Ignore storage errors.
-    }
-    if (next === 'right') {
-      setFilesVisible(true)
-      chooseSidebarView('hosts')
-    } else {
-      setFilesVisible(false)
-      setSidebar(true)
-      chooseSidebarView('files')
-    }
-  }
-
-  function startSidebarResize(event: ReactPointerEvent<HTMLDivElement>) {
-    if (event.button !== 0) return
-    event.preventDefault()
-    event.stopPropagation()
-    event.currentTarget.setPointerCapture(event.pointerId)
-    sidebarDragRef.current = { startX: event.clientX, startWidth: sidebarWidthRef.current }
-    setResizingSidebar(true)
-  }
-
-  function moveSidebarResize(event: ReactPointerEvent<HTMLDivElement>) {
-    const drag = sidebarDragRef.current
-    if (!drag) return
-    setSidebarWidth(clampSidebarWidth(drag.startWidth + (event.clientX - drag.startX)))
-  }
-
-  function endSidebarResize(event: ReactPointerEvent<HTMLDivElement>) {
-    if (!sidebarDragRef.current) return
-    sidebarDragRef.current = null
-    setResizingSidebar(false)
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId)
-    }
-    try {
-      localStorage.setItem(SIDEBAR_WIDTH_STORAGE, String(sidebarWidthRef.current))
-    } catch {
-      // Ignore storage errors.
-    }
-  }
-
-  function resetSidebarWidth() {
-    setSidebarWidth(DEFAULT_SIDEBAR_WIDTH)
-    try {
-      localStorage.setItem(SIDEBAR_WIDTH_STORAGE, String(DEFAULT_SIDEBAR_WIDTH))
-    } catch {
-      // Ignore storage errors.
-    }
-  }
+    : []
 
   function insertPathIntoTerminal(terminalID: string, rawPath: string, showToast = false) {
     const formatted = formatInsertedPath(rawPath)
@@ -1622,6 +1605,14 @@ export function Workbench({
           editorDirty.current = false
           setEditor({ terminalID: activeSession.info.id, path })
         }}
+        onPreview={(path) =>
+          setPeekTarget({
+            terminalID: activeSession.info.id,
+            hostName: active.host.name,
+            isLocal: isLocalHost(active.host),
+            path,
+          })
+        }
         onHide={() => (dock === 'left' ? setSidebar(false) : setFilesVisible(false))}
       />
     )
@@ -1642,7 +1633,7 @@ export function Workbench({
                 query={query}
                 onQuery={setQuery}
                 activeHost={active?.host.id}
-                connectedHosts={new Set(tabs.filter((tab) => tab.session).map((tab) => tab.host.id))}
+                connectedHosts={connectedHosts}
                 onConnect={(host) => void startDirectConnect(host)}
                 onEdit={setHostDialog}
                 onCreate={() => setHostDialog('new')}
@@ -1748,6 +1739,7 @@ export function Workbench({
                   type="button"
                   aria-label="取消连接"
                   onClick={() => {
+                    directConnectSeqRef.current++
                     directAttempt.cancel()
                     pendingProjectRef.current = null
                     setQuickConnecting(null)
@@ -1846,15 +1838,10 @@ export function Workbench({
                 <ArrowDownToLine size={15} />
                 {pendingCount > 0 && <i>{pendingCount}</i>}
               </button>
-              <button
-                className={`icon-button tool-badge-btn ${drawer === 'tunnels' ? 'active' : ''}`}
-                title="端口转发隧道"
-                aria-label="显示端口转发隧道"
+              <TunnelBadgeButton
+                active={drawer === 'tunnels'}
                 onClick={() => setDrawer(drawer === 'tunnels' ? null : 'tunnels')}
-              >
-                <Network size={15} />
-                {runningTunnels > 0 && <i>{runningTunnels}</i>}
-              </button>
+              />
               <button
                 className={`icon-button ${commands ? 'active' : ''}`}
                 title="命令片段"
@@ -1919,53 +1906,58 @@ export function Workbench({
                 />
               </div>
               {editor && (
-                <EditorPanel
-                  key={`${editor.terminalID}:${editor.path}`}
-                  source={{ kind: 'remote', ...editor }}
-                  theme={theme}
-                  onClose={clearEditor}
-                  onDirtyChange={setDirty}
-                />
+                <Suspense fallback={null}>
+                  <EditorPanel
+                    key={`${editor.terminalID}:${editor.path}`}
+                    source={{ kind: 'remote', ...editor }}
+                    theme={theme}
+                    onClose={clearEditor}
+                    onDirtyChange={setDirty}
+                  />
+                </Suspense>
               )}
               {filesDock === 'right' && filesVisible && renderFilePanel('right')}
             </div>
           )}
-          {drawer === 'transfers' && (
-            <TransferDrawer
-              transfers={transfers.transfers}
-              onCancel={transfers.cancel}
-              onRetry={transfers.retry}
-              onClear={transfers.clearFinished}
-              onClose={() => setDrawer(null)}
-            />
-          )}
-          {drawer === 'tunnels' && (
-            <TunnelDrawer
-              key={
-                active && activeSession && !isLocalHost(active.host)
-                  ? activeSession.info.id
-                  : 'none'
-              }
-              auth={auth}
-              hosts={allKnownHosts}
-              activeTerminalID={
-                active && activeSession && !isLocalHost(active.host)
-                  ? activeSession.info.id
-                  : undefined
-              }
-              activeHostName={active?.host.name}
-              toggleKeys={currentBindings['tunnels.toggle']}
-              onForwardStarted={rememberForward}
-              onForwardStopped={forgetForward}
-              onClose={() => {
-                setDrawer(null)
-                activeSession?.controller.focus()
-              }}
-            />
-          )}
+          <Suspense fallback={null}>
+            {drawer === 'transfers' && (
+              <TransferDrawer
+                transfers={transfers.transfers}
+                onCancel={transfers.cancel}
+                onRetry={transfers.retry}
+                onClear={transfers.clearFinished}
+                onClose={() => setDrawer(null)}
+              />
+            )}
+            {drawer === 'tunnels' && (
+              <TunnelDrawer
+                key={
+                  active && activeSession && !isLocalHost(active.host)
+                    ? activeSession.info.id
+                    : 'none'
+                }
+                auth={auth}
+                hosts={allKnownHosts}
+                activeTerminalID={
+                  active && activeSession && !isLocalHost(active.host)
+                    ? activeSession.info.id
+                    : undefined
+                }
+                activeHostName={active?.host.name}
+                toggleKeys={currentBindings['tunnels.toggle']}
+                onForwardStarted={rememberForward}
+                onForwardStopped={forgetForward}
+                onClose={() => {
+                  setDrawer(null)
+                  activeSession?.controller.focus()
+                }}
+              />
+            )}
+          </Suspense>
         </main>
       </div>
-      {hostDialog && (
+      <Suspense fallback={null}>
+        {hostDialog && (
         <HostDialog
           auth={auth}
           hosts={hosts}
@@ -1975,6 +1967,10 @@ export function Workbench({
       )}
       {connecting && (
         <ConnectionDialog
+          key={
+            connecting.initialAttempt?.id ??
+            `${connecting.host.id}:${connecting.replaceKey ?? ''}`
+          }
           auth={auth}
           host={connecting.host}
           jumpChain={connectingJumpChain}
@@ -2107,6 +2103,7 @@ export function Workbench({
           onClose={() => setSettings(null)}
         />
       )}
+      </Suspense>
     </div>
   )
 }

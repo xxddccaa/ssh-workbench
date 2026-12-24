@@ -62,34 +62,51 @@ type Options struct {
 	VTScrollback int
 }
 
+type writeRequest struct {
+	data []byte
+	done chan error
+}
+
+type resizeTarget struct {
+	rows int
+	cols int
+}
+
 type Session struct {
-	mu        sync.Mutex
-	info      Info
-	target    connections.Target
-	shell     Shell
-	stream    *Stream
-	screen    *Screen
-	detachTTL time.Duration
-	ctx       context.Context
-	cancel    context.CancelFunc
-	attached  bool
-	timer     *time.Timer
-	expiresAt time.Time
-	closeOnce sync.Once
-	onExpire  func()
+	mu           sync.Mutex
+	info         Info
+	target       connections.Target
+	shell        Shell
+	stream       *Stream
+	screen       *Screen
+	detachTTL    time.Duration
+	ctx          context.Context
+	cancel       context.CancelFunc
+	shellDone    chan struct{}
+	inputCh      chan writeRequest
+	resizeCh     chan struct{}
+	resizeMu     sync.Mutex
+	pendingSize  *resizeTarget
+	attached     bool
+	timer        *time.Timer
+	expiresAt    time.Time
+	closeOnce    sync.Once
+	onExpire     func()
+	onCloseHooks []func()
 }
 
 type Service struct {
-	mu           sync.Mutex
-	connector    Connector
-	maxSessions  int
-	detachTTL    time.Duration
-	vtScrollback int
-	ctx          context.Context
-	cancel       context.CancelFunc
-	sessions     map[string]*Session
-	pending      int
-	closed       bool
+	mu             sync.Mutex
+	connector      Connector
+	maxSessions    int
+	detachTTL      time.Duration
+	vtScrollback   int
+	ctx            context.Context
+	cancel         context.CancelFunc
+	sessions       map[string]*Session
+	onSessionClose []func(sessionID string)
+	pending        int
+	closed         bool
 }
 
 func New(ctx context.Context, connector Connector) *Service {
@@ -125,6 +142,17 @@ func NewWithOptions(ctx context.Context, connector Connector, options Options) *
 	}
 }
 
+// OnSessionClose registers a callback fired whenever a terminal session closes
+// (used by auxiliary services such as SFTP pools to release per-terminal state).
+func (service *Service) OnSessionClose(hook func(sessionID string)) {
+	if hook == nil {
+		return
+	}
+	service.mu.Lock()
+	service.onSessionClose = append(service.onSessionClose, hook)
+	service.mu.Unlock()
+}
+
 func (service *Service) Create(ctx context.Context, target connections.Target, rows, cols int) (*Session, error) {
 	if err := ValidateSize(rows, cols); err != nil {
 		return nil, err
@@ -152,6 +180,9 @@ func (service *Service) Create(ctx context.Context, target connections.Target, r
 	target.Interaction = nil
 	sessionContext, cancel := context.WithCancel(service.ctx)
 	stream := NewStream(BufferLimit)
+	// Sessions start detached until a browser WebSocket attaches, so early
+	// remote output never blocks the PTY if no browser attaches right away.
+	stream.SetAttached(false)
 	screen := NewScreen(rows, cols, service.vtScrollback)
 	session := &Session{
 		info: Info{
@@ -171,6 +202,9 @@ func (service *Service) Create(ctx context.Context, target connections.Target, r
 		detachTTL: service.detachTTL,
 		ctx:       sessionContext,
 		cancel:    cancel,
+		shellDone: make(chan struct{}),
+		inputCh:   make(chan writeRequest, 32),
+		resizeCh:  make(chan struct{}, 1),
 	}
 	session.onExpire = func() { service.expire(session.info.ID) }
 	service.mu.Lock()
@@ -178,6 +212,14 @@ func (service *Service) Create(ctx context.Context, target connections.Target, r
 		service.mu.Unlock()
 		session.Close()
 		return nil, context.Canceled
+	}
+	if len(service.onSessionClose) > 0 {
+		id := session.info.ID
+		session.onCloseHooks = make([]func(), 0, len(service.onSessionClose))
+		for _, hook := range service.onSessionClose {
+			h := hook
+			session.onCloseHooks = append(session.onCloseHooks, func() { h(id) })
+		}
 	}
 	service.sessions[session.info.ID] = session
 	service.mu.Unlock()
@@ -294,22 +336,44 @@ func (session *Session) start() {
 	var readers sync.WaitGroup
 	readers.Add(2)
 	for _, source := range []io.Reader{session.shell.Stdout(), session.shell.Stderr()} {
-		go func() {
+		go func(reader io.Reader) {
 			defer readers.Done()
 			buffer := make([]byte, FrameLimit)
+			var carry [4]byte
+			carryLen := 0
 			for {
-				count, err := source.Read(buffer)
-				if count > 0 {
-					if appendError := session.stream.AppendObserved(session.ctx, buffer[:count], session.screen.Write); appendError != nil {
+				if carryLen > 0 {
+					copy(buffer, carry[:carryLen])
+				}
+				count, err := reader.Read(buffer[carryLen:])
+				total := carryLen + count
+				carryLen = 0
+				if total > 0 {
+					emit := total
+					// Only hold back an incomplete UTF-8 character across a full
+					// read boundary so stdout and stderr cannot split a rune in
+					// half when interleaved.
+					if err == nil && total == len(buffer) {
+						if tail := incompleteUTF8Tail(buffer[:total]); tail > 0 && tail < total {
+							emit = total - tail
+							copy(carry[:], buffer[emit:total])
+							carryLen = tail
+						}
+					}
+					if appendError := session.stream.AppendObserved(session.ctx, buffer[:emit], session.screen.Write); appendError != nil {
 						return
 					}
 				}
 				if err != nil {
+					if carryLen > 0 {
+						_ = session.stream.AppendObserved(session.ctx, carry[:carryLen], session.screen.Write)
+					}
 					return
 				}
 			}
-		}()
+		}(source)
 	}
+	go session.writeLoop()
 	go func() {
 		exit := session.shell.Wait()
 		session.mu.Lock()
@@ -322,9 +386,35 @@ func (session *Session) start() {
 			}
 		}
 		session.mu.Unlock()
+		close(session.shellDone)
 		readers.Wait()
 		session.stream.Close()
 	}()
+}
+
+// writeLoop serializes input writes and coalesced resize requests on a single
+// goroutine per session so a slow remote link never spawns unbounded goroutines
+// or forces Session.Close() on a transient stall.
+func (session *Session) writeLoop() {
+	for {
+		select {
+		case <-session.ctx.Done():
+			return
+		case <-session.shellDone:
+			return
+		case req := <-session.inputCh:
+			_, err := session.shell.Input().Write(req.data)
+			req.done <- err
+		case <-session.resizeCh:
+			session.resizeMu.Lock()
+			target := session.pendingSize
+			session.pendingSize = nil
+			session.resizeMu.Unlock()
+			if target != nil {
+				_ = session.shell.Resize(target.rows, target.cols)
+			}
+		}
+	}
 }
 
 func (session *Session) Info() Info {
@@ -355,12 +445,11 @@ func (session *Session) Attach(offset uint64) error {
 	if session.attached || session.info.Status == "closed" {
 		return fault.New(409, "terminal_attached", "终端已在另一个窗口打开，或已关闭。")
 	}
-	if err := session.stream.Ack(offset); err != nil {
+	if err := session.stream.AttachAt(offset); err != nil {
 		return fault.New(409, "resume_unavailable", "原终端画面已不可恢复，请关闭此会话并重新连接。")
 	}
 	session.attached = true
 	session.info.Attached = true
-	session.stream.SetAttached(true)
 	if session.timer != nil {
 		session.timer.Stop()
 		session.timer = nil
@@ -372,7 +461,8 @@ func (session *Session) Attach(offset uint64) error {
 
 // AttachWithSnapshot attaches a fresh browser viewport to a live or ended
 // session, atomically capturing the backend VT snapshot and exact stream offset
-// so subsequent output resumes with zero gap or duplication.
+// aligned to a clean UTF-8/VT parser boundary so subsequent output resumes with
+// zero gap, duplication, or garbled trailing sequences.
 func (session *Session) AttachWithSnapshot() (Snapshot, error) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
@@ -380,9 +470,18 @@ func (session *Session) AttachWithSnapshot() (Snapshot, error) {
 		return Snapshot{}, fault.New(409, "terminal_attached", "终端已在另一个窗口打开，或已关闭。")
 	}
 	var snapshot Snapshot
-	err := session.stream.ResetToAndAttach(func(offset uint64) {
-		data, rows, cols := session.screen.Snapshot()
-		snapshot = Snapshot{Data: data, Offset: offset, Rows: rows, Cols: cols}
+	err := session.stream.ResetToAndAttachTail(func(streamEnd, availableTail uint64, closed bool) uint64 {
+		data, pendingLen, rows, cols := session.screen.SnapshotForResume(closed, availableTail)
+		if closed || pendingLen > availableTail || pendingLen > streamEnd {
+			pendingLen = 0
+		}
+		snapshot = Snapshot{
+			Data:   data,
+			Offset: streamEnd - pendingLen,
+			Rows:   rows,
+			Cols:   cols,
+		}
+		return pendingLen
 	})
 	if err != nil {
 		return Snapshot{}, fault.New(409, "resume_unavailable", "原终端已关闭，请重新连接。")
@@ -413,10 +512,31 @@ func (session *Session) Write(data []byte) error {
 	if len(data) > FrameLimit {
 		return fault.New(400, "input_too_large", "单次输入超过限制。")
 	}
-	deadline := time.AfterFunc(ioStallTimeout, func() { session.Close() })
-	defer deadline.Stop()
-	_, err := session.shell.Input().Write(data)
-	return err
+	req := writeRequest{
+		data: append([]byte(nil), data...),
+		done: make(chan error, 1),
+	}
+	timer := time.NewTimer(ioStallTimeout)
+	defer timer.Stop()
+	select {
+	case session.inputCh <- req:
+	case <-session.ctx.Done():
+		return io.ErrClosedPipe
+	case <-session.shellDone:
+		return io.ErrClosedPipe
+	case <-timer.C:
+		return fault.New(504, "input_timeout", "远端终端输入响应超时，请稍后重试或重连。")
+	}
+	select {
+	case err := <-req.done:
+		return err
+	case <-session.ctx.Done():
+		return io.ErrClosedPipe
+	case <-session.shellDone:
+		return io.ErrClosedPipe
+	case <-timer.C:
+		return fault.New(504, "input_timeout", "远端终端输入响应超时，请稍后重试或重连。")
+	}
 }
 
 func (session *Session) Resize(rows, cols int) error {
@@ -425,12 +545,21 @@ func (session *Session) Resize(rows, cols int) error {
 	}
 	session.screen.Resize(rows, cols)
 	session.mu.Lock()
+	closed := session.info.Status == "closed"
 	session.info.Rows = rows
 	session.info.Cols = cols
 	session.mu.Unlock()
-	deadline := time.AfterFunc(ioStallTimeout, func() { session.Close() })
-	defer deadline.Stop()
-	return session.shell.Resize(rows, cols)
+	if closed {
+		return io.ErrClosedPipe
+	}
+	session.resizeMu.Lock()
+	session.pendingSize = &resizeTarget{rows: rows, cols: cols}
+	session.resizeMu.Unlock()
+	select {
+	case session.resizeCh <- struct{}{}:
+	default:
+	}
+	return nil
 }
 
 func (session *Session) Close() {
@@ -444,11 +573,16 @@ func (session *Session) Close() {
 		}
 		session.expiresAt = time.Time{}
 		session.info.ExpiresAt = nil
+		hooks := session.onCloseHooks
+		session.onCloseHooks = nil
 		session.mu.Unlock()
 		session.cancel()
 		session.stream.Close()
 		session.screen.Close()
 		session.shell.Close()
+		for _, hook := range hooks {
+			hook()
+		}
 	})
 }
 

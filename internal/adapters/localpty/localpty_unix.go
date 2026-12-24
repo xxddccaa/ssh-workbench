@@ -90,6 +90,15 @@ func OpenCommand(ctx context.Context, name string, args []string, rows, cols int
 		return nil, fault.New(500, "local_pty_failed", "无法启动本地终端："+err.Error())
 	}
 	shell := &unixShell{cmd: cmd, ptmx: ptmx, done: make(chan struct{})}
+	// Reap the child process unconditionally in a dedicated goroutine so an
+	// early cancellation or Close() before Wait() never leaks a zombie process.
+	go func() {
+		waitErr := cmd.Wait()
+		shell.exit = exitOf(waitErr, cmd.ProcessState)
+		close(shell.done)
+		// Allow buffered PTY output to drain before closing master FD if a child kept the slave open.
+		time.AfterFunc(150*time.Millisecond, func() { _ = shell.closeMaster() })
+	}()
 	if err := ctx.Err(); err != nil {
 		_ = shell.Close()
 		return nil, err
@@ -105,6 +114,7 @@ type unixShell struct {
 	cmd       *exec.Cmd
 	ptmx      *os.File
 	done      chan struct{}
+	exit      terminals.Exit
 	closePTY  sync.Once
 	closeOnce sync.Once
 }
@@ -127,12 +137,8 @@ func (shell *unixShell) Resize(rows, cols int) error {
 }
 
 func (shell *unixShell) Wait() terminals.Exit {
-	err := shell.cmd.Wait()
-	state := shell.cmd.ProcessState
-	close(shell.done)
-	// Allow buffered PTY output to drain before closing master FD if a child kept the slave open.
-	time.AfterFunc(150*time.Millisecond, func() { _ = shell.closeMaster() })
-	return exitOf(err, state)
+	<-shell.done
+	return shell.exit
 }
 
 func (shell *unixShell) Close() error {
@@ -154,6 +160,11 @@ func (shell *unixShell) Close() error {
 		select {
 		case <-shell.done:
 		case <-timer.C:
+			select {
+			case <-shell.done:
+				return
+			default:
+			}
 			if shell.cmd.Process != nil {
 				pid := shell.cmd.Process.Pid
 				if syscall.Kill(-pid, syscall.SIGKILL) != nil {

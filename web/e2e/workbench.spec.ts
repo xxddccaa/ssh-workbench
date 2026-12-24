@@ -339,6 +339,43 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
     await expect(htmlModal.locator('.quick-peek-code')).toContainText('<h1>报告预览</h1>')
     await page.keyboard.press('Escape')
     await expect(htmlModal).not.toBeVisible()
+
+    // Preview button in left file tree opens MD/HTML directly in QuickPeekModal,
+    // and EditorPanel provides an inline Preview/Edit toggle for MD and HTML.
+    await page.getByRole('button', { name: '刷新文件列表' }).click()
+    const htmlRow = page.locator('.file-tree-row').filter({ hasText: 'preview-report.html' }).first()
+    await expect(htmlRow).toBeVisible()
+    await htmlRow.hover()
+    await htmlRow.getByRole('button', { name: '预览 preview-report.html' }).click()
+    await expect(htmlModal).toBeVisible()
+    await expect(htmlModal.frameLocator('iframe.quick-peek-html-frame').locator('h1')).toHaveText(
+      '报告预览',
+    )
+    await page.keyboard.press('Escape')
+    await expect(htmlModal).not.toBeVisible()
+
+    await page
+      .locator('.file-tree-row')
+      .filter({ hasText: 'README.md' })
+      .locator('.file-tree-label strong')
+      .click()
+    const mdEditor = page.getByRole('region', { name: '远端文本编辑器' })
+    await expect(mdEditor.locator('.monaco-editor')).toBeVisible()
+    await mdEditor.getByRole('button', { name: '预览', exact: true }).click()
+    await expect(mdEditor.locator('.md-view h1')).toHaveText('SSH Workbench')
+    await mdEditor.getByRole('button', { name: '编辑', exact: true }).click()
+    await expect(mdEditor.locator('.monaco-editor')).toBeVisible()
+    await mdEditor.getByRole('button', { name: '关闭编辑器' }).click()
+
+    await htmlRow.locator('.file-tree-label strong').click()
+    const htmlEditor = page.getByRole('region', { name: '远端文本编辑器' })
+    await expect(htmlEditor.locator('.monaco-editor')).toBeVisible()
+    await htmlEditor.getByRole('button', { name: '预览', exact: true }).click()
+    await expect(htmlEditor.locator('iframe.quick-peek-html-frame')).toHaveAttribute('sandbox', '')
+    await expect(htmlEditor.frameLocator('iframe.quick-peek-html-frame').locator('h1')).toHaveText(
+      '报告预览',
+    )
+    await htmlEditor.getByRole('button', { name: '关闭编辑器' }).click()
   })
 
   await test.step('editor loads only local assets and preserves BOM and CRLF', async () => {

@@ -125,3 +125,95 @@ func TestScreenConcurrentWriteResizeSnapshot(test *testing.T) {
 	}()
 	wg.Wait()
 }
+
+func TestScreenSnapshotResetsCharsetAndCapsDenseTruecolor(test *testing.T) {
+	screen := NewScreen(24, 120, 2000)
+	defer screen.Close()
+
+	// Enter DEC line-drawing charset and emit 1200 dense truecolor CJK lines.
+	screen.Write([]byte("\x1b(0\x0e"))
+	var lineBuf bytes.Buffer
+	for i := 0; i < 1200; i++ {
+		lineBuf.Reset()
+		fmt.Fprintf(&lineBuf, "\x1b(B\x0f#%04d ", i)
+		for col := 0; col < 30; col++ {
+			fmt.Fprintf(&lineBuf, "\x1b[38;2;%d;%d;%dm中", (i+col)%255, (col*7)%255, 200)
+		}
+		lineBuf.WriteString("\x1b[0m\r\n")
+		screen.Write(lineBuf.Bytes())
+	}
+	screen.Write([]byte("FINAL-TAIL-LINE-OK"))
+
+	snapshot, _, _ := screen.Snapshot()
+	text := string(snapshot)
+	if !strings.HasPrefix(text, "\x1b[0m\x1b(B\x0f\x1b[r\x1b[?7h") {
+		test.Fatalf("snapshot missing full charset/margin/autowrap reset prefix: %q", text[:min(len(text), 40)])
+	}
+	if len(snapshot) > MaxSnapshotBytes+16*1024 {
+		test.Fatalf("snapshot exceeded bounded cap: %d bytes", len(snapshot))
+	}
+	if !strings.Contains(text, "FINAL-TAIL-LINE-OK") {
+		test.Fatal("snapshot lost latest visible content")
+	}
+	if strings.Contains(text, "\x1b]52;") {
+		test.Fatal("snapshot leaked OSC 52")
+	}
+}
+
+func TestScreenSplitSafeBoundaryUTF8AndCSI(test *testing.T) {
+	// Split a multi-byte UTF-8 sequence and a CSI SGR sequence mid-way.
+	cases := []struct {
+		name   string
+		first  []byte
+		second []byte
+		expect string
+	}{
+		{
+			name:   "3-byte CJK split after 2 bytes",
+			first:  []byte("前文" + string([]byte{0xe4, 0xb8})),
+			second: []byte{0xad, 'O', 'K'},
+			expect: "前文中OK",
+		},
+		{
+			name:   "4-byte emoji split after 1 byte",
+			first:  append([]byte("hi "), 0xf0),
+			second: []byte{0x9f, 0x98, 0x80, '!'},
+			expect: "hi 😀!",
+		},
+		{
+			name:   "CSI truecolor split mid-parameters",
+			first:  []byte("A\x1b[38;2;255;"),
+			second: []byte("128;64mB\x1b[0m"),
+			expect: "AB",
+		},
+	}
+	for _, tc := range cases {
+		test.Run(tc.name, func(test *testing.T) {
+			screen := NewScreen(10, 40, 20)
+			defer screen.Close()
+			screen.Write(tc.first)
+			snap, pendingLen, _, _ := screen.SnapshotForResume(false, maxPendingSeqBytes)
+			if pendingLen == 0 {
+				test.Fatalf("expected non-zero pendingLen for incomplete tail")
+			}
+			// Replay snapshot + the pending tail + second half into a fresh screen.
+			replayed := NewScreen(10, 40, 20)
+			defer replayed.Close()
+			replayed.Write(snap)
+			tailStart := len(tc.first) - int(pendingLen)
+			replayed.Write(tc.first[tailStart:])
+			replayed.Write(tc.second)
+
+			rendered := replayed.emulator.String()
+			if strings.Contains(rendered, "\ufffd") {
+				test.Fatalf("garbled replacement character after mid-sequence resume: %q", rendered)
+			}
+			if strings.Contains(rendered, "128;64m") {
+				test.Fatalf("raw CSI tail leaked into visible screen: %q", rendered)
+			}
+			if !strings.Contains(rendered, tc.expect) {
+				test.Fatalf("expected %q in replayed screen, got %q", tc.expect, rendered)
+			}
+		})
+	}
+}

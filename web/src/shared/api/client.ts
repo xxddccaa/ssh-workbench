@@ -136,7 +136,8 @@ export const api = {
     )
   },
   deleteHost: (hostID: string) => request<void>(`/hosts/${encoded(hostID)}`, { method: 'DELETE' }),
-  startAttempt: (input: AttemptRequest) => request<Attempt>('/attempts', json('POST', input)),
+  startAttempt: (input: AttemptRequest, signal?: AbortSignal) =>
+    request<Attempt>('/attempts', { ...json('POST', input), signal }),
   waitAttempt: (attemptID: string, after: number, signal?: AbortSignal) =>
     request<Attempt>(`/attempts/${encoded(attemptID)}?after=${after}`, { signal }),
   answerAttempt: (attemptID: string, promptId: string, accept: boolean, responses?: string[]) =>

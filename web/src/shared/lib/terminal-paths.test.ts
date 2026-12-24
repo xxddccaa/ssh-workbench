@@ -127,6 +127,13 @@ describe('terminal path extraction', () => {
     expect(links[0].range.end).toEqual({ x: 20, y: 1 })
   })
 
+  it('skips excessively long lines to avoid hover stalls on dense log blobs', () => {
+    const huge = `${'x'.repeat(4200)} /etc/hosts`
+    expect(extractPathMatches(huge)).toEqual([])
+    const lines = [makeLine(huge)]
+    expect(detectBufferLinks((i) => lines[i], lines.length, 1)).toEqual([])
+  })
+
   it('parses file:// OSC 8 URIs safely', () => {
     expect(parseFileOsc8('file:///tmp/a%20b/test.md')).toEqual({
       path: '/tmp/a b/test.md',

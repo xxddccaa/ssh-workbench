@@ -5,6 +5,7 @@ import (
 	"mime"
 	"net/http"
 	"path"
+	"strconv"
 	"time"
 
 	"sshworkbench/internal/fault"
@@ -161,13 +162,23 @@ type attachment struct {
 	response    http.ResponseWriter
 	filename    string
 	contentType string
+	size        int64
+	hasSize     bool
 	started     bool
+}
+
+func (writer *attachment) SetSize(size int64) {
+	writer.size = size
+	writer.hasSize = true
 }
 
 func (writer *attachment) Write(data []byte) (int, error) {
 	if !writer.started {
 		writer.response.Header().Set("Content-Type", writer.contentType)
 		writer.response.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": writer.filename}))
+		if writer.hasSize && writer.size >= 0 {
+			writer.response.Header().Set("Content-Length", strconv.FormatInt(writer.size, 10))
+		}
 		writer.started = true
 	}
 	return writer.response.Write(data)
