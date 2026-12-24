@@ -6,6 +6,7 @@ import (
 	"net"
 	"strconv"
 	"testing"
+	"time"
 
 	"sshworkbench/internal/connections"
 	"sshworkbench/internal/fault"
@@ -184,17 +185,34 @@ func TestSessionForwardsAutoFallbackAndRelay(test *testing.T) {
 	if len(discovered.Ports) != 1 || discovered.Ports[0].ForwardID != started.ID || discovered.Ports[0].LocalPort != started.ListenPort {
 		test.Fatalf("expected forward merged into discovery: %+v", discovered)
 	}
-	// Closing the shared SSH transport stops the session forward automatically.
-	close(done)
 	if len(sf.ListOwner("other")) != 0 {
 		test.Fatal("expected other owner to see zero forwards")
 	}
 	if got := sf.ListOwner("owner"); len(got) != 1 || got[0].ID != started.ID {
 		test.Fatalf("expected owner to list active forward, got %+v", got)
 	}
-	_ = sf.Stop("owner", "t1", started.ID)
+	if err := sf.Stop("owner", "t1", started.ID); err != nil {
+		test.Fatalf("stop active forward: %v", err)
+	}
 	if got := sf.ListOwner("owner"); len(got) != 0 {
 		test.Fatalf("expected zero forwards after stop, got %+v", got)
+	}
+
+	// Closing the shared SSH transport stops an active session forward automatically.
+	restarted, err := sf.Start(context.Background(), "owner", "t1", echoPort, 0)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if got := sf.ListOwner("owner"); len(got) != 1 || got[0].ID != restarted.ID {
+		test.Fatalf("expected restarted forward in owner list, got %+v", got)
+	}
+	close(done)
+	deadline := time.Now().Add(2 * time.Second)
+	for len(sf.ListOwner("owner")) != 0 {
+		if time.Now().After(deadline) {
+			test.Fatalf("expected forward to stop automatically when transport closes, got %+v", sf.ListOwner("owner"))
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
