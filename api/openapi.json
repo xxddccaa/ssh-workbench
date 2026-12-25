@@ -1671,6 +1671,54 @@
           }
         ]
       }
+    },
+    "/api/v1/known-keys": {
+      "get": {
+        "operationId": "listKnownKeys",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/KnownKey"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteKnownKey",
+        "responses": {
+          "204": {
+            "description": "Success; no response body"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "parameters": [
+          {
+            "name": "address",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "$ref": "#/components/parameters/CSRF"
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -3600,6 +3648,31 @@
           "version",
           "lineEnding",
           "bom"
+        ]
+      },
+      "KnownKey": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "algorithm": {
+            "type": "string"
+          },
+          "fingerprint": {
+            "type": "string"
+          },
+          "trustedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "address",
+          "algorithm",
+          "fingerprint",
+          "trustedAt"
         ]
       }
     },

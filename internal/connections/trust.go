@@ -3,6 +3,8 @@ package connections
 import (
 	"bytes"
 	"context"
+	"errors"
+	"strings"
 	"time"
 
 	"sshworkbench/internal/fault"
@@ -88,6 +90,8 @@ type KnownKey struct {
 type TrustRepository interface {
 	GetKnownKey(context.Context, string) (*KnownKey, error)
 	AddKnownKey(context.Context, KnownKey) error
+	ListKnownKeys(context.Context) ([]KnownKey, error)
+	DeleteKnownKey(context.Context, string) error
 }
 
 type Verifier struct {
@@ -123,6 +127,36 @@ func (verifier *Verifier) Check(ctx context.Context, key KnownKey) (bool, error)
 		return true, nil
 	}
 	return false, &fault.Error{Status: 409, Code: "host_key_changed", Message: "主机密钥与已保存记录不同，已阻止连接。请先通过可信渠道核对服务器身份。", Details: map[string]string{"address": key.Address, "fingerprint": key.Fingerprint, "previousFingerprint": known.Fingerprint}}
+}
+
+func trustStoreError(err error, message string) error {
+	var problem *fault.Error
+	if errors.As(err, &problem) {
+		return problem
+	}
+	return fault.New(503, "trust_store_unavailable", message)
+}
+
+func (verifier *Verifier) ListKnownKeys(ctx context.Context) ([]KnownKey, error) {
+	keys, err := verifier.repository.ListKnownKeys(ctx)
+	if err != nil {
+		return nil, trustStoreError(err, "无法读取主机信任记录。")
+	}
+	if keys == nil {
+		return []KnownKey{}, nil
+	}
+	return keys, nil
+}
+
+func (verifier *Verifier) DeleteKnownKey(ctx context.Context, address string) error {
+	address = strings.TrimSpace(address)
+	if address == "" {
+		return fault.New(400, "invalid_address", "主机地址不能为空。")
+	}
+	if err := verifier.repository.DeleteKnownKey(ctx, address); err != nil {
+		return trustStoreError(err, "无法删除主机信任记录。")
+	}
+	return nil
 }
 
 func (verifier *Verifier) Accept(ctx context.Context, key KnownKey) error {

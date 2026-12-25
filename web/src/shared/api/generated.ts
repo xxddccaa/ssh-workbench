@@ -231,6 +231,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/known-keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["listKnownKeys"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteKnownKey"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/local-documents/{documentID}": {
         parameters: {
             query?: never;
@@ -879,6 +895,12 @@ export interface components {
         ImportSource: {
             content?: string;
             source: "local" | "text";
+        };
+        KnownKey: {
+            address: string;
+            algorithm: string;
+            fingerprint: string;
+            trustedAt: string;
         };
         LaunchResult: {
             terminal?: components["schemas"]["TerminalInfo"];
@@ -1543,6 +1565,48 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ImportPreview"];
                 };
+            };
+            default: components["responses"]["Failure"];
+        };
+    };
+    listKnownKeys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KnownKey"][];
+                };
+            };
+            default: components["responses"]["Failure"];
+        };
+    };
+    deleteKnownKey: {
+        parameters: {
+            query: {
+                address: string;
+            };
+            header: {
+                "X-CSRF-Token": components["parameters"]["CSRF"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             default: components["responses"]["Failure"];
         };

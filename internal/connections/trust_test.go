@@ -3,6 +3,7 @@ package connections
 import (
 	"context"
 	"errors"
+	"sort"
 	"testing"
 	"time"
 
@@ -11,15 +12,56 @@ import (
 )
 
 type memoryTrust struct {
-	key *KnownKey
-	err error
+	keys map[string]KnownKey
+	err  error
 }
 
-func (store *memoryTrust) GetKnownKey(context.Context, string) (*KnownKey, error) {
-	return store.key, store.err
+func (store *memoryTrust) GetKnownKey(_ context.Context, address string) (*KnownKey, error) {
+	if store.err != nil {
+		return nil, store.err
+	}
+	if store.keys == nil {
+		return nil, nil
+	}
+	key, ok := store.keys[address]
+	if !ok {
+		return nil, nil
+	}
+	copyKey := key
+	return &copyKey, nil
 }
 func (store *memoryTrust) AddKnownKey(_ context.Context, key KnownKey) error {
-	store.key = &key
+	if store.err != nil {
+		return store.err
+	}
+	if store.keys == nil {
+		store.keys = make(map[string]KnownKey)
+	}
+	store.keys[key.Address] = key
+	return nil
+}
+func (store *memoryTrust) ListKnownKeys(context.Context) ([]KnownKey, error) {
+	if store.err != nil {
+		return nil, store.err
+	}
+	if len(store.keys) == 0 {
+		return nil, nil
+	}
+	out := make([]KnownKey, 0, len(store.keys))
+	for _, key := range store.keys {
+		out = append(out, key)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Address < out[j].Address })
+	return out, nil
+}
+func (store *memoryTrust) DeleteKnownKey(_ context.Context, address string) error {
+	if store.err != nil {
+		return store.err
+	}
+	if _, ok := store.keys[address]; !ok {
+		return fault.New(404, "known_key_not_found", "主机信任记录不存在。")
+	}
+	delete(store.keys, address)
 	return nil
 }
 
@@ -30,7 +72,7 @@ func TestTrustRequiresAcceptanceAndBlocksChangedKeys(test *testing.T) {
 	if trusted, err := verifier.Check(context.Background(), key); trusted || err != nil {
 		test.Fatal("unknown key treated as trusted", err)
 	}
-	if store.key != nil {
+	if len(store.keys) != 0 {
 		test.Fatal("check recorded trust")
 	}
 	if err := verifier.Accept(context.Background(), key); err != nil {
@@ -46,6 +88,61 @@ func TestTrustRequiresAcceptanceAndBlocksChangedKeys(test *testing.T) {
 	store.err = errors.New("unreadable store")
 	if _, err := verifier.Check(context.Background(), key); fault.As(err).Code != "trust_store_unavailable" {
 		test.Fatal("trust store did not fail closed", err)
+	}
+}
+
+func TestKnownKeyListDeleteAndErrorWrapping(test *testing.T) {
+	ctx := context.Background()
+	store := &memoryTrust{}
+	verifier := NewVerifier(store)
+
+	empty, err := verifier.ListKnownKeys(ctx)
+	if err != nil || empty == nil || len(empty) != 0 {
+		test.Fatalf("expected non-nil empty slice, got %#v %v", empty, err)
+	}
+
+	first := KnownKey{Address: "b.example:22", Algorithm: "ssh-ed25519", Fingerprint: "SHA256:b", PublicKey: []byte{2}}
+	second := KnownKey{Address: "a.example:22", Algorithm: "ssh-ed25519", Fingerprint: "SHA256:a", PublicKey: []byte{1}}
+	if err := verifier.Accept(ctx, first); err != nil {
+		test.Fatal(err)
+	}
+	if err := verifier.Accept(ctx, second); err != nil {
+		test.Fatal(err)
+	}
+	listed, err := verifier.ListKnownKeys(ctx)
+	if err != nil || len(listed) != 2 || listed[0].Address != "a.example:22" || listed[1].Address != "b.example:22" {
+		test.Fatalf("unexpected listed known keys: %+v %v", listed, err)
+	}
+
+	for _, blank := range []string{"", "   ", "\t\n"} {
+		problem := fault.As(verifier.DeleteKnownKey(ctx, blank))
+		if problem.Status != 400 || problem.Code != "invalid_address" {
+			test.Fatalf("blank address %q expected 400 invalid_address, got %+v", blank, problem)
+		}
+	}
+
+	missing := fault.As(verifier.DeleteKnownKey(ctx, "missing:22"))
+	if missing.Status != 404 || missing.Code != "known_key_not_found" {
+		test.Fatalf("missing address expected 404 known_key_not_found, got %+v", missing)
+	}
+
+	if err := verifier.DeleteKnownKey(ctx, " b.example:22 "); err != nil {
+		test.Fatal(err)
+	}
+	replacement := KnownKey{Address: "b.example:22", Algorithm: "ssh-ed25519", Fingerprint: "SHA256:b2", PublicKey: []byte{9}}
+	if trusted, err := verifier.Check(ctx, replacement); trusted || err != nil {
+		test.Fatalf("deleted host key should require fresh trust, got trusted=%v err=%v", trusted, err)
+	}
+	if err := verifier.Accept(ctx, replacement); err != nil {
+		test.Fatal(err)
+	}
+
+	store.err = errors.New("disk offline")
+	if _, err := verifier.ListKnownKeys(ctx); fault.As(err).Status != 503 || fault.As(err).Code != "trust_store_unavailable" {
+		test.Fatalf("list store error not wrapped as 503 trust_store_unavailable: %v", err)
+	}
+	if err := verifier.DeleteKnownKey(ctx, "a.example:22"); fault.As(err).Status != 503 || fault.As(err).Code != "trust_store_unavailable" {
+		test.Fatalf("delete store error not wrapped as 503 trust_store_unavailable: %v", err)
 	}
 }
 

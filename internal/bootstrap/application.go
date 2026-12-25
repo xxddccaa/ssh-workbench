@@ -310,17 +310,18 @@ func Compose(ctx context.Context, store *sqlite.Store, options Options) (httpapi
 	terminalService.OnSessionClose(fileService.EvictTerminal)
 	services := httpapi.Services{
 		Hosts:           hostService,
+		Trust:           verifier,
 		Terminals:       terminalService,
 		Files:           fileService,
-		Attempts:    attempts,
-		Launch:      launch.New(hostService, credentialService, attempts, terminalService, tunnelService, sshConfigResolver, localTerminal),
-		Vault:       secrets,
-		Credentials: credentialService,
+		Attempts:        attempts,
+		Launch:          launch.New(hostService, credentialService, attempts, terminalService, tunnelService, sshConfigResolver, localTerminal),
+		Vault:           secrets,
+		Credentials:     credentialService,
 		Tunnels:         tunnelService,
 		SessionForwards: sessionForwards,
 		Snippets:        snippets.New(store),
-		Workspaces:  workspaces.New(store),
-		Imports:     importService,
+		Workspaces:      workspaces.New(store),
+		Imports:         importService,
 	}
 	if localFiles {
 		services.Documents = localdocs.New()

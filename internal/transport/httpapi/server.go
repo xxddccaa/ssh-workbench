@@ -44,20 +44,21 @@ type Config struct {
 
 // Services are the business modules the HTTP layer delegates to.
 type Services struct {
-	Auth        *auth.Service
-	Hosts       *hosts.Service
-	Terminals   *terminals.Service
-	Files       *files.Service
-	Attempts    *connections.Attempts
-	Launch      *launch.Service
-	Vault       *vault.Vault
-	Credentials *credentials.Service
+	Auth            *auth.Service
+	Hosts           *hosts.Service
+	Trust           *connections.Verifier
+	Terminals       *terminals.Service
+	Files           *files.Service
+	Attempts        *connections.Attempts
+	Launch          *launch.Service
+	Vault           *vault.Vault
+	Credentials     *credentials.Service
 	Tunnels         *tunnels.Service
 	SessionForwards *tunnels.SessionForwards
 	Snippets        *snippets.Service
-	Workspaces  *workspaces.Service
-	Imports     *imports.Service
-	Documents   *localdocs.Service
+	Workspaces      *workspaces.Service
+	Imports         *imports.Service
+	Documents       *localdocs.Service
 }
 
 type Server struct {
@@ -101,6 +102,8 @@ func New(config Config, services Services, assets fs.FS) (http.Handler, error) {
 	protected("POST /api/v1/hosts", server.saveHost)
 	protected("PUT /api/v1/hosts/{hostID}", server.saveHost)
 	protected("DELETE /api/v1/hosts/{hostID}", server.deleteHost)
+	protected("GET /api/v1/known-keys", server.listKnownKeys)
+	protected("DELETE /api/v1/known-keys", server.deleteKnownKey)
 	protected("POST /api/v1/attempts", server.startAttempt)
 	protected("GET /api/v1/attempts/{attemptID}", server.waitAttempt)
 	protected("POST /api/v1/attempts/{attemptID}/answer", server.answerAttempt)

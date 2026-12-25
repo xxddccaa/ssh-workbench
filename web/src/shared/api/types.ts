@@ -3,6 +3,7 @@ import type { components } from './generated'
 type Schemas = components['schemas']
 export type HostProfile = Schemas['HostProfile']
 export type HostInput = Schemas['HostInput']
+export type KnownKey = Schemas['KnownKey']
 export type Credentials = Schemas['Credentials']
 export type AuthState = Schemas['AuthState']
 export type TerminalInfo = Schemas['TerminalInfo']

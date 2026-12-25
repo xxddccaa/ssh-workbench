@@ -18,6 +18,7 @@ import {
 import type { AuthState, Preferences } from '../../shared/api/types'
 import { Modal } from '../../shared/ui/modal'
 import { KeybindingsSection } from './keybindings-section'
+import { KnownKeysSection } from './known-keys-section'
 import { clampInteger, fontSizeRange, parseInRange, scrollbackRange } from './preferences'
 import { SettingsHeading } from './settings-heading'
 import { ShellSection } from './shell-section'
@@ -352,6 +353,7 @@ function SecuritySection({
             ? '远程模式已禁用本机终端，防止通过浏览器直接执行服务端本机 Shell。'
             : '当前运行环境或操作系统暂不支持内置本地终端。'}
       </Capability>
+      <KnownKeysSection />
       {authRequired && (
         <div className="info-box">
           <Info size={19} />
