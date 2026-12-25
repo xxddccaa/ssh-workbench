@@ -70,8 +70,21 @@ export const GIT_STATUS_META: Readonly<Record<GitFileStatus, GitStatusMeta>> = {
   },
 }
 
+function isGitFileStatus(value: unknown): value is GitFileStatus {
+  return typeof value === 'string' && Object.hasOwn(GIT_STATUS_META, value)
+}
+
+function readGitStatus(
+  map: Readonly<Record<string, GitFileStatus>> | null | undefined,
+  key: string,
+): GitFileStatus | undefined {
+  if (map == null || !Object.hasOwn(map, key)) return undefined
+  const value = map[key]
+  return isGitFileStatus(value) ? value : undefined
+}
+
 export function gitStatusPriority(status?: GitFileStatus | null): number {
-  return status ? GIT_STATUS_PRIORITY[status] : 0
+  return status && Object.hasOwn(GIT_STATUS_PRIORITY, status) ? GIT_STATUS_PRIORITY[status] : 0
 }
 
 export function higherGitStatus(
@@ -83,12 +96,12 @@ export function higherGitStatus(
   return gitStatusPriority(candidate) > gitStatusPriority(current) ? candidate : current
 }
 
-export function getGitStatusMeta(status: GitFileStatus): GitStatusMeta {
-  return GIT_STATUS_META[status]
+export function getGitStatusMeta(status: GitFileStatus): GitStatusMeta | undefined {
+  return isGitFileStatus(status) ? GIT_STATUS_META[status] : undefined
 }
 
 export function normalizeGitPath(raw: string): string {
-  const unified = raw.trim().replace(/\\/g, '/').replace(/\/+/g, '/')
+  const unified = raw.replace(/\\/g, '/').replace(/\/+/g, '/')
   if (unified === '/') return '/'
   return unified.replace(/\/+$/, '')
 }
@@ -126,14 +139,21 @@ export function bubbleDirectoryStatuses(
 ): Record<string, GitFileStatus> {
   const directories: Record<string, GitFileStatus> = {}
   for (const [rawPath, status] of Object.entries(entries)) {
-    if (status === 'ignored') continue
+    if (!isGitFileStatus(status) || status === 'ignored') continue
     const normalized = normalizeGitPath(rawPath).replace(/^\.\//, '')
     if (!normalized) continue
     let slash = normalized.lastIndexOf('/')
     while (slash > 0) {
       const dir = normalized.slice(0, slash)
-      const winner = higherGitStatus(directories[dir], status)
-      if (winner) directories[dir] = winner
+      const winner = higherGitStatus(readGitStatus(directories, dir), status)
+      if (winner) {
+        Object.defineProperty(directories, dir, {
+          value: winner,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        })
+      }
       slash = dir.lastIndexOf('/')
     }
   }
@@ -147,7 +167,7 @@ function hasIgnoredAncestor(
   let slash = relPath.lastIndexOf('/')
   while (slash > 0) {
     const parent = relPath.slice(0, slash)
-    if (entries[parent] === 'ignored') return true
+    if (readGitStatus(entries, parent) === 'ignored') return true
     slash = parent.lastIndexOf('/')
   }
   return false
@@ -158,14 +178,14 @@ function directoryBubbleStatus(
   gitStatus: GitStatusResponse,
 ): GitFileStatus | undefined {
   if (gitStatus.directories != null) {
-    const direct = gitStatus.directories[relPath]
+    const direct = readGitStatus(gitStatus.directories, relPath)
     return direct && direct !== 'ignored' ? direct : undefined
   }
   // Fallback scan only when a caller omits precomputed directories.
   const prefix = relPath ? `${relPath}/` : ''
   let best: GitFileStatus | undefined
   for (const [key, status] of Object.entries(gitStatus.entries)) {
-    if (status === 'ignored') continue
+    if (!isGitFileStatus(status) || status === 'ignored') continue
     if (prefix ? key.startsWith(prefix) : true) {
       best = higherGitStatus(best, status)
     }
@@ -182,7 +202,7 @@ export function resolveEntryGitDecoration(
   if (relPath === null || relPath === '') return null
 
   const isDir = entry.directory && !entry.symlink
-  const directStatus = gitStatus.entries[relPath]
+  const directStatus = readGitStatus(gitStatus.entries, relPath)
 
   if (isDir) {
     const bubbled = directoryBubbleStatus(relPath, gitStatus)

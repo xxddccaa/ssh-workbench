@@ -24,6 +24,7 @@ export interface DownloadRequest {
   path: string
   kind: DownloadKind
   name?: string
+  size?: number
 }
 
 export interface DownloadProgressUpdate {
@@ -33,11 +34,30 @@ export interface DownloadProgressUpdate {
   percent: number | null
 }
 
+export interface SaveFileWritableStreamLike {
+  write: (chunk: Uint8Array<ArrayBuffer>) => Promise<void>
+  close: () => Promise<void>
+  abort?: (reason?: unknown) => Promise<void>
+}
+
+export interface SaveFileHandleLike {
+  createWritable: () => Promise<SaveFileWritableStreamLike>
+}
+
+export type ShowSaveFilePickerFn = (options?: {
+  suggestedName?: string
+}) => Promise<SaveFileHandleLike>
+
 export interface DownloadExecutorDeps {
   fetchImpl?: typeof fetch
   createObjectURL?: (blob: Blob) => string
   revokeObjectURL?: (url: string) => void
   saveObjectURL?: (url: string, filename: string) => void
+  saveDirectURL?: (url: string, filename: string) => void
+  showSaveFilePicker?: ShowSaveFilePickerFn
+  revokeDelayMs?: number
+  scheduleRevoke?: (fn: () => void, delayMs: number) => () => void
+  streamThresholdBytes?: number
   now?: () => number
   throttleMs?: number
   onUnauthenticated?: () => void
@@ -47,6 +67,7 @@ export interface ExecuteDownloadParams {
   url: string
   fallbackName: string
   contentType?: string
+  expectedSize?: number
   signal: AbortSignal
   onProgress?: (update: DownloadProgressUpdate) => void
 }
@@ -72,6 +93,7 @@ export interface DownloadManager {
   cancel: (id: string) => void
   cancelAll: () => void
   clearFinished: () => void
+  revokePending: () => void
   dispose: () => void
   getTasks: () => DownloadTask[]
   pending: (terminalID?: string) => boolean
@@ -80,6 +102,8 @@ export interface DownloadManager {
 }
 
 const DEFAULT_THROTTLE_MS = 120
+export const DEFAULT_REVOKE_DELAY_MS = 60_000
+export const DEFAULT_STREAM_THRESHOLD_BYTES = 256 * 1024 * 1024
 
 function sanitizeFilename(value: string): string | null {
   const trimmed = value.trim()
@@ -199,6 +223,35 @@ function triggerBrowserDownload(objectURL: string, filename: string) {
   anchor.remove()
 }
 
+function defaultScheduleRevoke(fn: () => void, delayMs: number): () => void {
+  const timer = setTimeout(fn, delayMs)
+  return () => clearTimeout(timer)
+}
+
+function getDefaultShowSaveFilePicker(): ShowSaveFilePickerFn | undefined {
+  if (typeof window === 'undefined') return undefined
+  const candidate = (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker
+  if (typeof candidate !== 'function') return undefined
+  return (options) => (candidate as ShowSaveFilePickerFn).call(window, options)
+}
+
+async function discardWritable(writable: SaveFileWritableStreamLike): Promise<void> {
+  try {
+    if (typeof writable.abort === 'function') {
+      await writable.abort()
+    } else {
+      await writable.close()
+    }
+  } catch {
+    // Ignore cleanup failures after abort or write errors.
+  }
+}
+
+function normalizeExpectedSize(value: number | undefined): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null
+  return value
+}
+
 function defaultOnUnauthenticated() {
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new Event('workbench:unauthenticated'))
@@ -215,14 +268,48 @@ export async function executeDownload(
   params: ExecuteDownloadParams,
   deps: DownloadExecutorDeps = {},
 ): Promise<ExecuteDownloadResult> {
-  const { url, fallbackName, contentType, signal, onProgress } = params
+  const { url, fallbackName, contentType, expectedSize, signal, onProgress } = params
   const fetchImpl = deps.fetchImpl ?? fetch
   const createObjectURL = deps.createObjectURL ?? ((blob: Blob) => URL.createObjectURL(blob))
   const revokeObjectURL = deps.revokeObjectURL ?? ((objectURL: string) => URL.revokeObjectURL(objectURL))
   const saveObjectURL = deps.saveObjectURL ?? triggerBrowserDownload
+  const saveDirectURL = deps.saveDirectURL ?? triggerBrowserDownload
+  const showSaveFilePicker = deps.showSaveFilePicker ?? getDefaultShowSaveFilePicker()
+  const revokeDelayMs = deps.revokeDelayMs ?? DEFAULT_REVOKE_DELAY_MS
+  const scheduleRevoke = deps.scheduleRevoke ?? defaultScheduleRevoke
+  const streamThresholdBytes = deps.streamThresholdBytes ?? DEFAULT_STREAM_THRESHOLD_BYTES
   const now = deps.now ?? (() => Date.now())
   const throttleMs = deps.throttleMs ?? DEFAULT_THROTTLE_MS
   const onUnauthenticated = deps.onUnauthenticated ?? defaultOnUnauthenticated
+
+  const fallbackToDirectDownload = async (
+    body: ReadableStream<Uint8Array> | null,
+    targetName: string,
+    targetTotalBytes: number | null,
+  ): Promise<ExecuteDownloadResult> => {
+    if (body) {
+      await body.cancel().catch(() => undefined)
+    }
+    try {
+      saveDirectURL(url, targetName)
+    } catch (error) {
+      return {
+        status: 'error',
+        name: targetName,
+        loadedBytes: 0,
+        totalBytes: targetTotalBytes,
+        percent: null,
+        error: messageOf(error),
+      }
+    }
+    return {
+      status: 'done',
+      name: targetName,
+      loadedBytes: 0,
+      totalBytes: targetTotalBytes,
+      percent: null,
+    }
+  }
 
   if (signal.aborted) {
     return {
@@ -232,6 +319,17 @@ export async function executeDownload(
       totalBytes: null,
       percent: null,
     }
+  }
+
+  const knownExpectedSize = normalizeExpectedSize(expectedSize)
+  if (knownExpectedSize !== null && knownExpectedSize > streamThresholdBytes && !showSaveFilePicker) {
+    onProgress?.({
+      name: fallbackName,
+      loadedBytes: 0,
+      totalBytes: knownExpectedSize,
+      percent: null,
+    })
+    return fallbackToDirectDownload(null, fallbackName, knownExpectedSize)
   }
 
   let response: Response
@@ -308,15 +406,152 @@ export async function executeDownload(
   const filename =
     parseContentDispositionFilename(response.headers.get('Content-Disposition')) ?? fallbackName
   const totalBytes = parseContentLength(response.headers.get('Content-Length'))
+  const effectiveTotalBytes = totalBytes ?? knownExpectedSize
   const mimeType = response.headers.get('Content-Type') || contentType || 'application/octet-stream'
 
   let loadedBytes = 0
   onProgress?.({
     name: filename,
     loadedBytes: 0,
-    totalBytes,
-    percent: computeDownloadPercent(0, totalBytes),
+    totalBytes: effectiveTotalBytes,
+    percent: computeDownloadPercent(0, effectiveTotalBytes),
   })
+
+  const exceedsStreamThreshold =
+    (knownExpectedSize !== null && knownExpectedSize > streamThresholdBytes) ||
+    (totalBytes !== null && totalBytes > streamThresholdBytes)
+
+  if (exceedsStreamThreshold) {
+    if (showSaveFilePicker && response.body) {
+      let writable: SaveFileWritableStreamLike | null = null
+      try {
+        const fileHandle = await showSaveFilePicker({ suggestedName: filename })
+        if (signal.aborted) {
+          await response.body.cancel().catch(() => undefined)
+          return {
+            status: 'cancelled',
+            name: filename,
+            loadedBytes: 0,
+            totalBytes: effectiveTotalBytes,
+            percent: computeDownloadPercent(0, effectiveTotalBytes),
+          }
+        }
+        writable = await fileHandle.createWritable()
+        if (signal.aborted) {
+          await discardWritable(writable)
+          await response.body.cancel().catch(() => undefined)
+          return {
+            status: 'cancelled',
+            name: filename,
+            loadedBytes: 0,
+            totalBytes: effectiveTotalBytes,
+            percent: computeDownloadPercent(0, effectiveTotalBytes),
+          }
+        }
+      } catch (error) {
+        if (writable) await discardWritable(writable)
+        if (isAbortError(error, signal)) {
+          await response.body.cancel().catch(() => undefined)
+          return {
+            status: 'cancelled',
+            name: filename,
+            loadedBytes: 0,
+            totalBytes: effectiveTotalBytes,
+            percent: computeDownloadPercent(0, effectiveTotalBytes),
+          }
+        }
+        return fallbackToDirectDownload(response.body, filename, effectiveTotalBytes)
+      }
+
+      const reader = response.body.getReader()
+      let lastPublish = 0
+      const abortReader = () => {
+        void reader.cancel().catch(() => undefined)
+      }
+      signal.addEventListener('abort', abortReader, { once: true })
+      let finished = false
+      try {
+        while (true) {
+          if (signal.aborted) {
+            await reader.cancel().catch(() => undefined)
+            await discardWritable(writable)
+            return {
+              status: 'cancelled',
+              name: filename,
+              loadedBytes,
+              totalBytes: effectiveTotalBytes,
+              percent: computeDownloadPercent(loadedBytes, effectiveTotalBytes),
+            }
+          }
+          const { done, value } = await reader.read()
+          if (done) break
+          if (value && value.byteLength > 0) {
+            await writable.write(new Uint8Array(value))
+            loadedBytes += value.byteLength
+            const percent = computeDownloadPercent(loadedBytes, effectiveTotalBytes)
+            const currentTime = now()
+            if (percent === 100 || lastPublish === 0 || currentTime - lastPublish >= throttleMs) {
+              lastPublish = currentTime
+              onProgress?.({ name: filename, loadedBytes, totalBytes: effectiveTotalBytes, percent })
+            }
+          }
+        }
+        if (signal.aborted) {
+          await discardWritable(writable)
+          return {
+            status: 'cancelled',
+            name: filename,
+            loadedBytes,
+            totalBytes: effectiveTotalBytes,
+            percent: computeDownloadPercent(loadedBytes, effectiveTotalBytes),
+          }
+        }
+        await writable.close()
+        finished = true
+      } catch (error) {
+        if (!finished) {
+          await reader.cancel().catch(() => undefined)
+          await discardWritable(writable)
+        }
+        if (isAbortError(error, signal)) {
+          return {
+            status: 'cancelled',
+            name: filename,
+            loadedBytes,
+            totalBytes: effectiveTotalBytes,
+            percent: computeDownloadPercent(loadedBytes, effectiveTotalBytes),
+          }
+        }
+        return {
+          status: 'error',
+          name: filename,
+          loadedBytes,
+          totalBytes: effectiveTotalBytes,
+          percent: computeDownloadPercent(loadedBytes, effectiveTotalBytes),
+          error: messageOf(error),
+        }
+      } finally {
+        signal.removeEventListener('abort', abortReader)
+        try {
+          reader.releaseLock()
+        } catch {
+          // Ignore lock release errors after cancellation.
+        }
+      }
+
+      const finalPercent = computeDownloadPercent(loadedBytes, effectiveTotalBytes)
+      onProgress?.({ name: filename, loadedBytes, totalBytes: effectiveTotalBytes, percent: finalPercent })
+      return {
+        status: 'done',
+        name: filename,
+        loadedBytes,
+        totalBytes: effectiveTotalBytes,
+        percent: finalPercent,
+      }
+    }
+
+    return fallbackToDirectDownload(response.body, filename, effectiveTotalBytes)
+  }
 
   let blob: Blob
   try {
@@ -336,8 +571,8 @@ export async function executeDownload(
               status: 'cancelled',
               name: filename,
               loadedBytes,
-              totalBytes,
-              percent: computeDownloadPercent(loadedBytes, totalBytes),
+              totalBytes: effectiveTotalBytes,
+              percent: computeDownloadPercent(loadedBytes, effectiveTotalBytes),
             }
           }
           const { done, value } = await reader.read()
@@ -345,11 +580,11 @@ export async function executeDownload(
           if (value && value.byteLength > 0) {
             chunks.push(new Uint8Array(value))
             loadedBytes += value.byteLength
-            const percent = computeDownloadPercent(loadedBytes, totalBytes)
+            const percent = computeDownloadPercent(loadedBytes, effectiveTotalBytes)
             const currentTime = now()
             if (percent === 100 || lastPublish === 0 || currentTime - lastPublish >= throttleMs) {
               lastPublish = currentTime
-              onProgress?.({ name: filename, loadedBytes, totalBytes, percent })
+              onProgress?.({ name: filename, loadedBytes, totalBytes: effectiveTotalBytes, percent })
             }
           }
         }
@@ -369,8 +604,8 @@ export async function executeDownload(
           status: 'cancelled',
           name: filename,
           loadedBytes: 0,
-          totalBytes,
-          percent: computeDownloadPercent(0, totalBytes),
+          totalBytes: effectiveTotalBytes,
+          percent: computeDownloadPercent(0, effectiveTotalBytes),
         }
       }
       loadedBytes = blob.size
@@ -381,16 +616,16 @@ export async function executeDownload(
         status: 'cancelled',
         name: filename,
         loadedBytes,
-        totalBytes,
-        percent: computeDownloadPercent(loadedBytes, totalBytes),
+        totalBytes: effectiveTotalBytes,
+        percent: computeDownloadPercent(loadedBytes, effectiveTotalBytes),
       }
     }
     return {
       status: 'error',
       name: filename,
       loadedBytes,
-      totalBytes,
-      percent: computeDownloadPercent(loadedBytes, totalBytes),
+      totalBytes: effectiveTotalBytes,
+      percent: computeDownloadPercent(loadedBytes, effectiveTotalBytes),
       error: messageOf(error),
     }
   }
@@ -400,38 +635,46 @@ export async function executeDownload(
       status: 'cancelled',
       name: filename,
       loadedBytes,
-      totalBytes,
-      percent: computeDownloadPercent(loadedBytes, totalBytes),
+      totalBytes: effectiveTotalBytes,
+      percent: computeDownloadPercent(loadedBytes, effectiveTotalBytes),
     }
   }
 
-  const finalPercent = computeDownloadPercent(loadedBytes, totalBytes)
-  onProgress?.({ name: filename, loadedBytes, totalBytes, percent: finalPercent })
+  const finalPercent = computeDownloadPercent(loadedBytes, effectiveTotalBytes)
+  onProgress?.({ name: filename, loadedBytes, totalBytes: effectiveTotalBytes, percent: finalPercent })
 
   let objectURL: string | null = null
+  let revoked = false
+  const revokeOnce = () => {
+    if (objectURL === null || revoked) return
+    revoked = true
+    revokeObjectURL(objectURL)
+  }
+
   try {
     objectURL = createObjectURL(blob)
     saveObjectURL(objectURL, filename)
   } catch (error) {
+    revokeOnce()
     return {
       status: 'error',
       name: filename,
       loadedBytes,
-      totalBytes,
+      totalBytes: effectiveTotalBytes,
       percent: finalPercent,
       error: messageOf(error),
     }
-  } finally {
-    if (objectURL !== null) {
-      revokeObjectURL(objectURL)
-    }
   }
+
+  // Keep the object URL alive past the synthetic anchor click so Safari and
+  // Firefox do not abort the download before reading the blob.
+  scheduleRevoke(revokeOnce, Math.max(0, revokeDelayMs))
 
   return {
     status: 'done',
     name: filename,
     loadedBytes,
-    totalBytes,
+    totalBytes: effectiveTotalBytes,
     percent: finalPercent,
   }
 }
@@ -444,9 +687,41 @@ type DownloadJob = {
 export function createDownloadManager(options: DownloadManagerOptions = {}): DownloadManager {
   const jobs = new Map<string, DownloadJob>()
   const listeners = new Set<(tasks: DownloadTask[]) => void>()
+  const trackedRevokes = new Set<() => void>()
   const resolveURL = options.resolveURL ?? defaultResolveURL
   const createID = options.createID ?? (() => crypto.randomUUID())
+  const baseScheduleRevoke = options.scheduleRevoke ?? defaultScheduleRevoke
   let disposed = false
+
+  const scheduleTrackedRevoke = (fn: () => void, delayMs: number): (() => void) => {
+    if (disposed) {
+      fn()
+      return () => undefined
+    }
+    let active = true
+    let cancelTimer: () => void = () => undefined
+    const flush = () => {
+      if (!active) return
+      active = false
+      trackedRevokes.delete(flush)
+      cancelTimer()
+      fn()
+    }
+    const cancel = () => {
+      if (!active) return
+      active = false
+      trackedRevokes.delete(flush)
+      cancelTimer()
+    }
+    trackedRevokes.add(flush)
+    cancelTimer = baseScheduleRevoke(() => {
+      if (!active) return
+      active = false
+      trackedRevokes.delete(flush)
+      fn()
+    }, delayMs)
+    return cancel
+  }
 
   const snapshot = (): DownloadTask[] => Array.from(jobs.values(), (job) => ({ ...job.task }))
 
@@ -484,6 +759,7 @@ export function createDownloadManager(options: DownloadManagerOptions = {}): Dow
         url,
         fallbackName,
         contentType: request.kind === 'archive' ? 'application/zip' : 'application/octet-stream',
+        expectedSize: request.size,
         signal: abort.signal,
         onProgress: (update) => {
           if (disposed || job.task.status !== 'downloading') return
@@ -494,7 +770,7 @@ export function createDownloadManager(options: DownloadManagerOptions = {}): Dow
           publish()
         },
       },
-      options,
+      { ...options, scheduleRevoke: scheduleTrackedRevoke },
     ).then((result) => {
       job.abort = undefined
       if (disposed || job.task.status === 'cancelled') return
@@ -550,12 +826,23 @@ export function createDownloadManager(options: DownloadManagerOptions = {}): Dow
     if (changed) publish()
   }
 
+  function revokePending() {
+    for (const flush of [...trackedRevokes]) {
+      try {
+        flush()
+      } catch {
+        // Continue revoking remaining pending object URLs.
+      }
+    }
+  }
+
   function dispose() {
     disposed = true
     for (const job of jobs.values()) {
       job.abort?.abort()
       job.abort = undefined
     }
+    revokePending()
     listeners.clear()
   }
 
@@ -587,6 +874,7 @@ export function createDownloadManager(options: DownloadManagerOptions = {}): Dow
     cancel,
     cancelAll,
     clearFinished,
+    revokePending,
     dispose,
     getTasks,
     pending,
@@ -629,6 +917,7 @@ export function useDownloads(options?: {
       window.removeEventListener('beforeunload', preventLoss)
       unsubscribe()
       manager.cancelAll()
+      manager.revokePending()
     }
   }, [])
 

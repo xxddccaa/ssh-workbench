@@ -513,6 +513,77 @@ describe('WebglPool', () => {
     pool.destroy()
   })
 
+  it('isolates texture atlas canvases per active pane so detaching or clearing paneB does not leak or clear paneA', () => {
+    let scheduledFlush: (() => void) | null = null
+    const pool = new WebglPool({
+      atlasHighWaterPages: 8,
+      atlasClearCooldownMs: 0,
+      env: {
+        isWebgl2Supported: () => true,
+        createBroadcastChannel: () => null,
+        scheduleAtlasClear: (fn) => {
+          scheduledFlush = fn
+          return () => {
+            if (scheduledFlush === fn) scheduledFlush = null
+          }
+        },
+      },
+    })
+
+    const paneA = createClient('paneA')
+    const paneB = createClient('paneB')
+    expect(pool.acquire(paneA.client)).toBe(true)
+    const addonA = paneA.addons[0]
+
+    // Keep paneA at 2 atlas pages.
+    addonA.emitAddAtlasCanvas({ owner: 'A', page: 0 })
+    addonA.emitAddAtlasCanvas({ owner: 'A', page: 1 })
+    expect(pool.getStats().atlasPageCount).toBe(2)
+
+    // Repeatedly mount, add 3 pages (total 5 < 8), and release paneB across 5 rounds
+    // (15 historical canvases total, well above high-water mark 8).
+    for (let round = 0; round < 5; round++) {
+      expect(pool.acquire(paneB.client)).toBe(true)
+      const addonB = paneB.addons[paneB.addons.length - 1]
+      addonB.emitAddAtlasCanvas({ owner: 'B', round, page: 0 })
+      addonB.emitAddAtlasCanvas({ owner: 'B', round, page: 1 })
+      addonB.emitAddAtlasCanvas({ owner: 'B', round, page: 2 })
+      expect(pool.getStats().atlasPageCount).toBe(5)
+      expect(scheduledFlush).toBeNull()
+
+      pool.release('paneB')
+      expect(pool.getStats().atlasPageCount).toBe(2)
+      expect(addonA.clearTextureAtlas).not.toHaveBeenCalled()
+    }
+
+    // Re-attach paneB and clear only paneB's atlas: paneA count and calls remain intact.
+    expect(pool.acquire(paneB.client)).toBe(true)
+    const latestB = paneB.addons[paneB.addons.length - 1]
+    latestB.emitAddAtlasCanvas({ owner: 'B', page: 0 })
+    latestB.emitAddAtlasCanvas({ owner: 'B', page: 1 })
+    latestB.emitAddAtlasCanvas({ owner: 'B', page: 2 })
+    expect(pool.getStats().atlasPageCount).toBe(5)
+
+    pool.clearTextureAtlas('paneB')
+    expect(latestB.clearTextureAtlas).toHaveBeenCalledTimes(1)
+    expect(addonA.clearTextureAtlas).not.toHaveBeenCalled()
+    expect(pool.getStats().atlasPageCount).toBe(2)
+
+    // If paneB pushes total pages to high-water and is detached before flush runs,
+    // the pending clear is cancelled so paneA is not flushed unnecessarily.
+    for (let i = 0; i < 6; i++) {
+      latestB.emitAddAtlasCanvas({ owner: 'B', spike: i })
+    }
+    expect(pool.getStats().atlasPageCount).toBe(8)
+    expect(scheduledFlush).not.toBeNull()
+    pool.release('paneB')
+    expect(pool.getStats().atlasPageCount).toBe(2)
+    expect(scheduledFlush).toBeNull()
+    expect(addonA.clearTextureAtlas).not.toHaveBeenCalled()
+
+    pool.destroy()
+  })
+
   it('skips ineligible (suspended/unmounted) clients on visibility restore and falls back gracefully without BroadcastChannel', () => {
     vi.useFakeTimers()
     let visibility: DocumentVisibilityState = 'visible'

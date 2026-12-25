@@ -193,6 +193,122 @@ describe('resolveEntryGitDecoration and badge/color mapping', () => {
       ),
     ).toMatchObject({ status: 'modified', badge: '•', isDirectoryBubble: true })
   })
+
+  it('ignores Object.prototype keys and handles own prototype-named entries without crashing or polluting prototypes', () => {
+    const protoNames = ['constructor', 'toString', 'valueOf', 'hasOwnProperty', '__proto__'] as const
+    const cleanStatus: GitStatusResponse = {
+      ...sampleGitStatus,
+      entries: { 'src/app.tsx': 'modified' },
+      directories: { src: 'modified' },
+    }
+
+    for (const name of protoNames) {
+      expect(
+        resolveEntryGitDecoration(
+          makeEntry({ name, path: `/workspace/app/${name}` }),
+          cleanStatus,
+        ),
+      ).toBeNull()
+      expect(
+        resolveEntryGitDecoration(
+          makeEntry({ name, path: `/workspace/app/${name}`, directory: true }),
+          cleanStatus,
+        ),
+      ).toBeNull()
+      expect(
+        resolveEntryGitDecoration(
+          makeEntry({ name: 'child.ts', path: `/workspace/app/${name}/child.ts` }),
+          cleanStatus,
+        ),
+      ).toBeNull()
+      expect(gitStatusPriority(name as unknown as GitStatusResponse['entries'][string])).toBe(0)
+      expect(getGitStatusMeta(name as unknown as GitStatusResponse['entries'][string])).toBeUndefined()
+    }
+
+    const entriesWithOwnProtoKeys: Record<string, GitStatusResponse['entries'][string]> = {}
+    for (const name of protoNames) {
+      Object.defineProperty(entriesWithOwnProtoKeys, `${name}/file.ts`, {
+        value: 'modified',
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      })
+      Object.defineProperty(entriesWithOwnProtoKeys, name, {
+        value: 'untracked',
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      })
+    }
+
+    const bubbled = bubbleDirectoryStatuses(entriesWithOwnProtoKeys)
+    expect(Object.getPrototypeOf(bubbled)).toBe(Object.prototype)
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+    for (const name of protoNames) {
+      expect(Object.hasOwn(bubbled, name)).toBe(true)
+      expect(bubbled[name]).toBe('modified')
+    }
+
+    const protoStatus: GitStatusResponse = {
+      ...sampleGitStatus,
+      entries: entriesWithOwnProtoKeys,
+      directories: bubbled,
+    }
+    for (const name of protoNames) {
+      expect(
+        resolveEntryGitDecoration(
+          makeEntry({ name, path: `/workspace/app/${name}`, directory: true }),
+          protoStatus,
+        ),
+      ).toMatchObject({ status: 'modified', badge: '•', isDirectoryBubble: true })
+    }
+  })
+
+  it('preserves leading and trailing spaces in file and directory paths', () => {
+    expect(toRepoRelativePath('/workspace/app/trailing .txt', '/workspace/app')).toBe('trailing .txt')
+    expect(toRepoRelativePath('/workspace/app/ notes.md ', '/workspace/app')).toBe(' notes.md ')
+    expect(toRepoRelativePath('/workspace/app/dir /file ', '/workspace/app')).toBe('dir /file ')
+    expect(toRepoRelativePath('dir /file ', '/workspace/app')).toBe('dir /file ')
+
+    const spacedStatus: GitStatusResponse = {
+      ...sampleGitStatus,
+      entries: {
+        'trailing .txt': 'modified',
+        ' notes.md ': 'untracked',
+        'dir /file ': 'added',
+      },
+      directories: bubbleDirectoryStatuses({
+        'trailing .txt': 'modified',
+        ' notes.md ': 'untracked',
+        'dir /file ': 'added',
+      }),
+    }
+
+    expect(
+      resolveEntryGitDecoration(
+        makeEntry({ name: 'trailing .txt', path: '/workspace/app/trailing .txt' }),
+        spacedStatus,
+      ),
+    ).toMatchObject({ status: 'modified', badge: 'M', isDirectoryBubble: false })
+    expect(
+      resolveEntryGitDecoration(
+        makeEntry({ name: ' notes.md ', path: '/workspace/app/ notes.md ' }),
+        spacedStatus,
+      ),
+    ).toMatchObject({ status: 'untracked', badge: 'U', isDirectoryBubble: false })
+    expect(
+      resolveEntryGitDecoration(
+        makeEntry({ name: 'file ', path: '/workspace/app/dir /file ' }),
+        spacedStatus,
+      ),
+    ).toMatchObject({ status: 'added', badge: 'A', isDirectoryBubble: false })
+    expect(
+      resolveEntryGitDecoration(
+        makeEntry({ name: 'dir ', path: '/workspace/app/dir ', directory: true }),
+        spacedStatus,
+      ),
+    ).toMatchObject({ status: 'added', badge: '•', isDirectoryBubble: true })
+  })
 })
 
 describe('filterEntriesByGitChanges and branch label', () => {

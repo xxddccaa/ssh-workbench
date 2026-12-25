@@ -87,6 +87,7 @@ interface ActiveEntry {
   client: WebglPoolClient
   addon: WebglAddonLike
   disposables: Disposable[]
+  atlasCanvases: Set<unknown>
 }
 
 interface PeerMessage {
@@ -177,7 +178,6 @@ export class WebglPool {
   private readonly active = new Map<string, ActiveEntry>()
   private readonly recoveryAttempts = new Map<string, number>()
   private readonly recoveryTimers = new Map<string, ReturnType<typeof setTimeout>>()
-  private readonly atlasCanvases = new Set<unknown>()
 
   private channel: BroadcastChannelLike | null = null
   private cleanupVisibility?: () => void
@@ -253,7 +253,7 @@ export class WebglPool {
       evictionCount: this.evictionCount,
       contextLossCount: this.contextLossCount,
       explicitLoseContextCount: this.explicitLoseContextCount,
-      atlasPageCount: this.atlasCanvases.size,
+      atlasPageCount: this.getTotalAtlasPageCount(),
       atlasClearCount: this.atlasClearCount,
       permanentlyUnsupported: this.permanentlyUnsupported,
       suspendedForHidden: this.suspendedForHidden,
@@ -321,7 +321,12 @@ export class WebglPool {
       return false
     }
 
-    const entry: ActiveEntry = { client, addon, disposables: [] }
+    const entry: ActiveEntry = {
+      client,
+      addon,
+      disposables: [],
+      atlasCanvases: new Set<unknown>(),
+    }
     entry.disposables.push(
       addon.onContextLoss(() => {
         this.handleContextLoss(client.id, entry)
@@ -331,8 +336,8 @@ export class WebglPool {
       entry.disposables.push(
         addon.onAddTextureAtlasCanvas((canvas) => {
           if (this.active.get(client.id) !== entry) return
-          this.atlasCanvases.add(canvas)
-          if (this.atlasCanvases.size >= this.atlasHighWaterPages) {
+          entry.atlasCanvases.add(canvas)
+          if (this.getTotalAtlasPageCount() >= this.atlasHighWaterPages) {
             this.requestAtlasClear()
           }
         }),
@@ -341,7 +346,8 @@ export class WebglPool {
     if (typeof addon.onRemoveTextureAtlasCanvas === 'function') {
       entry.disposables.push(
         addon.onRemoveTextureAtlasCanvas((canvas) => {
-          this.atlasCanvases.delete(canvas)
+          if (this.active.get(client.id) !== entry) return
+          entry.atlasCanvases.delete(canvas)
         }),
       )
     }
@@ -401,7 +407,10 @@ export class WebglPool {
       } catch {
         // Ignore errors if renderer is already tearing down.
       }
-      if (this.active.size <= 1) this.atlasCanvases.clear()
+      entry.atlasCanvases.clear()
+      if (this.getTotalAtlasPageCount() < this.atlasHighWaterPages) {
+        this.cancelPendingAtlasClear()
+      }
       return
     }
     this.flushAtlasAll()
@@ -419,7 +428,6 @@ export class WebglPool {
     }
     this.clients.clear()
     this.recoveryAttempts.clear()
-    this.atlasCanvases.clear()
     this.cleanupVisibility?.()
     this.cleanupVisibility = undefined
     this.cleanupFocus?.()
@@ -474,8 +482,8 @@ export class WebglPool {
       }
     }
 
-    if (this.active.size === 0) {
-      this.atlasCanvases.clear()
+    entry.atlasCanvases.clear()
+    if (this.active.size === 0 || this.getTotalAtlasPageCount() < this.atlasHighWaterPages) {
       this.cancelPendingAtlasClear()
     }
     entry.client.onDetached?.(reason)
@@ -587,6 +595,14 @@ export class WebglPool {
     }
   }
 
+  private getTotalAtlasPageCount(): number {
+    let count = 0
+    for (const entry of this.active.values()) {
+      count += entry.atlasCanvases.size
+    }
+    return count
+  }
+
   private requestAtlasClear() {
     if (this.destroyed || this.cancelAtlasClear) return
     const elapsed = this.now() - this.lastAtlasClearAt
@@ -594,25 +610,22 @@ export class WebglPool {
     this.cancelAtlasClear = this.scheduleAtlasClear(() => {
       this.cancelAtlasClear = null
       if (this.destroyed || this.active.size === 0) return
-      if (this.atlasCanvases.size < this.atlasHighWaterPages) return
+      if (this.getTotalAtlasPageCount() < this.atlasHighWaterPages) return
       this.flushAtlasAll()
     })
   }
 
   private flushAtlasAll() {
     this.cancelPendingAtlasClear()
-    if (this.active.size === 0) {
-      this.atlasCanvases.clear()
-      return
-    }
+    if (this.active.size === 0) return
     for (const entry of this.active.values()) {
       try {
         entry.addon.clearTextureAtlas()
       } catch {
         // Ignore teardown races on individual addons.
       }
+      entry.atlasCanvases.clear()
     }
-    this.atlasCanvases.clear()
     this.lastAtlasClearAt = this.now()
     this.atlasClearCount++
   }

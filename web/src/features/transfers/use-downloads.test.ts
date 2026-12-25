@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
+  DEFAULT_REVOKE_DELAY_MS,
+  DEFAULT_STREAM_THRESHOLD_BYTES,
   clearFinishedDownloads,
   computeDownloadPercent,
   createDownloadManager,
@@ -9,6 +11,23 @@ import {
   parseContentLength,
   type DownloadTask,
 } from './use-downloads'
+
+function createRevokeScheduler() {
+  const scheduled: Array<{ fn: () => void; delayMs: number; cancelled: boolean }> = []
+  const scheduleRevoke = (fn: () => void, delayMs: number) => {
+    const entry = { fn, delayMs, cancelled: false }
+    scheduled.push(entry)
+    return () => {
+      entry.cancelled = true
+    }
+  }
+  const flushAll = () => {
+    for (const entry of scheduled) {
+      if (!entry.cancelled) entry.fn()
+    }
+  }
+  return { scheduled, scheduleRevoke, flushAll }
+}
 
 function streamFromChunks(chunks: Uint8Array[]): ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>({
@@ -81,7 +100,7 @@ describe('use-downloads helpers', () => {
 })
 
 describe('executeDownload & createDownloadManager', () => {
-  it('streams 2xx download with Content-Length, reports increasing percentages, saves, and revokes the same ObjectURL', async () => {
+  it('streams 2xx download with Content-Length, reports increasing percentages, saves, and delays ObjectURL revoke', async () => {
     const encoder = new TextEncoder()
     const chunkA = encoder.encode('1234') // 4 bytes
     const chunkB = encoder.encode('567890') // 6 bytes
@@ -91,6 +110,7 @@ describe('executeDownload & createDownloadManager', () => {
     const saved: Array<{ url: string; filename: string }> = []
     const capturedBlobs: Blob[] = []
     const progressUpdates: Array<{ percent: number | null; loadedBytes: number; name?: string }> = []
+    const scheduler = createRevokeScheduler()
 
     const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
       expect(input).toBe('/api/v1/terminals/t1/download?path=%2Ftmp%2Fdata.txt')
@@ -132,6 +152,7 @@ describe('executeDownload & createDownloadManager', () => {
         saveObjectURL: (url, filename) => {
           saved.push({ url, filename })
         },
+        scheduleRevoke: scheduler.scheduleRevoke,
       },
     )
 
@@ -149,10 +170,15 @@ describe('executeDownload & createDownloadManager', () => {
     expect(await capturedBlobs[0].text()).toBe('1234567890')
     expect(createdURLs).toEqual(['blob:download-1'])
     expect(saved).toEqual([{ url: 'blob:download-1', filename: 'server-data.txt' }])
+    expect(revokedURLs).toEqual([])
+    expect(scheduler.scheduled).toHaveLength(1)
+    expect(scheduler.scheduled[0].delayMs).toBe(DEFAULT_REVOKE_DELAY_MS)
+    scheduler.flushAll()
+    scheduler.flushAll()
     expect(revokedURLs).toEqual(['blob:download-1'])
   })
 
-  it('streams 2xx ZIP archive without Content-Length by loaded bytes, parses Content-Disposition, and revokes ObjectURL', async () => {
+  it('streams 2xx ZIP archive without Content-Length by loaded bytes, parses Content-Disposition, and delays ObjectURL revoke', async () => {
     const chunk1 = new Uint8Array(1024)
     const chunk2 = new Uint8Array(512)
     let tick = 0
@@ -160,6 +186,7 @@ describe('executeDownload & createDownloadManager', () => {
     const percentSequence: Array<number | null> = []
     const saved: Array<{ url: string; filename: string }> = []
     const revoked: string[] = []
+    const scheduler = createRevokeScheduler()
 
     const fetchImpl: typeof fetch = vi.fn(async () => {
       return new Response(streamFromChunks([chunk1, chunk2]), {
@@ -196,6 +223,7 @@ describe('executeDownload & createDownloadManager', () => {
         saveObjectURL: (url, filename) => {
           saved.push({ url, filename })
         },
+        scheduleRevoke: scheduler.scheduleRevoke,
       },
     )
 
@@ -209,7 +237,466 @@ describe('executeDownload & createDownloadManager', () => {
     expect(loadedSequence).toEqual([0, 1024, 1536, 1536])
     expect(percentSequence.every((value) => value === null)).toBe(true)
     expect(saved).toEqual([{ url: 'blob:archive-1', filename: '项目.zip' }])
+    expect(revoked).toEqual([])
+    expect(scheduler.scheduled).toHaveLength(1)
+    expect(scheduler.scheduled[0].delayMs).toBe(DEFAULT_REVOKE_DELAY_MS)
+    scheduler.flushAll()
     expect(revoked).toEqual(['blob:archive-1'])
+  })
+
+  it('revokes ObjectURL immediately without scheduling a timer when saveObjectURL throws synchronously', async () => {
+    const revokedURLs: string[] = []
+    const scheduler = createRevokeScheduler()
+    const fetchImpl: typeof fetch = vi.fn(
+      async () => new Response(streamFromChunks([new TextEncoder().encode('data')]), { status: 200 }),
+    )
+
+    const result = await executeDownload(
+      {
+        url: '/api/v1/terminals/t1/download?path=%2Ftmp%2Ffail.txt',
+        fallbackName: 'fail.txt',
+        signal: new AbortController().signal,
+      },
+      {
+        fetchImpl,
+        createObjectURL: () => 'blob:save-throw',
+        revokeObjectURL: (url) => {
+          revokedURLs.push(url)
+        },
+        saveObjectURL: () => {
+          throw new Error('click blocked')
+        },
+        scheduleRevoke: scheduler.scheduleRevoke,
+      },
+    )
+
+    expect(result.status).toBe('error')
+    expect(result.error).toBe('click blocked')
+    expect(revokedURLs).toEqual(['blob:save-throw'])
+    expect(scheduler.scheduled).toHaveLength(0)
+  })
+
+  it('flushes pending delayed ObjectURL revokes on manager.dispose() and manager.revokePending() without breaking StrictMode remounts', async () => {
+    const revokedURLs: string[] = []
+    const scheduler = createRevokeScheduler()
+    let seq = 0
+    const fetchImpl: typeof fetch = vi.fn(
+      async () => new Response(streamFromChunks([new TextEncoder().encode('ok')]), { status: 200 }),
+    )
+
+    const manager = createDownloadManager({
+      fetchImpl,
+      createObjectURL: () => `blob:managed-${++seq}`,
+      revokeObjectURL: (url) => {
+        revokedURLs.push(url)
+      },
+      saveObjectURL: () => undefined,
+      scheduleRevoke: scheduler.scheduleRevoke,
+      createID: () => `job-${seq}`,
+    })
+
+    manager.start({ terminalID: 't1', host: 'h1', path: '/a.txt', kind: 'file' })
+    await waitUntil(() => manager.pendingCount() === 0)
+    expect(revokedURLs).toEqual([])
+    expect(scheduler.scheduled).toHaveLength(1)
+
+    // Simulating React StrictMode cleanup: revokes pending URL without permanently disposing.
+    manager.revokePending()
+    expect(revokedURLs).toEqual(['blob:managed-1'])
+    expect(scheduler.scheduled[0].cancelled).toBe(true)
+
+    // Manager remains usable after remount.
+    manager.start({ terminalID: 't1', host: 'h1', path: '/b.txt', kind: 'file' })
+    await waitUntil(() => manager.getTasks().length === 2 && manager.pendingCount() === 0)
+    expect(revokedURLs).toEqual(['blob:managed-1'])
+    expect(scheduler.scheduled).toHaveLength(2)
+
+    manager.dispose()
+    expect(revokedURLs).toEqual(['blob:managed-1', 'blob:managed-2'])
+    expect(scheduler.scheduled[1].cancelled).toBe(true)
+
+    // Even if a stale timer callback fires later, URLs are not revoked twice.
+    for (const entry of scheduler.scheduled) entry.fn()
+    expect(revokedURLs).toEqual(['blob:managed-1', 'blob:managed-2'])
+  })
+
+  it('falls back to direct browser download when Content-Length exceeds streamThresholdBytes', async () => {
+    const largeSize = 300 * 1024 * 1024
+    const cancelSpy = vi.fn(async () => undefined)
+    const getReaderSpy = vi.fn()
+    const body = {
+      cancel: cancelSpy,
+      getReader: getReaderSpy,
+    } as unknown as ReadableStream<Uint8Array>
+    const response = {
+      ok: true,
+      status: 200,
+      headers: new Headers({
+        'Content-Disposition': 'attachment; filename="backup.tar.gz"',
+        'Content-Length': String(largeSize),
+      }),
+      body,
+    } as unknown as Response
+
+    const createObjectURL = vi.fn(() => 'blob:should-not-exist')
+    const saveObjectURL = vi.fn()
+    const saveDirectURL = vi.fn()
+
+    expect(largeSize).toBeGreaterThan(DEFAULT_STREAM_THRESHOLD_BYTES)
+    const result = await executeDownload(
+      {
+        url: '/api/v1/terminals/t1/download?path=%2Fbackups%2Fbackup.tar.gz',
+        fallbackName: 'fallback.tar.gz',
+        signal: new AbortController().signal,
+      },
+      {
+        fetchImpl: vi.fn(async () => response),
+        createObjectURL,
+        saveObjectURL,
+        saveDirectURL,
+      },
+    )
+
+    expect(result).toEqual({
+      status: 'done',
+      name: 'backup.tar.gz',
+      loadedBytes: 0,
+      totalBytes: largeSize,
+      percent: null,
+    })
+    expect(cancelSpy).toHaveBeenCalledTimes(1)
+    expect(getReaderSpy).not.toHaveBeenCalled()
+    expect(createObjectURL).not.toHaveBeenCalled()
+    expect(saveObjectURL).not.toHaveBeenCalled()
+    expect(saveDirectURL).toHaveBeenCalledWith(
+      '/api/v1/terminals/t1/download?path=%2Fbackups%2Fbackup.tar.gz',
+      'backup.tar.gz',
+    )
+  })
+
+  it('falls back directly without buffering when request.size exceeds streamThresholdBytes', async () => {
+    const largeSize = 300 * 1024 * 1024
+    const fetchImpl = vi.fn()
+    const createObjectURL = vi.fn(() => 'blob:should-not-exist')
+    const saveObjectURL = vi.fn()
+    const saveDirectURL = vi.fn()
+
+    const manager = createDownloadManager({
+      fetchImpl,
+      createObjectURL,
+      saveObjectURL,
+      saveDirectURL,
+      createID: () => 'large-1',
+    })
+
+    manager.start({
+      terminalID: 't1',
+      host: 'prod',
+      path: '/var/backups/dump.sql.gz',
+      kind: 'file',
+      name: 'dump.sql.gz',
+      size: largeSize,
+    })
+
+    await waitUntil(() => manager.pendingCount() === 0)
+    const [task] = manager.getTasks()
+    expect(task.status).toBe('done')
+    expect(task.name).toBe('dump.sql.gz')
+    expect(task.totalBytes).toBe(largeSize)
+    expect(task.loadedBytes).toBe(0)
+    expect(fetchImpl).not.toHaveBeenCalled()
+    expect(createObjectURL).not.toHaveBeenCalled()
+    expect(saveObjectURL).not.toHaveBeenCalled()
+    expect(saveDirectURL).toHaveBeenCalledWith(
+      '/api/v1/terminals/t1/download?path=%2Fvar%2Fbackups%2Fdump.sql.gz',
+      'dump.sql.gz',
+    )
+  })
+
+  it('streams large files directly to showSaveFilePicker writable with progress and without createObjectURL', async () => {
+    const chunkA = new Uint8Array([1, 2, 3, 4])
+    const chunkB = new Uint8Array([5, 6, 7, 8, 9, 10])
+    const written: Uint8Array[] = []
+    const writable = {
+      write: vi.fn(async (chunk: Uint8Array) => {
+        written.push(new Uint8Array(chunk))
+      }),
+      close: vi.fn(async () => undefined),
+      abort: vi.fn(async () => undefined),
+    }
+    const showSaveFilePicker = vi.fn(async () => ({
+      createWritable: vi.fn(async () => writable),
+    }))
+    const createObjectURL = vi.fn(() => 'blob:should-not-exist')
+    const saveDirectURL = vi.fn()
+    const progressUpdates: Array<{ loadedBytes: number; totalBytes: number | null; percent: number | null }> = []
+
+    const result = await executeDownload(
+      {
+        url: '/api/v1/terminals/t1/download?path=%2Ftmp%2Fvideo.mp4',
+        fallbackName: 'video.mp4',
+        signal: new AbortController().signal,
+        onProgress: (update) => progressUpdates.push(update),
+      },
+      {
+        fetchImpl: vi.fn(
+          async () =>
+            new Response(streamFromChunks([chunkA, chunkB]), {
+              status: 200,
+              headers: {
+                'Content-Disposition': 'attachment; filename="movie.mp4"',
+                'Content-Length': '10',
+              },
+            }),
+        ),
+        streamThresholdBytes: 5,
+        throttleMs: 0,
+        showSaveFilePicker,
+        createObjectURL,
+        saveDirectURL,
+      },
+    )
+
+    expect(result).toEqual({
+      status: 'done',
+      name: 'movie.mp4',
+      loadedBytes: 10,
+      totalBytes: 10,
+      percent: 100,
+    })
+    expect(showSaveFilePicker).toHaveBeenCalledWith({ suggestedName: 'movie.mp4' })
+    expect(written).toEqual([chunkA, chunkB])
+    expect(writable.close).toHaveBeenCalledTimes(1)
+    expect(writable.abort).not.toHaveBeenCalled()
+    expect(createObjectURL).not.toHaveBeenCalled()
+    expect(saveDirectURL).not.toHaveBeenCalled()
+    expect(progressUpdates.map((item) => item.loadedBytes)).toEqual([0, 4, 10, 10])
+    expect(progressUpdates.map((item) => item.percent)).toEqual([0, 40, 100, 100])
+  })
+
+  it('handles showSaveFilePicker cancel, gesture fallback, and mid-stream abort cleanly', async () => {
+    const createBody = () => ({
+      cancel: vi.fn(async () => undefined),
+      getReader: vi.fn(),
+    })
+
+    // User cancels file picker -> status 'cancelled' and stream cancelled without fallback.
+    const cancelBody = createBody()
+    const saveDirectURLOnCancel = vi.fn()
+    const cancelledResult = await executeDownload(
+      {
+        url: '/api/v1/terminals/t1/download?path=%2Ftmp%2Fbig.bin',
+        fallbackName: 'big.bin',
+        expectedSize: 1024,
+        signal: new AbortController().signal,
+      },
+      {
+        streamThresholdBytes: 10,
+        fetchImpl: vi.fn(
+          async () =>
+            ({
+              ok: true,
+              status: 200,
+              headers: new Headers({ 'Content-Length': '1024' }),
+              body: cancelBody,
+            }) as unknown as Response,
+        ),
+        showSaveFilePicker: vi.fn(async () => {
+          throw new DOMException('User cancelled', 'AbortError')
+        }),
+        saveDirectURL: saveDirectURLOnCancel,
+      },
+    )
+    expect(cancelledResult.status).toBe('cancelled')
+    expect(cancelBody.cancel).toHaveBeenCalledTimes(1)
+    expect(saveDirectURLOnCancel).not.toHaveBeenCalled()
+
+    // Non-abort error (e.g. missing user gesture) -> falls back to direct URL download.
+    const fallbackBody = createBody()
+    const saveDirectURLOnFallback = vi.fn()
+    const fallbackResult = await executeDownload(
+      {
+        url: '/api/v1/terminals/t1/download?path=%2Ftmp%2Fbig.bin',
+        fallbackName: 'big.bin',
+        signal: new AbortController().signal,
+      },
+      {
+        streamThresholdBytes: 10,
+        fetchImpl: vi.fn(
+          async () =>
+            ({
+              ok: true,
+              status: 200,
+              headers: new Headers({ 'Content-Length': '1024' }),
+              body: fallbackBody,
+            }) as unknown as Response,
+        ),
+        showSaveFilePicker: vi.fn(async () => {
+          throw new Error('User activation required')
+        }),
+        saveDirectURL: saveDirectURLOnFallback,
+      },
+    )
+    expect(fallbackResult.status).toBe('done')
+    expect(fallbackBody.cancel).toHaveBeenCalledTimes(1)
+    expect(saveDirectURLOnFallback).toHaveBeenCalledWith(
+      '/api/v1/terminals/t1/download?path=%2Ftmp%2Fbig.bin',
+      'big.bin',
+    )
+
+    // Mid-stream abort closes/aborts writable cleanly.
+    const controller = new AbortController()
+    const writable = {
+      write: vi.fn(async () => {
+        controller.abort()
+      }),
+      close: vi.fn(async () => undefined),
+      abort: vi.fn(async () => undefined),
+    }
+    const abortResult = await executeDownload(
+      {
+        url: '/api/v1/terminals/t1/download?path=%2Ftmp%2Fbig.bin',
+        fallbackName: 'big.bin',
+        signal: controller.signal,
+      },
+      {
+        streamThresholdBytes: 5,
+        fetchImpl: vi.fn(
+          async () =>
+            new Response(
+              streamFromChunks([new Uint8Array([1, 2, 3, 4]), new Uint8Array([5, 6, 7, 8])]),
+              { status: 200, headers: { 'Content-Length': '8' } },
+            ),
+        ),
+        showSaveFilePicker: vi.fn(async () => ({
+          createWritable: vi.fn(async () => writable),
+        })),
+      },
+    )
+    expect(abortResult.status).toBe('cancelled')
+    expect(writable.abort).toHaveBeenCalledTimes(1)
+    expect(writable.close).not.toHaveBeenCalled()
+  })
+
+  it('cancels the response reader and aborts writable when writable.write throws a non-abort error', async () => {
+    const events: string[] = []
+    let readCount = 0
+    const readerCancel = vi.fn(async () => {
+      events.push('reader.cancel')
+    })
+    const releaseLock = vi.fn(() => {
+      events.push('reader.releaseLock')
+    })
+    const reader = {
+      read: vi.fn(async () => {
+        readCount += 1
+        if (readCount === 1) {
+          return { done: false, value: new Uint8Array([1, 2, 3, 4]) }
+        }
+        return { done: true, value: undefined }
+      }),
+      cancel: readerCancel,
+      releaseLock,
+    }
+    const writable = {
+      write: vi.fn(async () => {
+        events.push('writable.write')
+        throw new Error('No space left on device')
+      }),
+      close: vi.fn(async () => {
+        events.push('writable.close')
+      }),
+      abort: vi.fn(async () => {
+        events.push('writable.abort')
+      }),
+    }
+    const createObjectURL = vi.fn(() => 'blob:should-not-exist')
+    const saveDirectURL = vi.fn()
+
+    const result = await executeDownload(
+      {
+        url: '/api/v1/terminals/t1/download?path=%2Ftmp%2Fbig.bin',
+        fallbackName: 'big.bin',
+        signal: new AbortController().signal,
+      },
+      {
+        streamThresholdBytes: 2,
+        fetchImpl: vi.fn(
+          async () =>
+            ({
+              ok: true,
+              status: 200,
+              headers: new Headers({ 'Content-Length': '8' }),
+              body: { getReader: () => reader },
+            }) as unknown as Response,
+        ),
+        showSaveFilePicker: vi.fn(async () => ({
+          createWritable: vi.fn(async () => writable),
+        })),
+        createObjectURL,
+        saveDirectURL,
+      },
+    )
+
+    expect(result.status).toBe('error')
+    expect(result.error).toBe('No space left on device')
+    expect(readerCancel).toHaveBeenCalledTimes(1)
+    expect(writable.abort).toHaveBeenCalledTimes(1)
+    expect(writable.close).not.toHaveBeenCalled()
+    expect(releaseLock).toHaveBeenCalledTimes(1)
+    expect(events).toEqual([
+      'writable.write',
+      'reader.cancel',
+      'writable.abort',
+      'reader.releaseLock',
+    ])
+    expect(createObjectURL).not.toHaveBeenCalled()
+    expect(saveDirectURL).not.toHaveBeenCalled()
+  })
+
+  it('keeps expectedSize consistent across Blob branch progress and result when Content-Length is omitted', async () => {
+    const chunkA = new Uint8Array([1, 2, 3, 4])
+    const chunkB = new Uint8Array([5, 6, 7, 8, 9, 10])
+    const progressUpdates: Array<{ loadedBytes: number; totalBytes: number | null; percent: number | null }> = []
+    const scheduler = createRevokeScheduler()
+
+    const result = await executeDownload(
+      {
+        url: '/api/v1/terminals/t1/download?path=%2Ftmp%2Fsmall.bin',
+        fallbackName: 'small.bin',
+        expectedSize: 10,
+        signal: new AbortController().signal,
+        onProgress: (update) => {
+          progressUpdates.push(update)
+        },
+      },
+      {
+        streamThresholdBytes: 100,
+        throttleMs: 0,
+        fetchImpl: vi.fn(
+          async () =>
+            new Response(streamFromChunks([chunkA, chunkB]), {
+              status: 200,
+              headers: { 'Content-Type': 'application/octet-stream' },
+            }),
+        ),
+        createObjectURL: () => 'blob:small-1',
+        revokeObjectURL: () => undefined,
+        saveObjectURL: () => undefined,
+        scheduleRevoke: scheduler.scheduleRevoke,
+      },
+    )
+
+    expect(result).toEqual({
+      status: 'done',
+      name: 'small.bin',
+      loadedBytes: 10,
+      totalBytes: 10,
+      percent: 100,
+    })
+    expect(progressUpdates.map((item) => item.totalBytes)).toEqual([10, 10, 10, 10])
+    expect(progressUpdates.map((item) => item.loadedBytes)).toEqual([0, 4, 10, 10])
+    expect(progressUpdates.map((item) => item.percent)).toEqual([0, 40, 100, 100])
   })
 
   it('intercepts non-2xx JSON and non-JSON errors without calling createObjectURL or save trigger', async () => {
@@ -359,11 +846,13 @@ describe('executeDownload & createDownloadManager', () => {
     })
 
     let seq = 0
+    const scheduler = createRevokeScheduler()
     const manager = createDownloadManager({
       fetchImpl,
       createObjectURL: () => 'blob:done',
       revokeObjectURL: () => undefined,
       saveObjectURL: () => undefined,
+      scheduleRevoke: scheduler.scheduleRevoke,
       createID: () => `task-${++seq}`,
     })
 
@@ -403,5 +892,6 @@ describe('executeDownload & createDownloadManager', () => {
 
     pendingGate.resolve(new Response(streamFromChunks([]), { status: 200 }))
     await waitUntil(() => manager.pendingCount() === 0)
+    manager.dispose()
   })
 })
