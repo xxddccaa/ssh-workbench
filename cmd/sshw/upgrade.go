@@ -6,22 +6,40 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+
+	"golang.org/x/term"
 )
 
-const defaultRepo = "xxddccaa/ssh-workbench"
+const (
+	defaultRepo = "xxddccaa/ssh-workbench"
+
+	upgradeMetadataTimeout     = 60 * time.Second
+	upgradeDialTimeout         = 15 * time.Second
+	upgradeTLSHandshakeTimeout = 15 * time.Second
+	upgradeHeaderTimeout       = 30 * time.Second
+	upgradeReadIdleTimeout     = 30 * time.Second
+	upgradeProgressInterval    = 200 * time.Millisecond
+	upgradeNonTTYByteStep      = 8 << 20
+	upgradeArchiveLimit        = 128 << 20
+	upgradeSumsLimit           = 1 << 20
+)
 
 var (
 	validRepoPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$`)
@@ -54,10 +72,11 @@ func upgradeCommand(arguments []string) error {
 	if err := validateUpgradeRepo(repoValue); err != nil {
 		return err
 	}
-	client := &http.Client{Timeout: 60 * time.Second}
+	metadataClient := newUpgradeMetadataClient()
+	downloadClient := newUpgradeDownloadClient()
 	tag := strings.TrimSpace(*targetVersion)
 	if tag == "" {
-		resolved, err := latestReleaseTag(client, repoValue)
+		resolved, err := latestReleaseTag(metadataClient, repoValue)
 		if err != nil {
 			return err
 		}
@@ -78,12 +97,16 @@ func upgradeCommand(arguments []string) error {
 	archiveName := fmt.Sprintf("sshw_%s_%s_%s.%s", ver, runtime.GOOS, runtime.GOARCH, ext)
 	baseURL := fmt.Sprintf("https://github.com/%s/releases/download/%s", repoValue, tag)
 	fmt.Printf("正在下载 %s (%s)...\n", archiveName, tag)
-	archiveBytes, err := downloadBytes(client, baseURL+"/"+archiveName, 128<<20)
+	archiveBytes, err := downloadBytesWithProgress(downloadClient, baseURL+"/"+archiveName, upgradeArchiveLimit, downloadOptions{
+		idleTimeout: upgradeReadIdleTimeout,
+		progressOut: os.Stdout,
+		progressTTY: isTerminalWriter(os.Stdout),
+	})
 	if err != nil {
 		return fmt.Errorf("download %s: %w", archiveName, err)
 	}
 	// Fail closed: never install a release binary without a valid SHA256SUMS match.
-	sumsBytes, err := downloadBytes(client, baseURL+"/SHA256SUMS", 1<<20)
+	sumsBytes, err := downloadBytes(metadataClient, baseURL+"/SHA256SUMS", upgradeSumsLimit)
 	if err != nil {
 		return fmt.Errorf("download SHA256SUMS: %w", err)
 	}
@@ -204,6 +227,142 @@ func tagFromReleaseURL(location string) string {
 	return strings.TrimSuffix(tag, "/")
 }
 
+func newUpgradeMetadataClient() *http.Client {
+	return &http.Client{Timeout: upgradeMetadataTimeout}
+}
+
+func newUpgradeDownloadClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = (&net.Dialer{
+		Timeout:   upgradeDialTimeout,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+	transport.TLSHandshakeTimeout = upgradeTLSHandshakeTimeout
+	transport.ResponseHeaderTimeout = upgradeHeaderTimeout
+	return &http.Client{
+		Transport: transport,
+		// No overall Timeout: large archive downloads rely on transport timeouts
+		// above and per-read idle timeout protection during streaming.
+	}
+}
+
+func isTerminalWriter(w io.Writer) bool {
+	file, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	return term.IsTerminal(int(file.Fd()))
+}
+
+type downloadOptions struct {
+	idleTimeout      time.Duration
+	progressOut      io.Writer
+	progressTTY      bool
+	progressInterval time.Duration
+}
+
+type upgradeProgress struct {
+	out           io.Writer
+	tty           bool
+	total         int64
+	interval      time.Duration
+	lastEmit      time.Time
+	lastMilestone int
+	nextByteMark  int64
+	wroteAny      bool
+}
+
+func newUpgradeProgress(out io.Writer, tty bool, total int64, interval time.Duration) *upgradeProgress {
+	if out == nil {
+		return nil
+	}
+	if interval <= 0 {
+		interval = upgradeProgressInterval
+	}
+	return &upgradeProgress{
+		out:           out,
+		tty:           tty,
+		total:         total,
+		interval:      interval,
+		lastMilestone: -1,
+		nextByteMark:  upgradeNonTTYByteStep,
+	}
+}
+
+func progressPercent(current, total int64) int {
+	if total <= 0 {
+		return 0
+	}
+	if current >= total {
+		return 100
+	}
+	return int((current * 100) / total)
+}
+
+func formatMiB(n int64) string {
+	return fmt.Sprintf("%.2f MiB", float64(n)/(1024*1024))
+}
+
+func (p *upgradeProgress) update(current int64) {
+	if p == nil {
+		return
+	}
+	if p.tty {
+		now := time.Now()
+		if p.wroteAny && now.Sub(p.lastEmit) < p.interval {
+			return
+		}
+		p.lastEmit = now
+		p.wroteAny = true
+		if p.total > 0 {
+			fmt.Fprintf(p.out, "\r下载进度：%3d%% (%s / %s)", progressPercent(current, p.total), formatMiB(current), formatMiB(p.total))
+		} else {
+			fmt.Fprintf(p.out, "\r已下载：%s", formatMiB(current))
+		}
+		return
+	}
+	if p.total > 0 {
+		pct := progressPercent(current, p.total)
+		milestone := (pct / 25) * 25
+		if milestone >= 25 && milestone < 100 && milestone > p.lastMilestone {
+			p.lastMilestone = milestone
+			p.wroteAny = true
+			fmt.Fprintf(p.out, "下载进度：%d%% (%s / %s)\n", pct, formatMiB(current), formatMiB(p.total))
+		}
+		return
+	}
+	if current >= p.nextByteMark {
+		p.nextByteMark = ((current / upgradeNonTTYByteStep) + 1) * upgradeNonTTYByteStep
+		p.wroteAny = true
+		fmt.Fprintf(p.out, "已下载：%s\n", formatMiB(current))
+	}
+}
+
+func (p *upgradeProgress) finish(current int64, ok bool) {
+	if p == nil {
+		return
+	}
+	if p.tty {
+		if ok {
+			if p.total > 0 {
+				fmt.Fprintf(p.out, "\r下载进度：100%% (%s / %s)\n", formatMiB(current), formatMiB(p.total))
+			} else {
+				fmt.Fprintf(p.out, "\r已下载：%s\n", formatMiB(current))
+			}
+		} else if p.wroteAny {
+			fmt.Fprintln(p.out)
+		}
+		return
+	}
+	if ok {
+		if p.total > 0 {
+			fmt.Fprintf(p.out, "下载进度：100%% (%s / %s)\n", formatMiB(current), formatMiB(p.total))
+		} else {
+			fmt.Fprintf(p.out, "已下载：%s\n", formatMiB(current))
+		}
+	}
+}
+
 func downloadBytes(client *http.Client, url string, limit int64) ([]byte, error) {
 	request, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
@@ -226,6 +385,106 @@ func downloadBytes(client *http.Client, url string, limit int64) ([]byte, error)
 		return nil, fmt.Errorf("response exceeds %d-byte safety limit", limit)
 	}
 	return data, nil
+}
+
+func downloadBytesWithProgress(client *http.Client, url string, limit int64, opts downloadOptions) ([]byte, error) {
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+	request, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("User-Agent", "sshw/"+version)
+	response, err := client.Do(request)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %s", response.Status)
+	}
+
+	var (
+		timerMu  sync.Mutex
+		timer    *time.Timer
+		finished bool
+		timedOut atomic.Bool
+	)
+	if opts.idleTimeout > 0 {
+		timer = time.AfterFunc(opts.idleTimeout, func() {
+			timerMu.Lock()
+			if finished {
+				timerMu.Unlock()
+				return
+			}
+			timedOut.Store(true)
+			timerMu.Unlock()
+			cancelReq()
+			_ = response.Body.Close()
+		})
+	}
+	stopTimer := func() {
+		timerMu.Lock()
+		finished = true
+		if timer != nil {
+			timer.Stop()
+		}
+		timerMu.Unlock()
+	}
+	defer stopTimer()
+	resetIdle := func() {
+		if timer == nil {
+			return
+		}
+		timerMu.Lock()
+		if !finished && !timedOut.Load() {
+			timer.Reset(opts.idleTimeout)
+		}
+		timerMu.Unlock()
+	}
+
+	progress := newUpgradeProgress(opts.progressOut, opts.progressTTY, response.ContentLength, opts.progressInterval)
+	var data bytes.Buffer
+	if response.ContentLength > 0 && response.ContentLength <= limit {
+		const maxPrealloc = 1 << 20
+		prealloc := response.ContentLength
+		if prealloc > maxPrealloc {
+			prealloc = maxPrealloc
+		}
+		data.Grow(int(prealloc))
+	}
+	buf := make([]byte, 32*1024)
+	reader := io.LimitReader(response.Body, limit+1)
+	completed := false
+	defer func() {
+		progress.finish(int64(data.Len()), completed)
+	}()
+	for {
+		n, readErr := reader.Read(buf)
+		if n > 0 {
+			if int64(data.Len())+int64(n) > limit {
+				return nil, fmt.Errorf("response exceeds %d-byte safety limit", limit)
+			}
+			data.Write(buf[:n])
+			resetIdle()
+			progress.update(int64(data.Len()))
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				break
+			}
+			if timedOut.Load() {
+				return nil, fmt.Errorf("download idle timeout after %s", opts.idleTimeout)
+			}
+			return nil, readErr
+		}
+	}
+	stopTimer()
+	if int64(data.Len()) > limit {
+		return nil, fmt.Errorf("response exceeds %d-byte safety limit", limit)
+	}
+	completed = true
+	return data.Bytes(), nil
 }
 
 func findChecksum(sums []byte, filename string) string {
