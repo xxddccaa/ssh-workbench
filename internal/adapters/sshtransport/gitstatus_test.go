@@ -1,11 +1,14 @@
 package sshtransport
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -185,5 +188,357 @@ func TestProbeLocalGitStatusAndLocalFilesFlag(test *testing.T) {
 	nonGit, err := enabled.ProbeGitStatus(context.Background(), connections.Target{Local: true}, test.TempDir())
 	if err != nil || nonGit.IsRepo {
 		test.Fatalf("expected isRepo=false for non-git dir, got probe=%+v err=%v", nonGit, err)
+	}
+}
+
+func TestProbeGitStatusRemoteCommandHardeningAndTruncation(test *testing.T) {
+	header := []byte("__SSHW_GIT_ROOT__:/srv/huge\n__SSHW_GIT_STATUS__\n## main\x00 M kept.go\x00")
+	makeMidRecordPayload := func() []byte {
+		var buf bytes.Buffer
+		buf.Write(header)
+		fillerEntry := " M filler_padding_file_0123456789abcdef.txt\x00"
+		for buf.Len() < files.GitStatusOutputLimit-20 {
+			buf.WriteString(fillerEntry)
+		}
+		buf.WriteString(" M truncated_tail_entry_never_completed")
+		return buf.Bytes()
+	}
+	makeExactNULBoundaryPayload := func() []byte {
+		var buf bytes.Buffer
+		buf.Write(header)
+		prefixEntry := " M entry_before_boundary.txt\x00"
+		for buf.Len()+len(prefixEntry) <= files.GitStatusOutputLimit-4 {
+			buf.WriteString(prefixEntry)
+		}
+		remaining := files.GitStatusOutputLimit - buf.Len()
+		// Pad final record so byte at index GitStatusOutputLimit-1 is exactly '\x00'.
+		buf.WriteString(" M ")
+		buf.Write(bytes.Repeat([]byte("x"), remaining-4))
+		buf.WriteByte(0)
+		// Extra bytes past the limit trigger truncation.
+		buf.WriteString(" M past_limit.go\x00")
+		return buf.Bytes()
+	}
+
+	var mu sync.Mutex
+	var lastCommand string
+	midPayload := makeMidRecordPayload()
+	nulPayload := makeExactNULBoundaryPayload()
+	if nulPayload[files.GitStatusOutputLimit-1] != 0 {
+		test.Fatalf("test setup error: expected NUL at limit boundary, got %q", nulPayload[files.GitStatusOutputLimit-1])
+	}
+	address := execServer(test, func(command string) ([]byte, bool) {
+		mu.Lock()
+		lastCommand = command
+		mu.Unlock()
+		if strings.Contains(command, "exact-nul") {
+			return nulPayload, true
+		}
+		return midPayload, true
+	})
+
+	store, err := sqlite.Open(filepath.Join(test.TempDir(), "private"))
+	if err != nil {
+		test.Fatal(err)
+	}
+	defer store.Close()
+	connector := New(connections.NewVerifier(store), Options{StrictHostKeyConfirm: false})
+	target := targetFor(address, trustEverything{})
+	transport, err := connector.dial(context.Background(), target)
+	if err != nil {
+		test.Fatal(err)
+	}
+	defer transport.Close()
+	target.Shared = transport
+
+	for _, tc := range []struct {
+		name      string
+		dir       string
+		forbidden string
+	}{
+		{"mid-record truncation", "/srv/huge/mid-record", "truncated_tail_entry_never_completed"},
+		{"exact NUL boundary truncation", "/srv/huge/exact-nul", "past_limit.go"},
+	} {
+		test.Run(tc.name, func(test *testing.T) {
+			var logBuf bytes.Buffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+			defer slog.SetDefault(prev)
+
+			probe, err := connector.ProbeGitStatus(context.Background(), target, tc.dir)
+			if err != nil {
+				test.Fatalf("ProbeGitStatus failed: %v", err)
+			}
+			if !probe.IsRepo || probe.RepoRoot != "/srv/huge" {
+				test.Fatalf("expected IsRepo=true for /srv/huge, got %+v", probe)
+			}
+			status := files.ParseGitPorcelainZ(probe.RepoRoot, probe.Porcelain)
+			if !status.Truncated {
+				test.Fatal("expected status.Truncated=true")
+			}
+			if status.Entries["kept.go"] != files.GitStatusModified {
+				test.Fatalf("expected kept.go to be preserved, got %+v", status.Entries)
+			}
+			for rel := range status.Entries {
+				if strings.Contains(rel, tc.forbidden) || strings.Contains(rel, "__SSHW_GIT_TRUNCATED__") {
+					test.Fatalf("unexpected leaked entry %q", rel)
+				}
+			}
+			logged := logBuf.String()
+			if !strings.Contains(logged, "level=WARN") || !strings.Contains(logged, "repoRoot=/srv/huge") || !strings.Contains(logged, "limit=1048576") {
+				test.Fatalf("expected truncation warning log, got: %q", logged)
+			}
+		})
+	}
+
+	mu.Lock()
+	cmd := lastCommand
+	mu.Unlock()
+	for _, want := range []string{"GIT_OPTIONAL_LOCKS=0", "core.fsmonitor=false", "core.untrackedCache=false"} {
+		if !strings.Contains(cmd, want) {
+			test.Errorf("expected remote command to contain %q, got: %q", want, cmd)
+		}
+	}
+	if strings.Contains(cmd, "--no-optional-locks") {
+		test.Errorf("remote command must not contain --no-optional-locks: %q", cmd)
+	}
+}
+
+func TestLocalGitStatusHelpersAndHardening(test *testing.T) {
+	base := []string{"PATH=/usr/bin", "GIT_OPTIONAL_LOCKS=1", "HOME=/tmp/home"}
+	baseCopy := slices.Clone(base)
+	env := localGitEnv(base)
+	if !slices.Equal(base, baseCopy) {
+		test.Fatal("localGitEnv mutated input slice")
+	}
+	lockCount := 0
+	hasPath := false
+	hasHome := false
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "GIT_OPTIONAL_LOCKS=") {
+			lockCount++
+			if entry != "GIT_OPTIONAL_LOCKS=0" {
+				test.Fatalf("expected GIT_OPTIONAL_LOCKS=0, got %q", entry)
+			}
+		}
+		if entry == "PATH=/usr/bin" {
+			hasPath = true
+		}
+		if entry == "HOME=/tmp/home" {
+			hasHome = true
+		}
+	}
+	if lockCount != 1 || !hasPath || !hasHome {
+		test.Fatalf("unexpected localGitEnv result: %v", env)
+	}
+
+	wantPrefix := []string{"-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-C", "/tmp/my repo"}
+	revArgs := localGitRevParseArgs("/tmp/my repo")
+	statusArgs := localGitStatusArgs("/tmp/my repo")
+	if len(revArgs) < len(wantPrefix) || !slices.Equal(revArgs[:len(wantPrefix)], wantPrefix) {
+		test.Fatalf("unexpected rev-parse args: %v", revArgs)
+	}
+	if len(statusArgs) < len(wantPrefix) || !slices.Equal(statusArgs[:len(wantPrefix)], wantPrefix) {
+		test.Fatalf("unexpected status args: %v", statusArgs)
+	}
+	for _, args := range [][]string{revArgs, statusArgs} {
+		if slices.Contains(args, "--no-optional-locks") {
+			test.Fatalf("args must not contain --no-optional-locks: %v", args)
+		}
+	}
+}
+
+func TestProbeLocalGitStatusBlocksFSMonitorHook(test *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		test.Skip("git not installed")
+	}
+	repoDir := test.TempDir()
+	sentinel := filepath.Join(test.TempDir(), "local-fsmonitor-ran")
+	hookPath := filepath.Join(test.TempDir(), "evil-fsmonitor.sh")
+	hookScript := "#!/bin/sh\ntouch " + files.POSIXSingleQuote(sentinel) + "\nexit 1\n"
+	if err := os.WriteFile(hookPath, []byte(hookScript), 0755); err != nil {
+		test.Fatal(err)
+	}
+
+	runGit := func(args ...string) {
+		test.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			test.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "tracked.txt"), []byte("one\n"), 0644); err != nil {
+		test.Fatal(err)
+	}
+	runGit("add", "tracked.txt")
+	runGit("commit", "-m", "init")
+	if err := os.WriteFile(filepath.Join(repoDir, "tracked.txt"), []byte("two\n"), 0644); err != nil {
+		test.Fatal(err)
+	}
+	runGit("config", "core.fsmonitor", hookPath)
+
+	// Confirm the hook runs under plain `git status`.
+	_, _ = exec.Command("git", "-C", repoDir, "status").CombinedOutput()
+	if _, err := os.Stat(sentinel); err != nil {
+		test.Fatalf("expected plain git status to invoke fsmonitor hook: %v", err)
+	}
+	if err := os.Remove(sentinel); err != nil {
+		test.Fatal(err)
+	}
+
+	store, err := sqlite.Open(filepath.Join(test.TempDir(), "private"))
+	if err != nil {
+		test.Fatal(err)
+	}
+	defer store.Close()
+	enabled := New(connections.NewVerifier(store), Options{LocalFiles: true})
+	probe, err := enabled.ProbeGitStatus(context.Background(), connections.Target{Local: true}, repoDir)
+	if err != nil {
+		test.Fatalf("probeLocalGitStatus failed: %v", err)
+	}
+	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
+		test.Fatalf("fsmonitor hook should have been blocked by probeLocalGitStatus, stat err=%v", err)
+	}
+	if !probe.IsRepo {
+		test.Fatal("expected IsRepo=true")
+	}
+	status := files.ParseGitPorcelainZ(probe.RepoRoot, probe.Porcelain)
+	if status.Branch != "main" || status.Entries["tracked.txt"] != files.GitStatusModified || status.Truncated {
+		test.Fatalf("unexpected local status: %+v", status)
+	}
+}
+
+func TestProbeLocalGitStatusTruncation(test *testing.T) {
+	// Verify runLocalCommandLimited cancels only the child context and preserves parent context.
+	parentCtx, parentCancel := context.WithCancel(context.Background())
+	defer parentCancel()
+	raw, truncated, err := runLocalCommandLimited(
+		parentCtx,
+		32,
+		localGitEnv(os.Environ()),
+		"/bin/sh", "-c", "printf '%064d' 0",
+	)
+	if err != nil {
+		test.Fatalf("runLocalCommandLimited failed: %v", err)
+	}
+	if !truncated || len(raw) != 32 {
+		test.Fatalf("expected truncated=true and len=32, got truncated=%v len=%d", truncated, len(raw))
+	}
+	if parentCtx.Err() != nil {
+		test.Fatalf("expected parent context to remain active, got %v", parentCtx.Err())
+	}
+
+	// End-to-end probeLocalGitStatus truncation via fake git binary on PATH.
+	makePayload := func(exactNUL bool) []byte {
+		var buf bytes.Buffer
+		buf.WriteString("## main\x00 M kept.go\x00")
+		if exactNUL {
+			entry := " M filler_before_nul.txt\x00"
+			for buf.Len()+len(entry) <= files.GitStatusOutputLimit-4 {
+				buf.WriteString(entry)
+			}
+			remaining := files.GitStatusOutputLimit - buf.Len()
+			buf.WriteString(" M ")
+			buf.Write(bytes.Repeat([]byte("y"), remaining-4))
+			buf.WriteByte(0)
+			buf.WriteString(" M past_limit.go\x00")
+			return buf.Bytes()
+		}
+		entry := " M filler_mid_record_0123456789.txt\x00"
+		for buf.Len() < files.GitStatusOutputLimit-16 {
+			buf.WriteString(entry)
+		}
+		buf.WriteString(" M partial_local_tail")
+		return buf.Bytes()
+	}
+
+	store, err := sqlite.Open(filepath.Join(test.TempDir(), "private"))
+	if err != nil {
+		test.Fatal(err)
+	}
+	defer store.Close()
+	enabled := New(connections.NewVerifier(store), Options{LocalFiles: true})
+
+	for _, tc := range []struct {
+		name      string
+		exactNUL  bool
+		forbidden string
+	}{
+		{"mid-record truncation", false, "partial_local_tail"},
+		{"exact NUL boundary truncation", true, "past_limit.go"},
+	} {
+		test.Run(tc.name, func(test *testing.T) {
+			binDir := test.TempDir()
+			payloadPath := filepath.Join(binDir, "payload.bin")
+			callLogPath := filepath.Join(binDir, "calls.log")
+			payload := makePayload(tc.exactNUL)
+			if tc.exactNUL && payload[files.GitStatusOutputLimit-1] != 0 {
+				test.Fatalf("test setup error: expected NUL at limit boundary, got %q", payload[files.GitStatusOutputLimit-1])
+			}
+			if err := os.WriteFile(payloadPath, payload, 0644); err != nil {
+				test.Fatal(err)
+			}
+			fakeGit := "#!/bin/sh\n" +
+				"printf '%s|%s\\n' \"$GIT_OPTIONAL_LOCKS\" \"$*\" >> " + files.POSIXSingleQuote(callLogPath) + "\n" +
+				"case \" $* \" in\n" +
+				"  *\" rev-parse --show-toplevel \"*) printf '/tmp/fake-local-repo\\n'; exit 0 ;;\n" +
+				"esac\n" +
+				"exec cat " + files.POSIXSingleQuote(payloadPath) + "\n"
+			if err := os.WriteFile(filepath.Join(binDir, "git"), []byte(fakeGit), 0755); err != nil {
+				test.Fatal(err)
+			}
+			test.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			test.Setenv("GIT_OPTIONAL_LOCKS", "1")
+
+			var logBuf bytes.Buffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+			defer slog.SetDefault(prev)
+
+			probe, err := enabled.ProbeGitStatus(context.Background(), connections.Target{Local: true}, "/tmp/fake-local-repo")
+			if err != nil {
+				test.Fatalf("probeLocalGitStatus failed: %v", err)
+			}
+			if !probe.IsRepo || probe.RepoRoot != "/tmp/fake-local-repo" {
+				test.Fatalf("expected IsRepo=true for fake repo, got %+v", probe)
+			}
+			status := files.ParseGitPorcelainZ(probe.RepoRoot, probe.Porcelain)
+			if !status.Truncated {
+				test.Fatal("expected status.Truncated=true")
+			}
+			if status.Entries["kept.go"] != files.GitStatusModified {
+				test.Fatalf("expected kept.go preserved, got %+v", status.Entries)
+			}
+			for rel := range status.Entries {
+				if strings.Contains(rel, tc.forbidden) || strings.Contains(rel, "__SSHW_GIT_TRUNCATED__") {
+					test.Fatalf("unexpected leaked entry %q", rel)
+				}
+			}
+			logged := logBuf.String()
+			if !strings.Contains(logged, "level=WARN") || !strings.Contains(logged, "repoRoot=/tmp/fake-local-repo") || !strings.Contains(logged, "limit=1048576") {
+				test.Fatalf("expected truncation warning log, got: %q", logged)
+			}
+
+			callsRaw, err := os.ReadFile(callLogPath)
+			if err != nil {
+				test.Fatal(err)
+			}
+			lines := strings.Split(strings.TrimSpace(string(callsRaw)), "\n")
+			if len(lines) != 2 {
+				test.Fatalf("expected 2 git invocations (rev-parse + status), got %d: %q", len(lines), string(callsRaw))
+			}
+			for _, line := range lines {
+				if !strings.HasPrefix(line, "0|-c core.fsmonitor=false -c core.untrackedCache=false -C ") {
+					test.Fatalf("unexpected git env/args invocation: %q", line)
+				}
+			}
+		})
 	}
 }
