@@ -93,6 +93,7 @@ import {
 import { TerminalPane } from '../features/terminal/ui/terminal-pane'
 import { FilePanel } from '../features/files/file-panel'
 import { useTransfers } from '../features/transfers/use-transfers'
+import { useDownloads } from '../features/transfers/use-downloads'
 import { TunnelBadgeButton } from '../features/tunnels/tunnel-badge-button'
 import type { CommandTarget } from '../features/snippets/snippet-panel'
 import type { PaletteItem } from '../features/palette/palette-items'
@@ -300,8 +301,14 @@ export function Workbench({
   } | null>(null)
   const editorDirty = useRef(false)
   const directAttempt = useAttempt()
-  const transfers = useTransfers()
   const notice = useNotice()
+  const transfers = useTransfers()
+  const downloads = useDownloads({
+    onError: (task, errorMessage) => {
+      const actionLabel = task.kind === 'archive' ? '打包下载' : '下载'
+      notice(`${actionLabel} ${task.name} 失败：${errorMessage}`)
+    },
+  })
   const queries = useQueryClient()
   const hostsQuery = useQuery({ queryKey: ['hosts'], queryFn: api.hosts })
   const sshConfigQuery = useQuery({
@@ -1081,8 +1088,8 @@ export function Workbench({
     const tab = tabs.find((candidate) => candidate.key === key)
     if (!tab) return
     const info = tabTerminalInfo(tab)
-    if (info && transfers.pending(info.id)) {
-      notice('此会话仍有上传任务，请等待完成或在任务抽屉中取消后关闭。')
+    if (info && (transfers.pending(info.id) || downloads.pending(info.id))) {
+      notice('此会话仍有传输任务，请等待完成或在任务抽屉中取消后关闭。')
       return
     }
     if (info && editor?.terminalID === info.id && !canCloseEditor()) return
@@ -1290,9 +1297,9 @@ export function Workbench({
   const oldSessions = (retained.data ?? []).filter(
     (session) => !live.has(session.id) && !session.attached && session.status !== 'closed',
   )
-  const pendingCount = transfers.transfers.filter((transfer) =>
-    ['queued', 'uploading'].includes(transfer.status),
-  ).length
+  const pendingCount =
+    transfers.transfers.filter((transfer) => ['queued', 'uploading'].includes(transfer.status))
+      .length + downloads.pendingCount
   const connectedHosts = useMemo(
     () => new Set(tabs.filter((tab) => Boolean(tabTerminalInfo(tab))).map((tab) => tab.host.id)),
     [tabs],
@@ -1885,6 +1892,16 @@ export function Workbench({
           }
         }}
         onUpload={(items, directory) => prepareUpload(active, items, directory)}
+        onDownload={(entry) => {
+          downloads.start({
+            terminalID: activeSession.info.id,
+            host: active.host.name,
+            path: entry.path,
+            kind: entry.directory ? 'archive' : 'file',
+            name: entry.name,
+          })
+          setDrawer('transfers')
+        }}
         onEdit={(path) => {
           if (editor && !canCloseEditor()) return
           editorDirty.current = false
@@ -2272,9 +2289,12 @@ export function Workbench({
             {drawer === 'transfers' && (
               <TransferDrawer
                 transfers={transfers.transfers}
+                downloads={downloads.downloads}
                 onCancel={transfers.cancel}
+                onCancelDownload={downloads.cancel}
                 onRetry={transfers.retry}
                 onClear={transfers.clearFinished}
+                onClearDownloads={downloads.clearFinished}
                 onClose={() => setDrawer(null)}
               />
             )}
@@ -2408,6 +2428,16 @@ export function Workbench({
               (item) => tabTerminalInfo(item)?.id === peekTarget.terminalID,
             )
             if (targetTab) openInVSCode(targetTab.host, directory, notice)
+          }}
+          onDownload={(path, name) => {
+            downloads.start({
+              terminalID: peekTarget.terminalID,
+              host: peekTarget.hostName,
+              path,
+              kind: 'file',
+              name,
+            })
+            setDrawer('transfers')
           }}
           isPathPinned={(path) => {
             const targetTab = tabsRef.current.find(

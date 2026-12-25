@@ -124,6 +124,7 @@ export interface FileTreeHandlers {
   onPreview?: (path: string) => void
   onCopyPath: (path: string) => void
   onInsertPath?: (path: string) => void
+  onDownload?: (entry: FileEntry) => void
   onChmod: (entry: FileEntry) => void
   onRename: (entry: FileEntry) => void
   onDelete: (entry: FileEntry) => void
@@ -150,6 +151,7 @@ function FileTreeRows({
     onPreview,
     onCopyPath,
     onInsertPath,
+    onDownload,
     onChmod,
     onRename,
     onDelete,
@@ -310,16 +312,38 @@ function FileTreeRows({
                   </button>
                   {!entry.symlink &&
                     (entry.directory ? (
-                      <a
-                        href={api.archiveURL(terminalID, entry.path)}
-                        download
-                        draggable={false}
+                      onDownload ? (
+                        <button
+                          type="button"
+                          className="icon-button"
+                          title={`打包下载 ${entry.name}（zip，跳过符号链接）`}
+                          aria-label={`打包下载 ${entry.name}`}
+                          onClick={() => onDownload(entry)}
+                        >
+                          <FileArchive size={12} />
+                        </button>
+                      ) : (
+                        <a
+                          href={api.archiveURL(terminalID, entry.path)}
+                          download
+                          draggable={false}
+                          className="icon-button"
+                          title={`打包下载 ${entry.name}（zip，跳过符号链接）`}
+                          aria-label={`打包下载 ${entry.name}`}
+                        >
+                          <FileArchive size={12} />
+                        </a>
+                      )
+                    ) : onDownload ? (
+                      <button
+                        type="button"
                         className="icon-button"
-                        title={`打包下载 ${entry.name}（zip，跳过符号链接）`}
-                        aria-label={`打包下载 ${entry.name}`}
+                        title={`下载 ${entry.name}`}
+                        aria-label={`下载 ${entry.name}`}
+                        onClick={() => onDownload(entry)}
                       >
-                        <FileArchive size={12} />
-                      </a>
+                        <Download size={12} />
+                      </button>
                     ) : (
                       <a
                         href={api.downloadURL(terminalID, entry.path)}
