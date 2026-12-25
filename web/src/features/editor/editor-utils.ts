@@ -23,7 +23,9 @@ export function isEditorContentDirty(
   content: string,
   baselineContent: string,
   convertedToLF: boolean,
+  lockedReadOnly = false,
 ): boolean {
+  if (lockedReadOnly) return false
   if (convertedToLF) return true
   if (content === baselineContent) return false
   if (!content.includes('\r')) return content !== baselineContent

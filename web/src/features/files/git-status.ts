@@ -288,6 +288,61 @@ export function forgetRepoRoot(knownRoots: readonly string[], repoRoot: string):
   return knownRoots.filter((item) => normalizeGitPath(item) !== normalizedRoot)
 }
 
+export interface GitStatusCacheUpdate {
+  nestedRootToWrite: string | null
+  valueForActiveKey: GitStatusResponse
+  outerAction: 'none' | 'invalidate' | 'remove'
+}
+
+const EMPTY_NON_REPO_STATUS: GitStatusResponse = {
+  isRepo: false,
+  repoRoot: '',
+  branch: '',
+  detached: false,
+  ahead: 0,
+  behind: 0,
+  changedCount: 0,
+  entries: {},
+  directories: {},
+}
+
+/**
+ * Decides how to store a fetched git-status response without allowing a nested
+ * repository probe to overwrite and pollute an outer repoRoot cache entry.
+ */
+export function planGitStatusCacheUpdate(
+  result: GitStatusResponse,
+  activeCacheKey: string,
+  matchedRepoRoot: string | null,
+  previousOuterData?: GitStatusResponse,
+): GitStatusCacheUpdate {
+  if (!result.isRepo || !result.repoRoot) {
+    return {
+      nestedRootToWrite: null,
+      valueForActiveKey: result,
+      outerAction: 'none',
+    }
+  }
+  const normalizedRoot = normalizeGitPath(result.repoRoot)
+  const nestedInsideOuter = Boolean(matchedRepoRoot && normalizedRoot !== matchedRepoRoot)
+  if (nestedInsideOuter) {
+    const hasValidOuterData = Boolean(
+      previousOuterData?.isRepo &&
+        normalizeGitPath(previousOuterData.repoRoot) === matchedRepoRoot,
+    )
+    return {
+      nestedRootToWrite: normalizedRoot,
+      valueForActiveKey: hasValidOuterData ? previousOuterData! : EMPTY_NON_REPO_STATUS,
+      outerAction: hasValidOuterData ? 'invalidate' : 'remove',
+    }
+  }
+  return {
+    nestedRootToWrite: normalizedRoot && normalizedRoot !== activeCacheKey ? normalizedRoot : null,
+    valueForActiveKey: result,
+    outerAction: 'none',
+  }
+}
+
 export function formatGitBranchLabel(gitStatus: Pick<GitStatusResponse, 'branch' | 'detached'>): string {
   if (gitStatus.detached) return 'HEAD (游离)'
   return gitStatus.branch || 'HEAD'

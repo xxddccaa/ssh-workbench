@@ -2240,6 +2240,10 @@ export function Workbench({
                     editorSplitRef.current = null
                     setResizingEditor(false)
                   }}
+                  onLostPointerCapture={() => {
+                    editorSplitRef.current = null
+                    setResizingEditor(false)
+                  }}
                   onDoubleClick={() => setEditorSplitRatio(50)}
                 />
               )}

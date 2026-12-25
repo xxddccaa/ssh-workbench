@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { FileEntry, GitStatusResponse } from '../../shared/api/types'
-import { matchesFileSearch, splitSearchHighlight } from './file-tree'
+import { filterTreeEntriesForSearch, matchesFileSearch, splitSearchHighlight } from './file-tree'
 import {
   bubbleDirectoryStatuses,
   filterEntriesByGitChanges,
@@ -10,6 +10,7 @@ import {
   getGitStatusMeta,
   gitStatusPriority,
   higherGitStatus,
+  planGitStatusCacheUpdate,
   rememberRepoRoot,
   resolveEntryGitDecoration,
   toRepoRelativePath,
@@ -321,5 +322,109 @@ describe('subtree search filtering and highlight splitting', () => {
       { text: 'panel', match: true },
       { text: '.tsx', match: false },
     ])
+  })
+
+  it('keeps expanded non-symlink subdirectories visible when searching deeper levels', () => {
+    const expanded = new Set([
+      '/workspace/src',
+      '/workspace/src/features',
+      '/workspace/src/features/editor',
+      '/workspace/src/linked-dir',
+    ])
+    const entries: FileEntry[] = [
+      makeEntry({ name: 'features', path: '/workspace/src/features', directory: true }),
+      makeEntry({ name: 'collapsed', path: '/workspace/src/collapsed', directory: true }),
+      makeEntry({
+        name: 'linked-dir',
+        path: '/workspace/src/linked-dir',
+        directory: true,
+        symlink: true,
+      }),
+      makeEntry({ name: '.hidden-dir', path: '/workspace/src/.hidden-dir', directory: true }),
+      makeEntry({ name: 'editor-panel.tsx', path: '/workspace/src/editor-panel.tsx' }),
+      makeEntry({ name: 'other.ts', path: '/workspace/src/other.ts' }),
+    ]
+
+    expect(filterTreeEntriesForSearch(entries, true, 'panel', expanded).map((e) => e.name)).toEqual(
+      ['features', 'editor-panel.tsx'],
+    )
+    expect(
+      filterTreeEntriesForSearch(entries, false, '', new Set()).map((e) => e.name),
+    ).toEqual(['features', 'collapsed', 'linked-dir', 'editor-panel.tsx', 'other.ts'])
+    // Hidden expanded dirs stay hidden when hidden=false.
+    const hiddenExpanded = new Set(['/workspace/src/.hidden-dir'])
+    expect(
+      filterTreeEntriesForSearch(entries, false, 'panel', hiddenExpanded).map((e) => e.name),
+    ).toEqual(['editor-panel.tsx'])
+  })
+})
+
+describe('planGitStatusCacheUpdate', () => {
+  const outerStatus: GitStatusResponse = {
+    isRepo: true,
+    repoRoot: '/workspace/monorepo',
+    branch: 'main',
+    detached: false,
+    ahead: 0,
+    behind: 0,
+    changedCount: 1,
+    entries: { 'README.md': 'modified' },
+    directories: {},
+  }
+  const nestedStatus: GitStatusResponse = {
+    isRepo: true,
+    repoRoot: '/workspace/monorepo/packages/subrepo',
+    branch: 'feat/sub',
+    detached: false,
+    ahead: 1,
+    behind: 0,
+    changedCount: 1,
+    entries: { 'index.ts': 'modified' },
+    directories: {},
+  }
+
+  it('prevents nested repository results from overwriting the outer repoRoot cache entry', () => {
+    const withOuter = planGitStatusCacheUpdate(
+      nestedStatus,
+      '/workspace/monorepo',
+      '/workspace/monorepo',
+      outerStatus,
+    )
+    expect(withOuter.nestedRootToWrite).toBe('/workspace/monorepo/packages/subrepo')
+    expect(withOuter.valueForActiveKey).toBe(outerStatus)
+    expect(withOuter.outerAction).toBe('invalidate')
+
+    const withoutOuter = planGitStatusCacheUpdate(
+      nestedStatus,
+      '/workspace/monorepo',
+      '/workspace/monorepo',
+      undefined,
+    )
+    expect(withoutOuter.nestedRootToWrite).toBe('/workspace/monorepo/packages/subrepo')
+    expect(withoutOuter.valueForActiveKey.isRepo).toBe(false)
+    expect(withoutOuter.valueForActiveKey.repoRoot).toBe('')
+    expect(withoutOuter.outerAction).toBe('remove')
+  })
+
+  it('writes normal repo discoveries without touching unrelated outer keys', () => {
+    const initial = planGitStatusCacheUpdate(
+      outerStatus,
+      '/workspace/monorepo/src',
+      null,
+      undefined,
+    )
+    expect(initial.nestedRootToWrite).toBe('/workspace/monorepo')
+    expect(initial.valueForActiveKey).toBe(outerStatus)
+    expect(initial.outerAction).toBe('none')
+
+    const sameRoot = planGitStatusCacheUpdate(
+      outerStatus,
+      '/workspace/monorepo',
+      '/workspace/monorepo',
+      outerStatus,
+    )
+    expect(sameRoot.nestedRootToWrite).toBeNull()
+    expect(sameRoot.valueForActiveKey).toBe(outerStatus)
+    expect(sameRoot.outerAction).toBe('none')
   })
 })

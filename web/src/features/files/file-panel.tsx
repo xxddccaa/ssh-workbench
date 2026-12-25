@@ -38,13 +38,19 @@ import { fromDataTransfer, fromFileList, type UploadItem } from '../../shared/li
 import { Modal } from '../../shared/ui/modal'
 import { useNotice } from '../../shared/ui/notices'
 import { isRenderablePath } from '../peek/preview-kind'
-import { FileTreeRoot, matchesFileSearch, sortEntries, type SortKey } from './file-tree'
+import {
+  FileTreeRoot,
+  filterTreeEntriesForSearch,
+  sortEntries,
+  type SortKey,
+} from './file-tree'
 import {
   filterEntriesByGitChanges,
   findMatchingRepoRoot,
   forgetRepoRoot,
   formatGitBranchLabel,
   normalizeGitPath,
+  planGitStatusCacheUpdate,
   rememberRepoRoot,
 } from './git-status'
 
@@ -163,27 +169,46 @@ export function FilePanel({
     queryKey: ['files', terminalID, 'git-status', gitStatusCacheKey],
     queryFn: async ({ signal }) => {
       const targetDir = currentDir!
+      const activeKey = gitStatusCacheKey
+      const outerRoot = matchedRepoRoot
+      const queryKey = ['files', terminalID, 'git-status', activeKey] as const
+      const previousOuterData = queries.getQueryData<typeof gitStatusQuery.data>(queryKey)
       const result = await api.gitStatus(terminalID, targetDir, signal)
-      if (!signal.aborted) {
-        if (result.isRepo && result.repoRoot) {
-          const normalizedRoot = normalizeGitPath(result.repoRoot)
-          if (normalizedRoot && normalizedRoot !== gitStatusCacheKey) {
-            queries.setQueryData(['files', terminalID, 'git-status', normalizedRoot], result)
-          }
-          setKnownRepoRoots((previous) => {
-            const current = previous[terminalID] ?? []
-            const next = rememberRepoRoot(current, normalizedRoot)
-            return next === current ? previous : { ...previous, [terminalID]: next }
-          })
-        } else if (matchedRepoRoot) {
-          setKnownRepoRoots((previous) => {
-            const current = previous[terminalID] ?? []
-            const next = forgetRepoRoot(current, matchedRepoRoot)
-            return next === current ? previous : { ...previous, [terminalID]: next }
-          })
+      if (signal.aborted) return result
+      const plan = planGitStatusCacheUpdate(result, activeKey, outerRoot, previousOuterData)
+      if (result.isRepo && result.repoRoot) {
+        const normalizedRoot = normalizeGitPath(result.repoRoot)
+        if (plan.nestedRootToWrite) {
+          queries.setQueryData(['files', terminalID, 'git-status', plan.nestedRootToWrite], result)
         }
+        setKnownRepoRoots((previous) => {
+          const current = previous[terminalID] ?? []
+          const next = rememberRepoRoot(current, normalizedRoot)
+          return next === current ? previous : { ...previous, [terminalID]: next }
+        })
+      } else if (outerRoot) {
+        setKnownRepoRoots((previous) => {
+          const current = previous[terminalID] ?? []
+          const next = forgetRepoRoot(current, outerRoot)
+          return next === current ? previous : { ...previous, [terminalID]: next }
+        })
       }
-      return result
+      if (plan.outerAction === 'invalidate') {
+        const snapshot = plan.valueForActiveKey
+        setTimeout(() => {
+          if (queries.getQueryData(queryKey) === snapshot) {
+            void queries.invalidateQueries({ queryKey, exact: true, refetchType: 'none' })
+          }
+        }, 0)
+      } else if (plan.outerAction === 'remove') {
+        setTimeout(() => {
+          const latest = queries.getQueryData<typeof gitStatusQuery.data>(queryKey)
+          if (latest && !latest.isRepo && latest.repoRoot === '') {
+            queries.removeQueries({ queryKey, exact: true })
+          }
+        }, 0)
+      }
+      return plan.valueForActiveKey
     },
     enabled: Boolean(currentDir),
     retry: false,
@@ -374,14 +399,12 @@ export function FilePanel({
     }
   }
   const entries = useMemo(() => {
-    const trimmedSearch = search.trim()
-    const matched =
-      listing.data?.entries.filter((entry) => {
-        if (!hidden && entry.name.startsWith('.')) return false
-        if (!trimmedSearch) return true
-        if (entry.directory && !entry.symlink && expanded.has(entry.path)) return true
-        return matchesFileSearch(entry.name, trimmedSearch)
-      }) ?? []
+    const matched = filterTreeEntriesForSearch(
+      listing.data?.entries ?? [],
+      hidden,
+      search,
+      expanded,
+    )
     const gitFiltered = filterEntriesByGitChanges(matched, gitStatus, activeOnlyChanged)
     return sortEntries(gitFiltered, sortKey, ascending)
   }, [listing.data, hidden, search, expanded, gitStatus, activeOnlyChanged, sortKey, ascending])
@@ -970,7 +993,7 @@ export function FilePanel({
                 <span>预览</span>
               </button>
             )}
-            <div className="file-context-menu-separator" role="separator" />
+            {!entry.symlink && <div className="file-context-menu-separator" role="separator" />}
             <button
               type="button"
               role="menuitem"

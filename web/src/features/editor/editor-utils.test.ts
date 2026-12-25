@@ -38,4 +38,16 @@ describe('isEditorContentDirty', () => {
     expect(isEditorContentDirty(converted, baseline, false)).toBe(false)
     expect(isEditorContentDirty(converted, baseline, true)).toBe(true)
   })
+
+  it('never reports dirty while locked read-only for mixed endings even if Monaco normalizes lone CR', () => {
+    const mixed = 'a\r\nb\nc\rd'
+    const baseline = normalizeLineEndingsForCompare(mixed)
+    const monacoNormalized = 'a\nb\nc\nd'
+    // Without the read-only lock, lone CR normalization differs from baseline.
+    expect(isEditorContentDirty(monacoNormalized, baseline, false, false)).toBe(true)
+    // While locked read-only (isMixedLocked=true), dirty must stay false.
+    expect(isEditorContentDirty(monacoNormalized, baseline, false, true)).toBe(false)
+    // After explicitly converting to LF, the lock clears and dirty turns true.
+    expect(isEditorContentDirty(convertMixedToLF(mixed), baseline, true, false)).toBe(true)
+  })
 })

@@ -83,7 +83,9 @@ export function EditorPanel({
   const isMixedLocked = document?.lineEnding === 'mixed' && !convertedToLF
   const effectiveLineEnding = convertedToLF ? 'lf' : document?.lineEnding
   const dirty =
-    document !== null && isEditorContentDirty(content, baselineContent, convertedToLF)
+    document !== null &&
+    !isMixedLocked &&
+    isEditorContentDirty(content, baselineContent, convertedToLF, isMixedLocked)
   useEffect(() => {
     setPreviewing(false)
     setConvertedToLF(false)
@@ -294,6 +296,7 @@ export function EditorPanel({
               theme={theme}
               readOnly={saving || isMixedLocked}
               onChange={(value) => {
+                if (isMixedLocked) return
                 setContent(value)
                 setSaved(false)
               }}

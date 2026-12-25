@@ -32,6 +32,21 @@ export interface HighlightSegment {
   match: boolean
 }
 
+export function filterTreeEntriesForSearch(
+  entries: readonly FileEntry[],
+  hidden: boolean,
+  search: string,
+  expanded: ReadonlySet<string>,
+): FileEntry[] {
+  const trimmedSearch = search.trim()
+  return entries.filter((entry) => {
+    if (!hidden && entry.name.startsWith('.')) return false
+    if (!trimmedSearch) return true
+    if (entry.directory && !entry.symlink && expanded.has(entry.path)) return true
+    return matchesFileSearch(entry.name, trimmedSearch)
+  })
+}
+
 export function matchesFileSearch(name: string, search: string): boolean {
   const needle = search.trim().toLocaleLowerCase()
   if (!needle) return true
@@ -392,12 +407,12 @@ function LazyFileTreeBranch({
   })
 
   const entries = useMemo(() => {
-    const visible =
-      listing.data?.entries.filter(
-        (entry) =>
-          (handlers.hidden || !entry.name.startsWith('.')) &&
-          matchesFileSearch(entry.name, handlers.search),
-      ) ?? []
+    const visible = filterTreeEntriesForSearch(
+      listing.data?.entries ?? [],
+      handlers.hidden,
+      handlers.search,
+      handlers.expanded,
+    )
     const gitFiltered = filterEntriesByGitChanges(
       visible,
       handlers.gitStatus,
@@ -408,6 +423,7 @@ function LazyFileTreeBranch({
     listing.data,
     handlers.hidden,
     handlers.search,
+    handlers.expanded,
     handlers.gitStatus,
     handlers.onlyChanged,
     handlers.sortKey,
