@@ -195,6 +195,16 @@ func TestPOSIXSingleQuoteAndCommandSafety(test *testing.T) {
 		"/tmp/`id`",
 		`/tmp/中文 目录/"quotes"`,
 		`/tmp/a'b'c`,
+		`/repo/\';id;#`,
+		`/repo/;id;#`,
+		`/repo/dir!bang`,
+		`/srv/demo/sub's "dir"`,
+	}
+	cmd := BuildGitStatusCommand()
+	for _, forbidden := range []string{"!", `\'`, `\\`} {
+		if strings.Contains(cmd, forbidden) {
+			test.Fatalf("BuildGitStatusCommand must not contain %q for fish/csh/tcsh safety: %q", forbidden, cmd)
+		}
 	}
 	for _, dir := range dangerous {
 		quoted := POSIXSingleQuote(dir)
@@ -209,10 +219,17 @@ func TestPOSIXSingleQuoteAndCommandSafety(test *testing.T) {
 		if string(out) != dir {
 			test.Fatalf("round-trip mismatch: got %q, want %q", string(out), dir)
 		}
-		cmd := BuildGitStatusCommand(dir)
-		if !strings.HasSuffix(cmd, " _ "+quoted) {
-			test.Fatalf("command did not pass quoted arg as positional $1: %q", cmd)
+		if strings.Contains(cmd, dir) {
+			test.Fatalf("BuildGitStatusCommand must not interpolate directory %q: %q", dir, cmd)
 		}
+	}
+	for _, fragment := range []string{`;id;#`, `dir!bang`, `sub's`} {
+		if strings.Contains(cmd, fragment) {
+			test.Fatalf("BuildGitStatusCommand leaked fragment %q: %q", fragment, cmd)
+		}
+	}
+	if !strings.HasPrefix(cmd, "sh -c '") || !strings.HasSuffix(cmd, "'") || strings.Count(cmd, "'") != 2 {
+		test.Fatalf("expected single static sh -c '...' command with no embedded single quotes, got: %q", cmd)
 	}
 }
 
@@ -346,9 +363,11 @@ func TestBuildGitStatusCommandRealTempRepoIntegration(test *testing.T) {
 		test.Fatal(err)
 	}
 
-	// Run the exact remote shell command locally through /bin/sh to verify end-to-end compatibility.
+	// Run the exact static remote shell command locally through /bin/sh with directory passed via stdin.
 	subDir := filepath.Join(repoDir, "src")
-	raw, err := exec.Command("/bin/sh", "-c", BuildGitStatusCommand(subDir)).Output()
+	cmd := exec.Command("/bin/sh", "-c", BuildGitStatusCommand())
+	cmd.Stdin = strings.NewReader(subDir + "\n")
+	raw, err := cmd.Output()
 	if err != nil {
 		test.Fatalf("remote command failed: %v", err)
 	}
@@ -381,9 +400,38 @@ func TestBuildGitStatusCommandRealTempRepoIntegration(test *testing.T) {
 		test.Fatalf("changedCount = %d, want 5", status.ChangedCount)
 	}
 
+	// Tricky directory name with backslash, single/double quotes, bang, semicolon, and spaces passes via stdin verbatim.
+	trickyDir := filepath.Join(repoDir, `\';id;# dir!bang "sub's"`)
+	if err := os.MkdirAll(trickyDir, 0755); err == nil {
+		trickyCmd := exec.Command("/bin/sh", "-c", BuildGitStatusCommand())
+		trickyCmd.Stdin = strings.NewReader(trickyDir + "\n")
+		trickyRaw, err := trickyCmd.Output()
+		if err != nil {
+			test.Fatalf("tricky dir command failed: %v", err)
+		}
+		trickyProbe := ParseGitProbeOutput(trickyRaw)
+		if !trickyProbe.IsRepo {
+			test.Fatalf("expected isRepo=true for tricky dir %q, got %q", trickyDir, string(trickyRaw))
+		}
+	}
+
+	// Empty stdin line defaults to ".".
+	emptyCmd := exec.Command("/bin/sh", "-c", BuildGitStatusCommand())
+	emptyCmd.Dir = repoDir
+	emptyCmd.Stdin = strings.NewReader("\n")
+	emptyRaw, err := emptyCmd.Output()
+	if err != nil {
+		test.Fatalf("empty stdin command failed: %v", err)
+	}
+	if !ParseGitProbeOutput(emptyRaw).IsRepo {
+		test.Fatalf("expected empty stdin to default to '.', got %q", string(emptyRaw))
+	}
+
 	// Non-git directory returns isRepo=false gracefully.
 	nonGitDir := test.TempDir()
-	nonRaw, err := exec.Command("/bin/sh", "-c", BuildGitStatusCommand(nonGitDir)).Output()
+	nonGitCmd := exec.Command("/bin/sh", "-c", BuildGitStatusCommand())
+	nonGitCmd.Stdin = strings.NewReader(nonGitDir + "\n")
+	nonRaw, err := nonGitCmd.Output()
 	if err != nil {
 		test.Fatalf("non-git command failed: %v", err)
 	}
@@ -393,8 +441,9 @@ func TestBuildGitStatusCommandRealTempRepoIntegration(test *testing.T) {
 }
 
 func TestBuildGitStatusCommandHardeningFlags(test *testing.T) {
-	cmd := BuildGitStatusCommand("/srv/untrusted repo")
+	cmd := BuildGitStatusCommand()
 	for _, want := range []string{
+		"IFS= read -r d",
 		"GIT_OPTIONAL_LOCKS=0",
 		"-c core.fsmonitor=false",
 		"-c core.untrackedCache=false",
@@ -403,8 +452,10 @@ func TestBuildGitStatusCommandHardeningFlags(test *testing.T) {
 			test.Errorf("expected BuildGitStatusCommand to contain %q, got: %q", want, cmd)
 		}
 	}
-	if strings.Contains(cmd, "--no-optional-locks") {
-		test.Errorf("BuildGitStatusCommand must not pass --no-optional-locks for Git <2.15 compatibility: %q", cmd)
+	for _, forbidden := range []string{"--no-optional-locks", "!", `\'`, `\\`} {
+		if strings.Contains(cmd, forbidden) {
+			test.Errorf("BuildGitStatusCommand must not contain %q: %q", forbidden, cmd)
+		}
 	}
 }
 
@@ -454,7 +505,9 @@ func TestBuildGitStatusCommandBlocksFSMonitorHook(test *testing.T) {
 		test.Fatal(err)
 	}
 
-	raw, err := exec.Command("/bin/sh", "-c", BuildGitStatusCommand(repoDir)).Output()
+	cmd := exec.Command("/bin/sh", "-c", BuildGitStatusCommand())
+	cmd.Stdin = strings.NewReader(repoDir + "\n")
+	raw, err := cmd.Output()
 	if err != nil {
 		test.Fatalf("BuildGitStatusCommand failed: %v", err)
 	}

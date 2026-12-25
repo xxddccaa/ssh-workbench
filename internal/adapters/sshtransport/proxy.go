@@ -162,7 +162,7 @@ func dialProxyCommand(ctx context.Context, command, hostname string, port int, u
 		stdin:  stdin,
 		stdout: stdout,
 		stderr: stderr,
-		addr:   proxyAddr(hostname + ":" + strconv.Itoa(port)),
+		addr:   proxyAddr(net.JoinHostPort(hostname, strconv.Itoa(port))),
 	}
 	stop := context.AfterFunc(ctx, func() {
 		// Only close during dial if the dial context itself is cancelled or times out before handshake finishes.

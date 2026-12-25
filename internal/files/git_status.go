@@ -21,10 +21,11 @@ const (
 	gitTruncatedSentinel = "__SSHW_GIT_TRUNCATED__"
 )
 
-// Fixed single-line POSIX sh script executed via `sh -c '...' _ <quoted_dir>`
-// so user input is never interpolated into shell syntax and non-POSIX login
-// shells (fish, csh, tcsh) parse the command cleanly.
-const remoteGitStatusScript = `d=$1; case "$d" in "~") d=$HOME ;; "~/"*) d="$HOME/${d#~/}" ;; esac; command -v git >/dev/null 2>&1 || { printf "__SSHW_NO_REPO__\n"; exit 0; }; export GIT_OPTIONAL_LOCKS=0; root=$(git -c core.fsmonitor=false -c core.untrackedCache=false -C "$d" rev-parse --show-toplevel 2>/dev/null) || { printf "__SSHW_NO_REPO__\n"; exit 0; }; printf "__SSHW_GIT_ROOT__:%s\n__SSHW_GIT_STATUS__\n" "$root"; git -c core.fsmonitor=false -c core.untrackedCache=false -C "$d" status --porcelain=v1 -z -b -uall --ignored=matching 2>/dev/null`
+// Fixed single-line POSIX sh script executed via `sh -c '...'` with the target
+// directory sent over stdin as a single LF-terminated line so user input is
+// never interpolated into shell syntax and non-POSIX login shells (fish, csh,
+// tcsh) pass the command cleanly to sh without escaping or history expansion.
+const remoteGitStatusScript = `IFS= read -r d; [ -n "$d" ] || d=.; case "$d" in "~") d=$HOME ;; "~/"*) d="$HOME/${d#~/}" ;; esac; command -v git >/dev/null 2>&1 || { printf "__SSHW_NO_REPO__\n"; exit 0; }; export GIT_OPTIONAL_LOCKS=0; root=$(git -c core.fsmonitor=false -c core.untrackedCache=false -C "$d" rev-parse --show-toplevel 2>/dev/null) || { printf "__SSHW_NO_REPO__\n"; exit 0; }; printf "__SSHW_GIT_ROOT__:%s\n__SSHW_GIT_STATUS__\n" "$root"; git -c core.fsmonitor=false -c core.untrackedCache=false -C "$d" status --porcelain=v1 -z -b -uall --ignored=matching 2>/dev/null`
 
 type GitFileStatus string
 
@@ -95,13 +96,11 @@ func POSIXSingleQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 }
 
-// BuildGitStatusCommand builds a single read-only remote command for an
-// isolated SSH exec channel with POSIX single-quoted directory argument.
-func BuildGitStatusCommand(directory string) string {
-	if directory == "" {
-		directory = "."
-	}
-	return "sh -c '" + remoteGitStatusScript + "' _ " + POSIXSingleQuote(directory)
+// BuildGitStatusCommand returns a fixed read-only remote command for an
+// isolated SSH exec channel. The target directory is supplied on stdin as one
+// LF-terminated line and is never interpolated into the command string.
+func BuildGitStatusCommand() string {
+	return "sh -c '" + remoteGitStatusScript + "'"
 }
 
 // ParseGitProbeOutput extracts the repository root and raw porcelain -z stream

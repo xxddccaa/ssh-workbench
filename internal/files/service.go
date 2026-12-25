@@ -823,7 +823,22 @@ func (service *Service) Upload(ctx context.Context, owner, terminalID, directory
 			_ = writer.Close()
 		}
 		if !committed {
-			_ = remote.Remove(partPath)
+			rmErr := remote.Remove(partPath)
+			if rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) && ctx.Err() != nil {
+				// openDedicated closes the upload connection when ctx expires or is
+				// canceled, so fall back to a short-lived control call to avoid
+				// leaving an orphan .part file behind.
+				service.poolMu.Lock()
+				serviceClosed := service.closed
+				service.poolMu.Unlock()
+				if !serviceClosed {
+					cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+					defer cleanupCancel()
+					_ = service.withControl(cleanupCtx, owner, terminalID, true, func(ctrl Remote) error {
+						return ctrl.Remove(partPath)
+					})
+				}
+			}
 		}
 	}()
 	count, err := io.Copy(writer, io.LimitReader(content, UploadLimit+1))
@@ -946,7 +961,7 @@ func (service *Service) Archive(ctx context.Context, owner, terminalID, director
 	var streamed int64
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
-			return err
+			return FileError(err)
 		}
 		name := base + "/" + entry.relative
 		switch {
@@ -954,7 +969,7 @@ func (service *Service) Archive(ctx context.Context, owner, terminalID, director
 			continue
 		case entry.directory:
 			if _, err := archive.CreateHeader(&zip.FileHeader{Name: name + "/", Modified: entry.info.ModTime(), Method: zip.Store}); err != nil {
-				return err
+				return FileError(err)
 			}
 		default:
 			// Open the remote file before emitting its zip header so a file
@@ -964,7 +979,7 @@ func (service *Service) Archive(ctx context.Context, owner, terminalID, director
 				if errors.Is(err, fs.ErrNotExist) {
 					continue
 				}
-				return err
+				return FileError(err)
 			}
 			remaining := ArchiveLimit - streamed
 			if remaining < 0 {
@@ -976,12 +991,12 @@ func (service *Service) Archive(ctx context.Context, owner, terminalID, director
 			writer, err := archive.CreateHeader(header)
 			if err != nil {
 				_ = reader.Close()
-				return err
+				return FileError(err)
 			}
 			copied, err := io.Copy(writer, io.LimitReader(reader, remaining+1))
 			_ = reader.Close()
 			if err != nil {
-				return err
+				return FileError(err)
 			}
 			streamed += copied
 			if streamed > ArchiveLimit {
@@ -989,7 +1004,7 @@ func (service *Service) Archive(ctx context.Context, owner, terminalID, director
 			}
 		}
 	}
-	return archive.Close()
+	return FileError(archive.Close())
 }
 
 func ValidatePath(filename string) error {

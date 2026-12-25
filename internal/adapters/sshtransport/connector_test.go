@@ -1128,6 +1128,115 @@ func TestMultiHopProxyCommand(test *testing.T) {
 	})
 }
 
+func TestProxyCommandRemoteAddrIPv6AndKnownHosts(test *testing.T) {
+	if runtime.GOOS == "windows" {
+		test.Skip("sh proxy helper test runs on Unix")
+	}
+	hostSigner := newSigner(test)
+
+	test.Run("RemoteAddr formats IPv6, IPv4, and hostname for SplitHostPort and knownhosts", func(test *testing.T) {
+		cases := []struct {
+			host     string
+			port     int
+			wantAddr string
+			wantNorm string
+		}{
+			{host: "::1", port: 22, wantAddr: "[::1]:22", wantNorm: "::1"},
+			{host: "2001:db8::1", port: 2222, wantAddr: "[2001:db8::1]:2222", wantNorm: "[2001:db8::1]:2222"},
+			{host: "127.0.0.1", port: 22, wantAddr: "127.0.0.1:22", wantNorm: "127.0.0.1"},
+			{host: "example.com", port: 22, wantAddr: "example.com:22", wantNorm: "example.com"},
+		}
+		for _, tc := range cases {
+			conn, err := dialProxyCommand(context.Background(), "cat", tc.host, tc.port, "user")
+			if err != nil {
+				test.Fatalf("dialProxyCommand(%q, %d) failed: %v", tc.host, tc.port, err)
+			}
+			gotAddr := conn.RemoteAddr().String()
+			_ = conn.Close()
+			if gotAddr != tc.wantAddr {
+				test.Fatalf("RemoteAddr() for (%q, %d) = %q, want %q", tc.host, tc.port, gotAddr, tc.wantAddr)
+			}
+			gotHost, gotPort, err := net.SplitHostPort(gotAddr)
+			if err != nil {
+				test.Fatalf("SplitHostPort(%q) failed: %v", gotAddr, err)
+			}
+			if gotHost != tc.host || gotPort != strconv.Itoa(tc.port) {
+				test.Fatalf("SplitHostPort(%q) = (%q, %q), want (%q, %d)", gotAddr, gotHost, gotPort, tc.host, tc.port)
+			}
+			norm := knownhosts.Normalize(gotAddr)
+			if norm != tc.wantNorm {
+				test.Fatalf("knownhosts.Normalize(%q) = %q, want %q", gotAddr, norm, tc.wantNorm)
+			}
+			line := knownhosts.Line([]string{norm}, hostSigner.PublicKey())
+			if line == "" {
+				test.Fatalf("knownhosts.Line returned empty string for %q", norm)
+			}
+			khPath := filepath.Join(test.TempDir(), "known_hosts")
+			if err := os.WriteFile(khPath, []byte(line+"\n"), 0600); err != nil {
+				test.Fatal(err)
+			}
+			cb, err := knownhosts.New(khPath)
+			if err != nil {
+				test.Fatalf("knownhosts.New failed for line %q: %v", line, err)
+			}
+			if err := cb(gotAddr, proxyAddr(gotAddr), hostSigner.PublicKey()); err != nil {
+				test.Fatalf("knownhosts callback rejected valid key for %q: %v", gotAddr, err)
+			}
+		}
+	})
+
+	targetAddr := rekeyingServer(test, 0, hostSigner)
+	testBin, err := os.Executable()
+	if err != nil {
+		test.Fatal(err)
+	}
+	quotedBin, err := shellQuoteForOS(testBin, runtime.GOOS)
+	if err != nil {
+		test.Fatal(err)
+	}
+	quotedTarget, err := shellQuoteForOS(targetAddr, runtime.GOOS)
+	if err != nil {
+		test.Fatal(err)
+	}
+	proxyCmd := "SSHW_TEST_PROXY_TARGET=" + quotedTarget + " " + quotedBin + " -test.run=^TestProxyHelperProcess$"
+
+	for _, tc := range []struct {
+		name        string
+		port        int
+		writeKH     bool
+		interaction connections.Interaction
+	}{
+		{name: "known_hosts match on IPv6 port 22", port: 22, writeKH: true, interaction: nil},
+		{name: "known_hosts match on IPv6 port 2222", port: 2222, writeKH: true, interaction: nil},
+		{name: "TOFU handshake on IPv6 port 2222", port: 2222, writeKH: false, interaction: trustEverything{}},
+	} {
+		test.Run(tc.name, func(test *testing.T) {
+			home := setIsolatedTestHome(test)
+			profile := hosts.Profile{
+				Hostname:     "::1",
+				Port:         tc.port,
+				Username:     "user",
+				AuthMode:     hosts.AuthPassword,
+				ProxyCommand: proxyCmd,
+			}
+			if tc.writeKH {
+				line := knownhosts.Line([]string{knownhosts.Normalize(profile.Address())}, hostSigner.PublicKey())
+				writeRawKnownHosts(test, home, []byte(line+"\n"), 0600)
+			}
+			connector := newLocalFilesConnector(test, true)
+			transport, err := connector.dial(context.Background(), connections.Target{
+				Host:        profile,
+				Credentials: connections.Credentials{Password: "secret"},
+				Interaction: tc.interaction,
+			})
+			if err != nil {
+				test.Fatalf("IPv6 ProxyCommand dial (%s) failed: %v", profile.Address(), err)
+			}
+			transport.Close()
+		})
+	}
+}
+
 func generateTestKeyPair(test *testing.T, passphrase string) (ssh.Signer, []byte) {
 	test.Helper()
 	_, private, err := ed25519.GenerateKey(rand.Reader)

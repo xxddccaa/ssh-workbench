@@ -3,6 +3,7 @@ package sshtransport
 import (
 	"bytes"
 	"context"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"golang.org/x/crypto/ssh"
@@ -21,7 +23,7 @@ import (
 	"sshworkbench/internal/files"
 )
 
-func execServer(test *testing.T, handler func(command string) (stdout []byte, accept bool)) string {
+func execServer(test *testing.T, acceptExec func(command string) bool, handler func(command, stdin string) []byte) string {
 	test.Helper()
 	signer := newSigner(test)
 	config := &ssh.ServerConfig{
@@ -63,13 +65,16 @@ func execServer(test *testing.T, handler func(command string) (stdout []byte, ac
 								req.Reply(false, nil)
 								continue
 							}
-							out, accept := handler(payload.Command)
-							req.Reply(accept, nil)
-							if accept {
-								_, _ = channel.Write(out)
-								_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: 0}))
-								return
+							if acceptExec != nil && !acceptExec(payload.Command) {
+								req.Reply(false, nil)
+								continue
 							}
+							req.Reply(true, nil)
+							rawStdin, _ := io.ReadAll(io.LimitReader(channel, 64<<10))
+							out := handler(payload.Command, string(rawStdin))
+							_, _ = channel.Write(out)
+							_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: 0}))
+							return
 						}
 					}()
 				}
@@ -82,18 +87,21 @@ func execServer(test *testing.T, handler func(command string) (stdout []byte, ac
 func TestProbeGitStatusRemoteSSHExecAndFallback(test *testing.T) {
 	var mu sync.Mutex
 	var lastCommand string
-	address := execServer(test, func(command string) ([]byte, bool) {
+	var lastStdin string
+	var execCount atomic.Int32
+	var rejectExec atomic.Bool
+	address := execServer(test, func(string) bool {
+		execCount.Add(1)
+		return !rejectExec.Load()
+	}, func(command, stdin string) []byte {
 		mu.Lock()
 		lastCommand = command
+		lastStdin = stdin
 		mu.Unlock()
-		if strings.Contains(command, "sftp-only") {
-			return nil, false
+		if strings.Contains(stdin, "not-a-repo") {
+			return []byte("__SSHW_NO_REPO__\n")
 		}
-		if strings.Contains(command, "not-a-repo") {
-			return []byte("__SSHW_NO_REPO__\n"), true
-		}
-		out := append([]byte("__SSHW_GIT_ROOT__:/srv/demo\n__SSHW_GIT_STATUS__\n"), []byte("## main...origin/main [ahead 1]\x00 M README.md\x00")...)
-		return out, true
+		return append([]byte("__SSHW_GIT_ROOT__:/srv/demo\n__SSHW_GIT_STATUS__\n"), []byte("## main...origin/main [ahead 1]\x00 M README.md\x00")...)
 	})
 
 	store, err := sqlite.Open(filepath.Join(test.TempDir(), "private"))
@@ -110,33 +118,77 @@ func TestProbeGitStatusRemoteSSHExecAndFallback(test *testing.T) {
 	defer transport.Close()
 	target.Shared = transport
 
-	// 1. Repo with spaces and single quote in path
-	dirWithQuotes := `/srv/demo/sub's dir`
-	probe, err := connector.ProbeGitStatus(context.Background(), target, dirWithQuotes)
-	if err != nil {
-		test.Fatalf("ProbeGitStatus failed: %v", err)
-	}
-	if !probe.IsRepo || probe.RepoRoot != "/srv/demo" {
-		test.Fatalf("unexpected probe: %+v", probe)
-	}
-	status := files.ParseGitPorcelainZ(probe.RepoRoot, probe.Porcelain)
-	if status.Branch != "main" || status.Ahead != 1 || status.Entries["README.md"] != files.GitStatusModified {
-		test.Fatalf("unexpected parsed status: %+v", status)
-	}
-	mu.Lock()
-	cmd := lastCommand
-	mu.Unlock()
-	if !strings.HasSuffix(cmd, " _ "+files.POSIXSingleQuote(dirWithQuotes)) {
-		test.Fatalf("expected safely POSIX-quoted command, got: %q", cmd)
+	wantStaticCmd := files.BuildGitStatusCommand()
+	for _, forbidden := range []string{"!", `\'`, `\\`} {
+		if strings.Contains(wantStaticCmd, forbidden) {
+			test.Fatalf("remote command must not contain %q: %q", forbidden, wantStaticCmd)
+		}
 	}
 
-	// 2. Non-repo returns isRepo=false without error
+	// 1. Directories with quotes, backslashes, semicolons, bang, spaces, and empty string
+	//    are sent solely over stdin; exec command remains completely static.
+	cases := []struct {
+		dir       string
+		wantStdin string
+		forbid    []string
+	}{
+		{dir: `/srv/demo/sub's "dir"`, wantStdin: `/srv/demo/sub's "dir"` + "\n", forbid: []string{`sub's`, `"dir"`}},
+		{dir: `/repo/\';id;#`, wantStdin: `/repo/\';id;#` + "\n", forbid: []string{`;id;#`, `\'`}},
+		{dir: `/repo/;id;#`, wantStdin: `/repo/;id;#` + "\n", forbid: []string{`;id;#`}},
+		{dir: `/repo/dir!bang`, wantStdin: `/repo/dir!bang` + "\n", forbid: []string{`dir!bang`, `!`}},
+		{dir: ``, wantStdin: ".\n"},
+	}
+	for _, tc := range cases {
+		probe, err := connector.ProbeGitStatus(context.Background(), target, tc.dir)
+		if err != nil {
+			test.Fatalf("ProbeGitStatus(%q) failed: %v", tc.dir, err)
+		}
+		if !probe.IsRepo || probe.RepoRoot != "/srv/demo" {
+			test.Fatalf("unexpected probe for %q: %+v", tc.dir, probe)
+		}
+		status := files.ParseGitPorcelainZ(probe.RepoRoot, probe.Porcelain)
+		if status.Branch != "main" || status.Ahead != 1 || status.Entries["README.md"] != files.GitStatusModified {
+			test.Fatalf("unexpected parsed status for %q: %+v", tc.dir, status)
+		}
+		mu.Lock()
+		cmd, gotStdin := lastCommand, lastStdin
+		mu.Unlock()
+		if cmd != wantStaticCmd {
+			test.Fatalf("exec command changed for %q: got %q, want static %q", tc.dir, cmd, wantStaticCmd)
+		}
+		if tc.dir != "" && strings.Contains(cmd, tc.dir) {
+			test.Fatalf("exec command leaked directory literal %q: %q", tc.dir, cmd)
+		}
+		for _, frag := range tc.forbid {
+			if strings.Contains(cmd, frag) {
+				test.Fatalf("exec command leaked dangerous fragment %q for dir %q: %q", frag, tc.dir, cmd)
+			}
+		}
+		if gotStdin != tc.wantStdin {
+			test.Fatalf("stdin for %q = %q, want %q", tc.dir, gotStdin, tc.wantStdin)
+		}
+	}
+
+	// 2. Control characters are rejected before issuing any SSH exec request.
+	beforeBlocked := execCount.Load()
+	for _, bad := range []string{"/repo/a\x00b", "/repo/a\rb", "/repo/a\nb"} {
+		probe, err := connector.ProbeGitStatus(context.Background(), target, bad)
+		if err != nil || probe.IsRepo {
+			test.Fatalf("expected control-char dir %q to be rejected gracefully, got probe=%+v err=%v", bad, probe, err)
+		}
+	}
+	if execCount.Load() != beforeBlocked {
+		test.Fatalf("control-char dirs must not send SSH exec: before=%d after=%d", beforeBlocked, execCount.Load())
+	}
+
+	// 3. Non-repo returns isRepo=false without error
 	nonRepo, err := connector.ProbeGitStatus(context.Background(), target, "/srv/not-a-repo")
 	if err != nil || nonRepo.IsRepo {
 		test.Fatalf("expected non-repo graceful result, got probe=%+v err=%v", nonRepo, err)
 	}
 
-	// 3. Exec disallowed (SFTP-only) degrades gracefully without error
+	// 4. Exec disallowed (SFTP-only) degrades gracefully via server state switch without blocking on stdin
+	rejectExec.Store(true)
 	sftpOnly, err := connector.ProbeGitStatus(context.Background(), target, "/srv/sftp-only")
 	if err != nil || sftpOnly.IsRepo {
 		test.Fatalf("expected graceful fallback on exec rejection, got probe=%+v err=%v", sftpOnly, err)
@@ -227,14 +279,14 @@ func TestProbeGitStatusRemoteCommandHardeningAndTruncation(test *testing.T) {
 	if nulPayload[files.GitStatusOutputLimit-1] != 0 {
 		test.Fatalf("test setup error: expected NUL at limit boundary, got %q", nulPayload[files.GitStatusOutputLimit-1])
 	}
-	address := execServer(test, func(command string) ([]byte, bool) {
+	address := execServer(test, nil, func(command, stdin string) []byte {
 		mu.Lock()
 		lastCommand = command
 		mu.Unlock()
-		if strings.Contains(command, "exact-nul") {
-			return nulPayload, true
+		if strings.Contains(stdin, "exact-nul") {
+			return nulPayload
 		}
-		return midPayload, true
+		return midPayload
 	})
 
 	store, err := sqlite.Open(filepath.Join(test.TempDir(), "private"))

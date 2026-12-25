@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"net"
 	"path"
 	"strings"
 	"sync"
@@ -210,6 +211,228 @@ func TestArchiveSkipsVanishedFileWithoutCorruptingZip(test *testing.T) {
 	if len(reader.File) != 1 || reader.File[0].Name != "dir/keep.txt" {
 		test.Fatalf("unexpected zip entries: %+v", reader.File)
 	}
+}
+
+type archiveErrorRemote struct {
+	dirItems   map[string][]fs.FileInfo
+	openFiles  map[string][]byte
+	openErrs   map[string]error
+	openReader func(name string, data []byte) io.ReadCloser
+	onReadDir  func(directory string)
+}
+
+func (m *archiveErrorRemote) ReadDir(_ context.Context, directory string) ([]fs.FileInfo, error) {
+	if m.onReadDir != nil {
+		m.onReadDir(directory)
+	}
+	return m.dirItems[directory], nil
+}
+func (m *archiveErrorRemote) RealPath(directory string) (string, error) { return directory, nil }
+func (m *archiveErrorRemote) Stat(filename string) (fs.FileInfo, error) { return m.Lstat(filename) }
+func (m *archiveErrorRemote) Lstat(filename string) (fs.FileInfo, error) {
+	if _, ok := m.dirItems[filename]; ok {
+		return fakeFileInfo{name: path.Base(filename), mode: fs.ModeDir | 0755}, nil
+	}
+	if data, ok := m.openFiles[filename]; ok {
+		return fakeFileInfo{name: path.Base(filename), size: int64(len(data)), mode: 0644}, nil
+	}
+	if _, ok := m.openErrs[filename]; ok {
+		return fakeFileInfo{name: path.Base(filename), size: 5, mode: 0644}, nil
+	}
+	return nil, fs.ErrNotExist
+}
+func (m *archiveErrorRemote) Open(filename string) (io.ReadCloser, error) {
+	if err, ok := m.openErrs[filename]; ok {
+		return nil, err
+	}
+	data, ok := m.openFiles[filename]
+	if !ok {
+		return nil, fs.ErrNotExist
+	}
+	if m.openReader != nil {
+		return m.openReader(filename, data), nil
+	}
+	return io.NopCloser(bytes.NewReader(data)), nil
+}
+func (m *archiveErrorRemote) Create(string) (io.WriteCloser, error)           { return nil, errors.New("unused") }
+func (m *archiveErrorRemote) Rename(string, string) error                     { return nil }
+func (m *archiveErrorRemote) Replace(string, string) error                    { return nil }
+func (m *archiveErrorRemote) Remove(string) error                             { return nil }
+func (m *archiveErrorRemote) RemoveDirectory(string) error                    { return nil }
+func (m *archiveErrorRemote) Mkdir(string) error                              { return nil }
+func (m *archiveErrorRemote) Chmod(string, fs.FileMode) error                 { return nil }
+func (m *archiveErrorRemote) PreserveAttributes(string, fs.FileInfo) error    { return nil }
+func (m *archiveErrorRemote) Close() error                                    { return nil }
+
+type toggleFailWriter struct {
+	fail atomic.Bool
+	err  error
+	buf  bytes.Buffer
+}
+
+func (w *toggleFailWriter) Write(p []byte) (int, error) {
+	if w.fail.Load() {
+		return 0, w.err
+	}
+	return w.buf.Write(p)
+}
+
+type onCloseReadCloser struct {
+	io.Reader
+	onClose func()
+}
+
+func (r *onCloseReadCloser) Close() error {
+	if r.onClose != nil {
+		r.onClose()
+	}
+	return nil
+}
+
+func TestArchiveMapsErrorsThroughFileError(test *testing.T) {
+	newService := func(remote Remote) *Service {
+		targets := &mockTargetSource{}
+		targets.alive.Store(true)
+		return New(uploadConnector{remote: remote}, targets)
+	}
+
+	test.Run("first file open permission denied", func(test *testing.T) {
+		remote := &archiveErrorRemote{
+			dirItems: map[string][]fs.FileInfo{
+				"/workspace/dir": {fakeFileInfo{name: "secret.txt", size: 5, mode: 0600}},
+			},
+			openErrs: map[string]error{
+				"/workspace/dir/secret.txt": fs.ErrPermission,
+			},
+		}
+		service := newService(remote)
+		defer service.Close()
+
+		var out bytes.Buffer
+		err := service.Archive(context.Background(), "owner", "term-1", "/workspace/dir", func(string) io.Writer {
+			return &out
+		})
+		assertFault(test, err, 403, "file_permission_denied")
+	})
+
+	test.Run("context canceled during walkTree", func(test *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		remote := &archiveErrorRemote{
+			dirItems: map[string][]fs.FileInfo{
+				"/workspace/dir": {fakeFileInfo{name: "a.txt", size: 3, mode: 0644}},
+			},
+			openFiles: map[string][]byte{"/workspace/dir/a.txt": []byte("abc")},
+			onReadDir: func(string) { cancel() },
+		}
+		service := newService(remote)
+		defer service.Close()
+
+		var out bytes.Buffer
+		err := service.Archive(ctx, "owner", "term-1", "/workspace/dir", func(string) io.Writer {
+			return &out
+		})
+		assertFault(test, err, 408, "operation_cancelled")
+	})
+
+	test.Run("context canceled during archive loop", func(test *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		remote := &archiveErrorRemote{
+			dirItems: map[string][]fs.FileInfo{
+				"/workspace/dir": {fakeFileInfo{name: "a.txt", size: 3, mode: 0644}},
+			},
+			openFiles: map[string][]byte{"/workspace/dir/a.txt": []byte("abc")},
+		}
+		service := newService(remote)
+		defer service.Close()
+
+		var out bytes.Buffer
+		err := service.Archive(ctx, "owner", "term-1", "/workspace/dir", func(string) io.Writer {
+			cancel()
+			return &out
+		})
+		assertFault(test, err, 408, "operation_cancelled")
+	})
+
+	test.Run("io.Copy error", func(test *testing.T) {
+		remote := &archiveErrorRemote{
+			dirItems: map[string][]fs.FileInfo{
+				"/workspace/dir": {fakeFileInfo{name: "a.txt", size: 6, mode: 0644}},
+			},
+			openFiles: map[string][]byte{"/workspace/dir/a.txt": []byte("abcdef")},
+			openReader: func(string, []byte) io.ReadCloser {
+				return io.NopCloser(&failingReader{prefix: []byte("ab"), err: io.ErrUnexpectedEOF})
+			},
+		}
+		service := newService(remote)
+		defer service.Close()
+
+		var out bytes.Buffer
+		err := service.Archive(context.Background(), "owner", "term-1", "/workspace/dir", func(string) io.Writer {
+			return &out
+		})
+		assertFault(test, err, 502, "sftp_operation_failed")
+	})
+
+	test.Run("directory CreateHeader error", func(test *testing.T) {
+		remote := &archiveErrorRemote{
+			dirItems: map[string][]fs.FileInfo{
+				"/workspace/dir":     {fakeFileInfo{name: "sub", mode: fs.ModeDir | 0755}},
+				"/workspace/dir/sub": {},
+			},
+		}
+		service := newService(remote)
+		defer service.Close()
+
+		w := &toggleFailWriter{err: errors.New("broken pipe")}
+		w.fail.Store(true)
+		err := service.Archive(context.Background(), "owner", "term-1", "/workspace/dir", func(string) io.Writer {
+			return w
+		})
+		assertFault(test, err, 502, "sftp_operation_failed")
+	})
+
+	test.Run("file CreateHeader error", func(test *testing.T) {
+		remote := &archiveErrorRemote{
+			dirItems: map[string][]fs.FileInfo{
+				"/workspace/dir": {fakeFileInfo{name: "a.txt", size: 3, mode: 0644}},
+			},
+			openFiles: map[string][]byte{"/workspace/dir/a.txt": []byte("abc")},
+		}
+		service := newService(remote)
+		defer service.Close()
+
+		w := &toggleFailWriter{err: errors.New("broken pipe")}
+		w.fail.Store(true)
+		err := service.Archive(context.Background(), "owner", "term-1", "/workspace/dir", func(string) io.Writer {
+			return w
+		})
+		assertFault(test, err, 502, "sftp_operation_failed")
+	})
+
+	test.Run("archive Close error", func(test *testing.T) {
+		w := &toggleFailWriter{err: errors.New("central dir write failed")}
+		remote := &archiveErrorRemote{
+			dirItems: map[string][]fs.FileInfo{
+				"/workspace/dir": {fakeFileInfo{name: "a.txt", size: 3, mode: 0644}},
+			},
+			openFiles: map[string][]byte{"/workspace/dir/a.txt": []byte("abc")},
+			openReader: func(_ string, data []byte) io.ReadCloser {
+				return &onCloseReadCloser{
+					Reader:  bytes.NewReader(data),
+					onClose: func() { w.fail.Store(true) },
+				}
+			},
+		}
+		service := newService(remote)
+		defer service.Close()
+
+		err := service.Archive(context.Background(), "owner", "term-1", "/workspace/dir", func(string) io.Writer {
+			return w
+		})
+		assertFault(test, err, 502, "sftp_operation_failed")
+	})
 }
 
 type uploadConnector struct {
@@ -571,6 +794,293 @@ func TestUploadCleansPartOnMidStreamErrorAndAllowsRetryAfterFailedCleanup(test *
 		}
 		if !bytes.Equal(remote.files["/workspace/retry.txt"], full) {
 			test.Fatalf("unexpected target content after retry: %q", remote.files["/workspace/retry.txt"])
+		}
+	})
+}
+
+type closeAwareUploadStore struct {
+	mu          sync.Mutex
+	entries     map[string]fs.FileInfo
+	files       map[string][]byte
+	created     []string
+	removeCalls []struct {
+		connID int
+		path   string
+		err    error
+	}
+}
+
+type closeAwareUploadRemote struct {
+	id        int
+	store     *closeAwareUploadStore
+	closed    atomic.Bool
+	closedCh  chan struct{}
+	closeOnce sync.Once
+}
+
+func (m *closeAwareUploadRemote) ReadDir(context.Context, string) ([]fs.FileInfo, error) {
+	return nil, nil
+}
+func (m *closeAwareUploadRemote) RealPath(dir string) (string, error) { return dir, nil }
+func (m *closeAwareUploadRemote) Stat(name string) (fs.FileInfo, error) {
+	return m.Lstat(name)
+}
+func (m *closeAwareUploadRemote) Lstat(name string) (fs.FileInfo, error) {
+	if m.closed.Load() {
+		return nil, net.ErrClosed
+	}
+	m.store.mu.Lock()
+	defer m.store.mu.Unlock()
+	if info, ok := m.store.entries[name]; ok {
+		return info, nil
+	}
+	if data, ok := m.store.files[name]; ok {
+		return fakeFileInfo{name: path.Base(name), size: int64(len(data)), mode: 0644}, nil
+	}
+	return nil, fs.ErrNotExist
+}
+func (m *closeAwareUploadRemote) Open(string) (io.ReadCloser, error) {
+	return nil, fs.ErrNotExist
+}
+func (m *closeAwareUploadRemote) Create(name string) (io.WriteCloser, error) {
+	if m.closed.Load() {
+		return nil, net.ErrClosed
+	}
+	m.store.mu.Lock()
+	m.store.files[name] = nil
+	m.store.created = append(m.store.created, name)
+	m.store.mu.Unlock()
+	return &closeAwareUploadWriter{remote: m, name: name}, nil
+}
+func (m *closeAwareUploadRemote) Rename(src, dst string) error {
+	if m.closed.Load() {
+		return net.ErrClosed
+	}
+	m.store.mu.Lock()
+	defer m.store.mu.Unlock()
+	data, ok := m.store.files[src]
+	if !ok {
+		return fs.ErrNotExist
+	}
+	delete(m.store.files, src)
+	m.store.files[dst] = data
+	return nil
+}
+func (m *closeAwareUploadRemote) Replace(string, string) error { return errors.New("unused") }
+func (m *closeAwareUploadRemote) Remove(name string) error {
+	var err error
+	if m.closed.Load() {
+		err = net.ErrClosed
+	} else {
+		m.store.mu.Lock()
+		if _, ok := m.store.files[name]; !ok {
+			err = fs.ErrNotExist
+		} else {
+			delete(m.store.files, name)
+		}
+		m.store.mu.Unlock()
+	}
+	m.store.mu.Lock()
+	m.store.removeCalls = append(m.store.removeCalls, struct {
+		connID int
+		path   string
+		err    error
+	}{connID: m.id, path: name, err: err})
+	m.store.mu.Unlock()
+	return err
+}
+func (m *closeAwareUploadRemote) RemoveDirectory(string) error                 { return nil }
+func (m *closeAwareUploadRemote) Mkdir(string) error                           { return nil }
+func (m *closeAwareUploadRemote) Chmod(string, fs.FileMode) error              { return nil }
+func (m *closeAwareUploadRemote) PreserveAttributes(string, fs.FileInfo) error { return nil }
+func (m *closeAwareUploadRemote) Close() error {
+	m.closeOnce.Do(func() {
+		m.closed.Store(true)
+		close(m.closedCh)
+	})
+	return nil
+}
+
+type closeAwareUploadWriter struct {
+	remote *closeAwareUploadRemote
+	name   string
+	buf    bytes.Buffer
+}
+
+func (w *closeAwareUploadWriter) Write(p []byte) (int, error) {
+	if w.remote.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	return w.buf.Write(p)
+}
+
+func (w *closeAwareUploadWriter) Close() error {
+	if w.remote.closed.Load() {
+		return net.ErrClosed
+	}
+	w.remote.store.mu.Lock()
+	w.remote.store.files[w.name] = append([]byte(nil), w.buf.Bytes()...)
+	w.remote.store.mu.Unlock()
+	return nil
+}
+
+type closeAwareUploadConnector struct {
+	opens   atomic.Int32
+	store   *closeAwareUploadStore
+	mu      sync.Mutex
+	remotes []*closeAwareUploadRemote
+}
+
+func (c *closeAwareUploadConnector) OpenFiles(context.Context, connections.Target) (Remote, error) {
+	id := int(c.opens.Add(1))
+	r := &closeAwareUploadRemote{
+		id:       id,
+		store:    c.store,
+		closedCh: make(chan struct{}),
+	}
+	c.mu.Lock()
+	c.remotes = append(c.remotes, r)
+	c.mu.Unlock()
+	return r, nil
+}
+
+type callbackReader struct {
+	fn func() error
+}
+
+func (r callbackReader) Read([]byte) (int, error) {
+	return 0, r.fn()
+}
+
+func waitRemoteClosed(test *testing.T, r *closeAwareUploadRemote) {
+	test.Helper()
+	select {
+	case <-r.closedCh:
+	case <-time.After(2 * time.Second):
+		test.Fatal("timed out waiting for dedicated remote to close after context cancel")
+	}
+}
+
+func TestUploadCancelCleansOrphanPartViaControl(test *testing.T) {
+	newStore := func() *closeAwareUploadStore {
+		return &closeAwareUploadStore{
+			entries: map[string]fs.FileInfo{
+				"/workspace": fakeFileInfo{name: "workspace", mode: fs.ModeDir | 0755},
+			},
+			files: make(map[string][]byte),
+		}
+	}
+
+	test.Run("removes orphan part via control connection after dedicated remote closes", func(test *testing.T) {
+		store := newStore()
+		connector := &closeAwareUploadConnector{store: store}
+		targets := &mockTargetSource{}
+		targets.alive.Store(true)
+		service := New(connector, targets)
+		defer service.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		err := service.Upload(ctx, "owner", "term-1", "/workspace", "large.bin", callbackReader{
+			fn: func() error {
+				cancel()
+				connector.mu.Lock()
+				dedicated := connector.remotes[0]
+				connector.mu.Unlock()
+				waitRemoteClosed(test, dedicated)
+				return ctx.Err()
+			},
+		})
+		assertFault(test, err, 408, "operation_cancelled")
+		if got := connector.opens.Load(); got != 2 {
+			test.Fatalf("expected 2 opens (dedicated + control cleanup), got %d", got)
+		}
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		if len(store.created) != 1 {
+			test.Fatalf("expected 1 created part file, got %v", store.created)
+		}
+		partPath := store.created[0]
+		if len(store.removeCalls) != 2 {
+			test.Fatalf("expected 2 Remove attempts (closed dedicated + control), got %+v", store.removeCalls)
+		}
+		if store.removeCalls[0].connID != 1 || store.removeCalls[0].path != partPath || !errors.Is(store.removeCalls[0].err, net.ErrClosed) {
+			test.Fatalf("unexpected dedicated remove call: %+v", store.removeCalls[0])
+		}
+		if store.removeCalls[1].connID != 2 || store.removeCalls[1].path != partPath || store.removeCalls[1].err != nil {
+			test.Fatalf("unexpected control remove call: %+v", store.removeCalls[1])
+		}
+		if len(store.files) != 0 {
+			test.Fatalf("expected orphan part removed, remaining files: %v", store.files)
+		}
+		if len(service.uploadSlots) != 0 || len(service.controlSlots) != 0 {
+			test.Fatalf("bulkhead slot leak: upload=%d control=%d", len(service.uploadSlots), len(service.controlSlots))
+		}
+	})
+
+	test.Run("terminal closed exits promptly without blocking or leaking slots", func(test *testing.T) {
+		store := newStore()
+		connector := &closeAwareUploadConnector{store: store}
+		targets := &mockTargetSource{}
+		targets.alive.Store(true)
+		service := New(connector, targets)
+		defer service.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		start := time.Now()
+		err := service.Upload(ctx, "owner", "term-1", "/workspace", "gone.bin", callbackReader{
+			fn: func() error {
+				targets.alive.Store(false)
+				cancel()
+				connector.mu.Lock()
+				dedicated := connector.remotes[0]
+				connector.mu.Unlock()
+				waitRemoteClosed(test, dedicated)
+				return ctx.Err()
+			},
+		})
+		elapsed := time.Since(start)
+		assertFault(test, err, 408, "operation_cancelled")
+		if elapsed > 2*time.Second {
+			test.Fatalf("expected fast exit when terminal closed, took %v", elapsed)
+		}
+		if got := connector.opens.Load(); got != 1 {
+			test.Fatalf("expected no control dial when terminal is closed, got %d opens", got)
+		}
+		if len(service.uploadSlots) != 0 || len(service.controlSlots) != 0 {
+			test.Fatalf("bulkhead slot leak: upload=%d control=%d", len(service.uploadSlots), len(service.controlSlots))
+		}
+	})
+
+	test.Run("service closed skips control cleanup promptly without leaking slots", func(test *testing.T) {
+		store := newStore()
+		connector := &closeAwareUploadConnector{store: store}
+		targets := &mockTargetSource{}
+		targets.alive.Store(true)
+		service := New(connector, targets)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		start := time.Now()
+		err := service.Upload(ctx, "owner", "term-1", "/workspace", "shutdown.bin", callbackReader{
+			fn: func() error {
+				service.Close()
+				cancel()
+				connector.mu.Lock()
+				dedicated := connector.remotes[0]
+				connector.mu.Unlock()
+				waitRemoteClosed(test, dedicated)
+				return ctx.Err()
+			},
+		})
+		elapsed := time.Since(start)
+		assertFault(test, err, 408, "operation_cancelled")
+		if elapsed > 2*time.Second {
+			test.Fatalf("expected fast exit when service closed, took %v", elapsed)
+		}
+		if got := connector.opens.Load(); got != 1 {
+			test.Fatalf("expected no control dial when service is closed, got %d opens", got)
+		}
+		if len(service.uploadSlots) != 0 || len(service.controlSlots) != 0 {
+			test.Fatalf("bulkhead slot leak: upload=%d control=%d", len(service.uploadSlots), len(service.controlSlots))
 		}
 	})
 }
