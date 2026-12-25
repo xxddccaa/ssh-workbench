@@ -55,7 +55,7 @@ func buildCompressedSSHArgs(target connections.Target, relayPort, remotePort int
 	if target.Local || len(target.Hops()) != 1 {
 		return nil, false
 	}
-	if target.Host.AuthMode == hosts.AuthPassword || target.Host.AuthMode == hosts.AuthKeyboardInteractive {
+	if target.Host.AuthMode == hosts.AuthPassword || target.Host.AuthMode == hosts.AuthKeyboardInteractive || target.Credentials.Password != "" {
 		return nil, false
 	}
 	if relayPort < 1 || relayPort > 65535 || remotePort < 1 || remotePort > 65535 {
