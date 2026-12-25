@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
@@ -178,10 +179,42 @@ func resolveLocalGitDir(directory string) (string, error) {
 	return filepath.Clean(filepath.FromSlash(normalized)), nil
 }
 
-func runLocalCommandLimited(ctx context.Context, limit int64, name string, args ...string) ([]byte, bool, error) {
+func localGitEnv(base []string) []string {
+	env := make([]string, 0, len(base)+1)
+	for _, entry := range base {
+		if strings.HasPrefix(entry, "GIT_OPTIONAL_LOCKS=") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	return append(env, "GIT_OPTIONAL_LOCKS=0")
+}
+
+func localGitRevParseArgs(dir string) []string {
+	return []string{
+		"-c", "core.fsmonitor=false",
+		"-c", "core.untrackedCache=false",
+		"-C", dir,
+		"rev-parse", "--show-toplevel",
+	}
+}
+
+func localGitStatusArgs(dir string) []string {
+	return []string{
+		"-c", "core.fsmonitor=false",
+		"-c", "core.untrackedCache=false",
+		"-C", dir,
+		"status", "--porcelain=v1", "-z", "-b", "-uall", "--ignored=matching",
+	}
+}
+
+func runLocalCommandLimited(ctx context.Context, limit int64, env []string, name string, args ...string) ([]byte, bool, error) {
 	cmdCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(cmdCtx, name, args...)
+	if env != nil {
+		cmd.Env = env
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, false, err
@@ -218,7 +251,8 @@ func (connector *Connector) probeLocalGitStatus(ctx context.Context, directory s
 	}
 	execCtx, cancel := context.WithTimeout(ctx, files.GitStatusTimeout)
 	defer cancel()
-	rootOut, _, err := runLocalCommandLimited(execCtx, 16*1024, "git", "-C", dir, "rev-parse", "--show-toplevel")
+	env := localGitEnv(os.Environ())
+	rootOut, _, err := runLocalCommandLimited(execCtx, 16*1024, env, "git", localGitRevParseArgs(dir)...)
 	if err != nil {
 		return files.GitProbeResult{IsRepo: false}, nil
 	}
@@ -229,7 +263,8 @@ func (connector *Connector) probeLocalGitStatus(ctx context.Context, directory s
 	porcelain, truncated, err := runLocalCommandLimited(
 		execCtx,
 		files.GitStatusOutputLimit,
-		"git", "-C", dir, "status", "--porcelain=v1", "-z", "-b", "-uall", "--ignored=matching",
+		env,
+		"git", localGitStatusArgs(dir)...,
 	)
 	if err != nil && !truncated {
 		return files.GitProbeResult{IsRepo: false}, nil
@@ -237,9 +272,14 @@ func (connector *Connector) probeLocalGitStatus(ctx context.Context, directory s
 	if execCtx.Err() != nil {
 		return files.GitProbeResult{IsRepo: false}, nil
 	}
+	normalizedRoot := filepath.ToSlash(repoRoot)
+	if truncated {
+		porcelain = files.MarkGitPorcelainTruncated(porcelain)
+		slog.Warn("local git status output truncated", "repoRoot", normalizedRoot, "limit", files.GitStatusOutputLimit)
+	}
 	return files.GitProbeResult{
 		IsRepo:    true,
-		RepoRoot:  filepath.ToSlash(repoRoot),
+		RepoRoot:  normalizedRoot,
 		Porcelain: porcelain,
 	}, nil
 }

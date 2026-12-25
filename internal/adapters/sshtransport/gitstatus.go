@@ -3,6 +3,7 @@ package sshtransport
 import (
 	"context"
 	"io"
+	"log/slog"
 	"strings"
 
 	"sshworkbench/internal/connections"
@@ -47,13 +48,20 @@ func (connector *Connector) ProbeGitStatus(ctx context.Context, target connectio
 		return files.GitProbeResult{IsRepo: false}, nil
 	}
 	raw, _ := io.ReadAll(io.LimitReader(stdout, files.GitStatusOutputLimit+1))
+	truncated := false
 	if len(raw) > files.GitStatusOutputLimit {
 		raw = raw[:files.GitStatusOutputLimit]
+		truncated = true
 		_ = session.Close()
 	}
 	_ = session.Wait()
 	if execCtx.Err() != nil {
 		return files.GitProbeResult{IsRepo: false}, nil
 	}
-	return files.ParseGitProbeOutput(raw), nil
+	probe := files.ParseGitProbeOutput(raw)
+	if probe.IsRepo && truncated {
+		probe.Porcelain = files.MarkGitPorcelainTruncated(probe.Porcelain)
+		slog.Warn("remote git status output truncated", "repoRoot", probe.RepoRoot, "limit", files.GitStatusOutputLimit)
+	}
+	return probe, nil
 }

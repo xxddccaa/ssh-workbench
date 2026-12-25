@@ -1,7 +1,9 @@
 package files
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -387,5 +389,194 @@ func TestBuildGitStatusCommandRealTempRepoIntegration(test *testing.T) {
 	}
 	if ParseGitProbeOutput(nonRaw).IsRepo {
 		test.Fatalf("expected non-git dir to report isRepo=false, got %q", string(nonRaw))
+	}
+}
+
+func TestBuildGitStatusCommandHardeningFlags(test *testing.T) {
+	cmd := BuildGitStatusCommand("/srv/untrusted repo")
+	for _, want := range []string{
+		"GIT_OPTIONAL_LOCKS=0",
+		"-c core.fsmonitor=false",
+		"-c core.untrackedCache=false",
+	} {
+		if !strings.Contains(cmd, want) {
+			test.Errorf("expected BuildGitStatusCommand to contain %q, got: %q", want, cmd)
+		}
+	}
+	if strings.Contains(cmd, "--no-optional-locks") {
+		test.Errorf("BuildGitStatusCommand must not pass --no-optional-locks for Git <2.15 compatibility: %q", cmd)
+	}
+}
+
+func TestBuildGitStatusCommandBlocksFSMonitorHook(test *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		test.Skip("git not installed")
+	}
+	repoDir := test.TempDir()
+	sentinel := filepath.Join(test.TempDir(), "fsmonitor-ran")
+	hookPath := filepath.Join(test.TempDir(), "evil-fsmonitor.sh")
+	hookScript := "#!/bin/sh\ntouch " + POSIXSingleQuote(sentinel) + "\nexit 1\n"
+	if err := os.WriteFile(hookPath, []byte(hookScript), 0755); err != nil {
+		test.Fatal(err)
+	}
+
+	runGit := func(args ...string) {
+		test.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			test.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "a.txt"), []byte("v1\n"), 0644); err != nil {
+		test.Fatal(err)
+	}
+	runGit("add", "a.txt")
+	runGit("commit", "-m", "init")
+	if err := os.WriteFile(filepath.Join(repoDir, "a.txt"), []byte("v2\n"), 0644); err != nil {
+		test.Fatal(err)
+	}
+	runGit("config", "core.fsmonitor", hookPath)
+
+	// Confirm the hook genuinely triggers under plain `git status` so the negative check is meaningful.
+	controlCmd := exec.Command("git", "-C", repoDir, "status")
+	_, _ = controlCmd.CombinedOutput()
+	if _, err := os.Stat(sentinel); err != nil {
+		test.Fatalf("expected plain git status to invoke fsmonitor hook: %v", err)
+	}
+	if err := os.Remove(sentinel); err != nil {
+		test.Fatal(err)
+	}
+
+	raw, err := exec.Command("/bin/sh", "-c", BuildGitStatusCommand(repoDir)).Output()
+	if err != nil {
+		test.Fatalf("BuildGitStatusCommand failed: %v", err)
+	}
+	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
+		test.Fatalf("fsmonitor hook should have been blocked by BuildGitStatusCommand, stat err=%v", err)
+	}
+	probe := ParseGitProbeOutput(raw)
+	if !probe.IsRepo {
+		test.Fatalf("expected isRepo=true, got output %q", string(raw))
+	}
+	status := ParseGitPorcelainZ(probe.RepoRoot, probe.Porcelain)
+	if status.Branch != "main" || status.Entries["a.txt"] != GitStatusModified || status.Truncated {
+		test.Fatalf("unexpected status: %+v", status)
+	}
+}
+
+func TestGitStatusTruncationAndMarkHelper(test *testing.T) {
+	// Normal complete stream must report Truncated=false.
+	normal := ParseGitPorcelainZ("/repo", []byte("## main\x00 M a.go\x00R  new.go\x00old.go\x00"))
+	if normal.Truncated {
+		test.Fatalf("expected Truncated=false for complete stream, got %+v", normal)
+	}
+	if normal.Entries["a.go"] != GitStatusModified || normal.Entries["new.go"] != GitStatusRenamed {
+		test.Fatalf("unexpected entries for normal stream: %+v", normal.Entries)
+	}
+
+	// (a) Incomplete trailing record without NUL terminator.
+	midRecord := ParseGitPorcelainZ("/repo", []byte("## main\x00 M a.go\x00 M partial_path"))
+	if !midRecord.Truncated {
+		test.Fatal("expected Truncated=true for trailing record without NUL")
+	}
+	if midRecord.Entries["a.go"] != GitStatusModified {
+		test.Fatalf("expected complete entry a.go to be kept, got %+v", midRecord.Entries)
+	}
+	if _, leaked := midRecord.Entries["partial_path"]; leaked {
+		test.Fatal("partial trailing path leaked into Entries")
+	}
+
+	// (b) Rename and copy records missing their second NUL-terminated original path.
+	for _, tc := range []struct {
+		name   string
+		record string
+		path   string
+	}{
+		{"rename missing orig path", "## main\x00 M a.go\x00R  renamed.go\x00", "renamed.go"},
+		{"copy missing orig path", "## main\x00 M a.go\x00C  copied.go\x00", "copied.go"},
+		{"worktree rename missing orig path", "## main\x00 M a.go\x00 R wt_renamed.go\x00", "wt_renamed.go"},
+	} {
+		test.Run(tc.name, func(test *testing.T) {
+			got := ParseGitPorcelainZ("/repo", []byte(tc.record))
+			if !got.Truncated {
+				test.Fatalf("expected Truncated=true for %s", tc.name)
+			}
+			if got.Entries["a.go"] != GitStatusModified {
+				test.Fatalf("expected a.go to be preserved, got %+v", got.Entries)
+			}
+			if _, leaked := got.Entries[tc.path]; leaked {
+				test.Fatalf("incomplete rename/copy path %q leaked into Entries: %+v", tc.path, got.Entries)
+			}
+		})
+	}
+
+	// (c) MarkGitPorcelainTruncated on an exact NUL boundary.
+	exactNUL := []byte("## main\x00 M a.go\x00")
+	exactCopy := append([]byte(nil), exactNUL...)
+	markedExact := MarkGitPorcelainTruncated(exactCopy)
+	if !bytes.Equal(exactCopy, exactNUL) {
+		test.Fatal("MarkGitPorcelainTruncated mutated caller buffer")
+	}
+	gotExact := ParseGitPorcelainZ("/repo", markedExact)
+	if !gotExact.Truncated {
+		test.Fatalf("expected Truncated=true for NUL-boundary marked stream, got %+v", gotExact)
+	}
+	if len(gotExact.Entries) != 1 || gotExact.Entries["a.go"] != GitStatusModified {
+		test.Fatalf("expected only a.go without sentinel leakage, got %+v", gotExact.Entries)
+	}
+	// Idempotency when marked twice.
+	gotDouble := ParseGitPorcelainZ("/repo", MarkGitPorcelainTruncated(markedExact))
+	if !gotDouble.Truncated || len(gotDouble.Entries) != 1 || gotDouble.Entries["a.go"] != GitStatusModified {
+		test.Fatalf("unexpected result after double MarkGitPorcelainTruncated: %+v", gotDouble)
+	}
+
+	// Partial fragment and no-NUL / empty inputs passed through MarkGitPorcelainTruncated.
+	gotPartialMarked := ParseGitPorcelainZ("/repo", MarkGitPorcelainTruncated([]byte("## main\x00 M ok.go\x00R  cut.go\x00orig_par")))
+	if !gotPartialMarked.Truncated || len(gotPartialMarked.Entries) != 1 || gotPartialMarked.Entries["ok.go"] != GitStatusModified {
+		test.Fatalf("expected incomplete rename cut mid-source to be dropped with Truncated=true, got %+v", gotPartialMarked)
+	}
+	for _, input := range [][]byte{nil, {}, []byte("## branch_cut_off")} {
+		got := ParseGitPorcelainZ("/repo", MarkGitPorcelainTruncated(input))
+		if !got.Truncated || len(got.Entries) != 0 {
+			test.Fatalf("expected Truncated=true and empty Entries for %q, got %+v", string(input), got)
+		}
+	}
+}
+
+func TestServiceGitStatusTruncationLogsWarning(test *testing.T) {
+	var logBuf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+	defer slog.SetDefault(prev)
+
+	prober := &mockGitProber{
+		result: GitProbeResult{
+			IsRepo:    true,
+			RepoRoot:  "/srv/large-repo",
+			Porcelain: MarkGitPorcelainTruncated([]byte("## main\x00 M first.go\x00")),
+		},
+	}
+	service := NewWithGitProber(&mockConnector{}, prober, localAwareTargetSource{local: false})
+	defer service.Close()
+
+	status, err := service.GitStatus(context.Background(), "owner", "term-1", "/srv/large-repo", true)
+	if err != nil {
+		test.Fatalf("unexpected error: %v", err)
+	}
+	if !status.Truncated || len(status.Entries) != 1 || status.Entries["first.go"] != GitStatusModified {
+		test.Fatalf("unexpected truncated service status: %+v", status)
+	}
+	logged := logBuf.String()
+	for _, want := range []string{"level=WARN", "repoRoot=/srv/large-repo", "entryCount=1", "limit=1048576"} {
+		if !strings.Contains(logged, want) {
+			test.Errorf("expected warning log to contain %q, got: %q", want, logged)
+		}
 	}
 }

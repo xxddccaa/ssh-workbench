@@ -3,6 +3,7 @@ package files
 import (
 	"bytes"
 	"context"
+	"log/slog"
 	"path"
 	"strconv"
 	"strings"
@@ -17,12 +18,13 @@ const (
 
 	gitProbeRootPrefix   = "__SSHW_GIT_ROOT__:"
 	gitProbeStatusMarker = "__SSHW_GIT_STATUS__\n"
+	gitTruncatedSentinel = "__SSHW_GIT_TRUNCATED__"
 )
 
 // Fixed single-line POSIX sh script executed via `sh -c '...' _ <quoted_dir>`
 // so user input is never interpolated into shell syntax and non-POSIX login
 // shells (fish, csh, tcsh) parse the command cleanly.
-const remoteGitStatusScript = `d=$1; case "$d" in "~") d=$HOME ;; "~/"*) d="$HOME/${d#~/}" ;; esac; command -v git >/dev/null 2>&1 || { printf "__SSHW_NO_REPO__\n"; exit 0; }; root=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null) || { printf "__SSHW_NO_REPO__\n"; exit 0; }; printf "__SSHW_GIT_ROOT__:%s\n__SSHW_GIT_STATUS__\n" "$root"; git -C "$d" status --porcelain=v1 -z -b -uall --ignored=matching 2>/dev/null`
+const remoteGitStatusScript = `d=$1; case "$d" in "~") d=$HOME ;; "~/"*) d="$HOME/${d#~/}" ;; esac; command -v git >/dev/null 2>&1 || { printf "__SSHW_NO_REPO__\n"; exit 0; }; export GIT_OPTIONAL_LOCKS=0; root=$(git -c core.fsmonitor=false -c core.untrackedCache=false -C "$d" rev-parse --show-toplevel 2>/dev/null) || { printf "__SSHW_NO_REPO__\n"; exit 0; }; printf "__SSHW_GIT_ROOT__:%s\n__SSHW_GIT_STATUS__\n" "$root"; git -c core.fsmonitor=false -c core.untrackedCache=false -C "$d" status --porcelain=v1 -z -b -uall --ignored=matching 2>/dev/null`
 
 type GitFileStatus string
 
@@ -44,6 +46,7 @@ type GitStatus struct {
 	Ahead        int                      `json:"ahead"`
 	Behind       int                      `json:"behind"`
 	ChangedCount int                      `json:"changedCount"`
+	Truncated    bool                     `json:"truncated,omitempty"`
 	Entries      map[string]GitFileStatus `json:"entries"`
 	Directories  map[string]GitFileStatus `json:"directories"`
 }
@@ -143,18 +146,35 @@ func normalizeGitRelPath(raw string) string {
 	return normalized
 }
 
-func splitNULTerminated(data []byte) []string {
+// MarkGitPorcelainTruncated strips any incomplete trailing fragment past the
+// last NUL byte and appends a non-NUL-terminated sentinel so downstream
+// ParseGitPorcelainZ reliably reports Truncated even when a probe hits its
+// output cap exactly on a NUL boundary.
+func MarkGitPorcelainTruncated(porcelain []byte) []byte {
+	prefixLen := 0
+	if lastNUL := bytes.LastIndexByte(porcelain, 0); lastNUL >= 0 {
+		prefixLen = lastNUL + 1
+	}
+	marked := make([]byte, prefixLen+len(gitTruncatedSentinel))
+	copy(marked, porcelain[:prefixLen])
+	copy(marked[prefixLen:], gitTruncatedSentinel)
+	return marked
+}
+
+func splitNULTerminated(data []byte) ([]string, bool) {
 	var records []string
+	truncated := false
 	for len(data) > 0 {
 		idx := bytes.IndexByte(data, 0)
 		if idx < 0 {
-			// Drop any incomplete trailing fragment (e.g. if output hit the 1 MiB cap).
+			// Drop any incomplete trailing fragment or explicit truncation sentinel.
+			truncated = true
 			break
 		}
 		records = append(records, string(data[:idx]))
 		data = data[idx+1:]
 	}
-	return records
+	return records, truncated
 }
 
 func parseBranchHeader(header string) (branch string, detached bool, ahead, behind int) {
@@ -232,7 +252,8 @@ func ParseGitPorcelainZ(repoRoot string, data []byte) GitStatus {
 	result.IsRepo = true
 	result.RepoRoot = normalizeGitRoot(repoRoot)
 
-	records := splitNULTerminated(data)
+	records, truncated := splitNULTerminated(data)
+	result.Truncated = truncated
 	for i := 0; i < len(records); i++ {
 		rec := records[i]
 		if i == 0 && strings.HasPrefix(rec, "## ") {
@@ -246,9 +267,11 @@ func ParseGitPorcelainZ(repoRoot string, data []byte) GitStatus {
 		rawPath := rec[3:]
 		if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
 			// Consume the second NUL-terminated field (original path) for renames/copies.
-			if i+1 < len(records) {
-				i++
+			if i+1 >= len(records) {
+				result.Truncated = true
+				break
 			}
+			i++
 		}
 		status, ok := classifyPorcelainXY(x, y)
 		if !ok {
@@ -314,5 +337,9 @@ func (service *Service) GitStatus(ctx context.Context, owner, terminalID, direct
 	if !probe.IsRepo {
 		return EmptyGitStatus(), nil
 	}
-	return ParseGitPorcelainZ(probe.RepoRoot, probe.Porcelain), nil
+	status := ParseGitPorcelainZ(probe.RepoRoot, probe.Porcelain)
+	if status.Truncated {
+		slog.Warn("git status output truncated", "repoRoot", status.RepoRoot, "entryCount", len(status.Entries), "limit", GitStatusOutputLimit)
+	}
+	return status, nil
 }
