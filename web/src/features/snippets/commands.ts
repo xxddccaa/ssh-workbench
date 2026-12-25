@@ -71,6 +71,7 @@ export interface Sendable {
   production: boolean
   ready: () => boolean
   send: (text: string) => boolean
+  subscribe?: (listener: () => void) => () => void
 }
 
 export interface PlannedTarget {
@@ -168,6 +169,26 @@ export function sendOnce(
   if (ledger.has(plan)) return undefined
   ledger.add(plan)
   return runBroadcast(plan, resolve)
+}
+
+/**
+ * Subscribes to readiness updates for currently selected targets that expose
+ * `subscribe`, returning a cleanup callback that unsubscribes all of them.
+ */
+export function subscribeSelectedTargets(
+  targets: readonly Sendable[],
+  selected: ReadonlySet<string>,
+  listener: () => void,
+): () => void {
+  if (selected.size === 0) return () => undefined
+  const unsubscribes: (() => void)[] = []
+  for (const target of targets) {
+    if (!selected.has(target.id) || !target.subscribe) continue
+    unsubscribes.push(target.subscribe(listener))
+  }
+  return () => {
+    for (const unsubscribe of unsubscribes) unsubscribe()
+  }
 }
 
 export function tally(results: readonly BroadcastResult[]) {

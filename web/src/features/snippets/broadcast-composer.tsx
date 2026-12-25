@@ -9,6 +9,7 @@ import {
   outcomeLabel,
   planBroadcast,
   sendOnce,
+  subscribeSelectedTargets,
   tally,
   trimTrailingNewlines,
   type BroadcastPlan,
@@ -56,6 +57,7 @@ export function BroadcastComposer({
   const [confirmation, setConfirmation] = useState('')
   const [error, setError] = useState('')
   const [appliedPrefill, setAppliedPrefill] = useState(prefill?.serial)
+  const [, setReadinessTick] = useState(0)
   // Plans that were already sent: a repeated submit (double click, re-render) is a no-op.
   const sent = useRef(new WeakSet<BroadcastPlan>())
   const counterID = useId()
@@ -66,6 +68,13 @@ export function BroadcastComposer({
   }, [selected, onSelectedChange])
 
   useEffect(() => () => onSelectedChange?.(new Set()), [onSelectedChange])
+
+  useEffect(() => {
+    if (phase.step === 'results') return
+    return subscribeSelectedTargets(targets, selected, () =>
+      setReadinessTick((tick) => tick + 1),
+    )
+  }, [targets, selected, phase.step])
 
   // "用于广播" from the snippet tab replaces the draft and returns to editing; it never sends.
   if (prefill && prefill.serial !== appliedPrefill) {

@@ -4,6 +4,7 @@ import {
   HIBERNATION_IDLE_MS,
   HOT_TERMINAL_LIMIT,
   selectHibernationCandidates,
+  selectHotRestoreKeys,
   tabTerminalInfo,
   wakeHibernatedTabs,
   type HibernatableTab,
@@ -228,5 +229,91 @@ describe('background tab hibernation', () => {
     })
 
     expect(candidates).toEqual(['tab-3'])
+  })
+
+  it.each([16, 32])('limits eager reload restore to HOT_TERMINAL_LIMIT for %i matched tabs and wakes hibernated tabs on demand', (count) => {
+    const now = 800_000
+    const pending = Array.from({ length: count }, (_, idx) => ({
+      key: `tab-${idx + 1}`,
+      host: { id: `host-${idx + 1}`, name: `Host ${idx + 1}` },
+      match: { id: `term-${idx + 1}` },
+    }))
+    const visibleKeys = new Set(['tab-1'])
+    const hotKeys = selectHotRestoreKeys(
+      pending.map((tab) => ({ key: tab.key, hasMatch: Boolean(tab.match) })),
+      visibleKeys,
+      HOT_TERMINAL_LIMIT,
+    )
+
+    expect(hotKeys.size).toBe(HOT_TERMINAL_LIMIT)
+    expect(hotKeys.has('tab-1')).toBe(true)
+
+    const createSession = vi.fn((info: MockInfo, _host: MockHost, _key: string, resume: true) => ({
+      info,
+      controller: {
+        dispose: vi.fn<() => void>(),
+        isRemoteEnded: () => false,
+        resumed: resume,
+      },
+    }))
+
+    const restoredTabs: HibernatableTab<MockHost, MockInfo, MockController>[] = pending.map(
+      ({ key, host, match }) =>
+        hotKeys.has(key)
+          ? { key, host, session: createSession(match, host, key, true), lastActiveAt: now }
+          : { key, host, session: undefined, hibernatedInfo: match, hibernated: true, lastActiveAt: now },
+    )
+
+    expect(createSession).toHaveBeenCalledTimes(HOT_TERMINAL_LIMIT)
+    const hibernated = restoredTabs.filter((tab) => tab.hibernated)
+    expect(hibernated).toHaveLength(count - HOT_TERMINAL_LIMIT)
+    expect(hibernated.every((tab) => tab.session === undefined)).toBe(true)
+    expect(restoredTabs.map((tab) => tabTerminalInfo(tab)?.id)).toEqual(
+      pending.map((tab) => tab.match.id),
+    )
+
+    // Waking one hibernated tab later resumes it with resume=true without waking siblings.
+    const targetKey = `tab-${count}`
+    const woken = wakeHibernatedTabs(restoredTabs, [targetKey], now + 2_000, createSession)
+    expect(woken.wokenKeys).toEqual([targetKey])
+    expect(createSession).toHaveBeenCalledTimes(HOT_TERMINAL_LIMIT + 1)
+    expect(createSession).toHaveBeenLastCalledWith(
+      { id: `term-${count}` },
+      { id: `host-${count}`, name: `Host ${count}` },
+      targetKey,
+      true,
+    )
+    expect(woken.tabs[count - 1].hibernated).toBe(false)
+    expect(woken.tabs[count - 1].session?.controller.resumed).toBe(true)
+    expect(woken.tabs[count - 2].hibernated).toBe(true)
+  })
+
+  it('keeps visible split tabs hot even beyond hotLimit and skips unmatched placeholders when counting budget', () => {
+    const pending = [
+      { key: 'placeholder-1', hasMatch: false },
+      { key: 'tab-2', hasMatch: true },
+      { key: 'tab-3', hasMatch: true },
+      { key: 'tab-4', hasMatch: true },
+      { key: 'tab-5', hasMatch: true },
+      { key: 'visible-late', hasMatch: true },
+    ]
+
+    // Unmatched placeholder does not consume hotLimit=3; late visible tab is always included.
+    const hotKeys = selectHotRestoreKeys(pending, new Set(['placeholder-1', 'visible-late']), 3)
+    expect([...hotKeys]).toEqual(['visible-late', 'tab-2', 'tab-3'])
+
+    // When visible matched tabs exceed hotLimit, all visible matched tabs stay hot.
+    const splitHotKeys = selectHotRestoreKeys(
+      [
+        { key: 'v1', hasMatch: true },
+        { key: 'v2', hasMatch: true },
+        { key: 'v3', hasMatch: true },
+        { key: 'v4', hasMatch: true },
+        { key: 'bg', hasMatch: true },
+      ],
+      new Set(['v1', 'v2', 'v3', 'v4']),
+      2,
+    )
+    expect([...splitHotKeys]).toEqual(['v1', 'v2', 'v3', 'v4'])
   })
 })

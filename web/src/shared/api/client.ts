@@ -238,7 +238,11 @@ export const api = {
   deleteSnippet: (snippetID: string) =>
     request<void>(`/snippets/${encoded(snippetID)}`, { method: 'DELETE' }),
   workspace: () => request<Workspace>('/workspace'),
-  saveWorkspace: (workspace: Workspace) => request<Workspace>('/workspace', json('PUT', workspace)),
+  saveWorkspace: (workspace: Workspace, options?: { keepalive?: boolean }) =>
+    request<Workspace>('/workspace', {
+      ...json('PUT', workspace),
+      ...(options?.keepalive !== undefined ? { keepalive: options.keepalive } : {}),
+    }),
   sshConfigHosts: () => request<SSHConfigHosts>('/ssh-config/hosts'),
   previewImport: (source: 'local' | 'text', content?: string) =>
     request<ImportPreview>('/imports/ssh-config/preview', json('POST', { source, content })),

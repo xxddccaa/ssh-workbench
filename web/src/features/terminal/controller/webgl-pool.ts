@@ -189,7 +189,6 @@ export class WebglPool {
   private permanentlyUnsupported = false
   private suspendedForHidden = false
   private yieldedToPeer = false
-  private totalAttached = 0
   private evictionCount = 0
   private contextLossCount = 0
   private explicitLoseContextCount = 0
@@ -314,9 +313,7 @@ export class WebglPool {
     try {
       addon = client.attachAddon()
     } catch {
-      if (this.totalAttached === 0) {
-        // First-ever WebGL creation failed even with an empty pool; treat as unsupported
-        // hardware/browser environment rather than retrying indefinitely.
+      if (!this.isWebgl2Supported()) {
         this.permanentlyUnsupported = true
       } else {
         this.handleTransientFailure(client)
@@ -350,7 +347,6 @@ export class WebglPool {
     }
 
     this.active.set(client.id, entry)
-    this.totalAttached++
     this.cancelRecoveryTimer(client.id)
     this.broadcastClaim()
     client.onAttached?.(addon)

@@ -21,6 +21,32 @@ export interface HibernationSelectionContext {
 }
 
 /**
+ * Selects tab keys that should eagerly create live frontend controllers during
+ * page reload: every visible slot with a backend match stays hot, then the
+ * remaining budget up to `hotLimit` is filled in tab order from matched tabs.
+ */
+export function selectHotRestoreKeys(
+  orderedTabs: readonly { readonly key: string; readonly hasMatch: boolean }[],
+  visibleKeys: ReadonlySet<string>,
+  hotLimit = HOT_TERMINAL_LIMIT,
+): Set<string> {
+  const limit = Math.max(0, hotLimit)
+  const hotKeys = new Set<string>()
+  for (const tab of orderedTabs) {
+    if (tab.hasMatch && visibleKeys.has(tab.key)) {
+      hotKeys.add(tab.key)
+    }
+  }
+  for (const tab of orderedTabs) {
+    if (hotKeys.size >= limit) break
+    if (tab.hasMatch) {
+      hotKeys.add(tab.key)
+    }
+  }
+  return hotKeys
+}
+
+/**
  * Selects background tabs eligible for frontend-only hibernation: keeps every
  * visible pane plus the most recently active hot window resident, and requires
  * idle duration past the threshold with no active upload, broadcast target

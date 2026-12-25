@@ -237,7 +237,9 @@ describe('WebglPool', () => {
     pool.destroy()
   })
 
-  it('distinguishes permanently unsupported WebGL2 from recoverable context loss', () => {
+  it('distinguishes permanently unsupported WebGL2 from transient initial attachment failures', () => {
+    vi.useFakeTimers()
+
     const unsupportedPool = new WebglPool({
       env: { isWebgl2Supported: () => false, createBroadcastChannel: () => null },
     })
@@ -248,17 +250,86 @@ describe('WebglPool', () => {
     expect(c1.addons).toHaveLength(0)
     unsupportedPool.destroy()
 
-    const throwingPool = new WebglPool({
+    // When WebGL2 becomes unsupported before the first attach fails, permanently disable retries.
+    let supported = true
+    const becameUnsupportedPool = new WebglPool({
+      maxRecoveryAttempts: 3,
+      recoveryBaseDelayMs: 300,
+      env: { isWebgl2Supported: () => supported, createBroadcastChannel: () => null },
+    })
+    const unsupportedOnThrow = createClient('u1', {
+      attachImpl: () => {
+        supported = false
+        throw new Error('WebGL2 not supported')
+      },
+    })
+    expect(becameUnsupportedPool.acquire(unsupportedOnThrow.client)).toBe(false)
+    expect(becameUnsupportedPool.isPermanentlyUnsupported()).toBe(true)
+    expect(becameUnsupportedPool.getRecoveryAttempts('u1')).toBe(0)
+    vi.advanceTimersByTime(10_000)
+    expect(becameUnsupportedPool.touch('u1')).toBe(false)
+    becameUnsupportedPool.destroy()
+
+    // When WebGL2 is supported, an initial attach failure (e.g., cross-tab GPU exhaustion)
+    // retries with exponential backoff and remains recoverable via touch().
+    let remainingFailures = 4
+    const transientPool = new WebglPool({
+      maxRecoveryAttempts: 3,
+      recoveryBaseDelayMs: 300,
       env: { isWebgl2Supported: () => true, createBroadcastChannel: () => null },
     })
     const c2 = createClient('c2', {
       attachImpl: () => {
-        throw new Error('WebGL2 not supported')
+        if (remainingFailures > 0) {
+          remainingFailures--
+          throw new Error('GPU context limit reached')
+        }
+        return createFakeAddon().addon
       },
     })
-    expect(throwingPool.acquire(c2.client)).toBe(false)
-    expect(throwingPool.isPermanentlyUnsupported()).toBe(true)
-    throwingPool.destroy()
+    expect(transientPool.acquire(c2.client)).toBe(false)
+    expect(transientPool.isPermanentlyUnsupported()).toBe(false)
+    expect(transientPool.getRecoveryAttempts('c2')).toBe(1)
+
+    // Backoff schedule: 300ms -> attempt 2, 600ms -> attempt 3, 1200ms -> attempt 4 (trips breaker).
+    vi.advanceTimersByTime(299)
+    expect(transientPool.getRecoveryAttempts('c2')).toBe(1)
+    vi.advanceTimersByTime(1)
+    expect(transientPool.getRecoveryAttempts('c2')).toBe(2)
+    vi.advanceTimersByTime(600)
+    expect(transientPool.getRecoveryAttempts('c2')).toBe(3)
+    vi.advanceTimersByTime(1_200)
+    expect(transientPool.getRecoveryAttempts('c2')).toBe(4)
+    expect(transientPool.isActive('c2')).toBe(false)
+    expect(transientPool.isPermanentlyUnsupported()).toBe(false)
+
+    // Touch resets recovery budget and succeeds once GPU capacity frees up.
+    expect(transientPool.touch('c2')).toBe(true)
+    expect(transientPool.isActive('c2')).toBe(true)
+    expect(transientPool.getRecoveryAttempts('c2')).toBe(0)
+    transientPool.destroy()
+
+    // Automatic recovery succeeds when a transient initial failure clears before circuit breaker trips.
+    let autoFailures = 1
+    const autoRecoverPool = new WebglPool({
+      maxRecoveryAttempts: 3,
+      recoveryBaseDelayMs: 300,
+      env: { isWebgl2Supported: () => true, createBroadcastChannel: () => null },
+    })
+    const c3 = createClient('c3', {
+      attachImpl: () => {
+        if (autoFailures > 0) {
+          autoFailures--
+          throw new Error('Transient WebGL error')
+        }
+        return createFakeAddon().addon
+      },
+    })
+    expect(autoRecoverPool.acquire(c3.client)).toBe(false)
+    expect(autoRecoverPool.isPermanentlyUnsupported()).toBe(false)
+    vi.advanceTimersByTime(300)
+    expect(autoRecoverPool.isActive('c3')).toBe(true)
+    autoRecoverPool.destroy()
   })
 
   it('releases all contexts after page stays hidden > 5s and restores them when visible again', () => {
