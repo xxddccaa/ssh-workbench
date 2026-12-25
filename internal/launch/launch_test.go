@@ -332,17 +332,17 @@ func (c *stubTunnelConnector) last() (int, connections.Target) {
 }
 
 type harness struct {
-	cancel      context.CancelFunc
-	hostRepo    *memHostRepo
-	vault       *stubVault
-	attempts    *connections.Attempts
-	termConn    *stubTerminalConnector
-	termSvc     *terminals.Service
-	tunnelRepo  *memTunnelRepo
-	tunnelConn  *stubTunnelConnector
-	tunnelSvc   *tunnels.Service
-	sshCfg      *stubSSHConfig
-	service     *Service
+	cancel     context.CancelFunc
+	hostRepo   *memHostRepo
+	vault      *stubVault
+	attempts   *connections.Attempts
+	termConn   *stubTerminalConnector
+	termSvc    *terminals.Service
+	tunnelRepo *memTunnelRepo
+	tunnelConn *stubTunnelConnector
+	tunnelSvc  *tunnels.Service
+	sshCfg     *stubSSHConfig
+	service    *Service
 }
 
 func newHarness(t *testing.T, sshConfig SSHConfigResolver, localTerminal bool) *harness {
