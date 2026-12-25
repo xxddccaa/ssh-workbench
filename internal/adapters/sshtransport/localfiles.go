@@ -1,8 +1,12 @@
 package sshtransport
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -74,36 +78,243 @@ func readIdentityFile(configured string) ([]byte, error) {
 	return material, nil
 }
 
+const knownHostsLimit = 8 * 1024 * 1024
+
+type knownHostsStatus int
+
+const (
+	knownHostsAbsent knownHostsStatus = iota
+	knownHostsReady
+	knownHostsUnreadable
+)
+
 // openSystemKnownHosts loads the user's OpenSSH known_hosts callback when it
-// exists as a regular file within the size limit.
-func openSystemKnownHosts() (ssh.HostKeyCallback, bool) {
+// exists as a regular file within the size limit, distinguishing absent files
+// from unreadable or oversized ones and falling back to line-by-line parsing
+// when knownhosts.New rejects the file.
+func openSystemKnownHosts() (ssh.HostKeyCallback, knownHostsStatus) {
 	directory, err := sshDirectory()
 	if err != nil {
-		return nil, false
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, knownHostsAbsent
+		}
+		slog.Warn("failed to resolve ssh directory for known_hosts", "error", err)
+		return nil, knownHostsUnreadable
 	}
 	filename := filepath.Join(directory, "known_hosts")
-	if info, err := os.Stat(filename); err != nil || !info.Mode().IsRegular() || info.Size() > 8*1024*1024 {
-		return nil, false
-	}
-	callback, err := knownhosts.New(filename)
+	preInfo, err := os.Stat(filename)
 	if err != nil {
-		return nil, false
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, knownHostsAbsent
+		}
+		slog.Warn("failed to stat known_hosts", "path", filename, "error", err)
+		return nil, knownHostsUnreadable
 	}
-	return callback, true
+	if !preInfo.Mode().IsRegular() {
+		slog.Warn("known_hosts is not a regular file", "path", filename, "mode", preInfo.Mode().String())
+		return nil, knownHostsUnreadable
+	}
+	if preInfo.Size() > knownHostsLimit {
+		slog.Warn("known_hosts exceeds size limit", "path", filename, "size", preInfo.Size(), "limit", knownHostsLimit)
+		return nil, knownHostsUnreadable
+	}
+	file, err := os.Open(filename)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, knownHostsAbsent
+		}
+		slog.Warn("failed to open known_hosts", "path", filename, "error", err)
+		return nil, knownHostsUnreadable
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		slog.Warn("failed to stat open known_hosts", "path", filename, "error", err)
+		return nil, knownHostsUnreadable
+	}
+	if !info.Mode().IsRegular() {
+		slog.Warn("known_hosts is not a regular file", "path", filename, "mode", info.Mode().String())
+		return nil, knownHostsUnreadable
+	}
+	if info.Size() > knownHostsLimit {
+		slog.Warn("known_hosts exceeds size limit", "path", filename, "size", info.Size(), "limit", knownHostsLimit)
+		return nil, knownHostsUnreadable
+	}
+	// Fast path: clean files within the limit load directly with zero temp I/O.
+	if callback, err := knownhosts.New(filename); err == nil {
+		return callback, knownHostsReady
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, knownHostsLimit+1))
+	if err != nil {
+		slog.Warn("failed to read known_hosts", "path", filename, "error", err)
+		return nil, knownHostsUnreadable
+	}
+	if int64(len(raw)) > knownHostsLimit {
+		slog.Warn("known_hosts exceeds size limit while reading", "path", filename, "limit", knownHostsLimit)
+		return nil, knownHostsUnreadable
+	}
+	return parseKnownHostsTolerant(filename, raw)
+}
+
+func parseKnownHostsTolerant(filename string, raw []byte) (ssh.HostKeyCallback, knownHostsStatus) {
+	var builder strings.Builder
+	validLines := 0
+	skippedLines := 0
+	for index, rawLine := range bytes.Split(raw, []byte{'\n'}) {
+		lineNum := index + 1
+		line := bytes.TrimSuffix(rawLine, []byte{'\r'})
+		line = bytes.Trim(line, " \t")
+		if len(line) == 0 || line[0] == '#' {
+			continue
+		}
+		canonical, err := parseKnownHostLine(line)
+		if err != nil {
+			skippedLines++
+			slog.Warn("skipping invalid known_hosts line", "path", filename, "line", lineNum, "error", err)
+			continue
+		}
+		builder.WriteString(canonical)
+		builder.WriteByte('\n')
+		validLines++
+	}
+	if validLines == 0 {
+		if skippedLines > 0 {
+			slog.Warn("known_hosts has no valid entries", "path", filename, "skipped", skippedLines)
+			return nil, knownHostsUnreadable
+		}
+		return nil, knownHostsAbsent
+	}
+	tmp, err := os.CreateTemp("", "sshw-known-hosts-*")
+	if err != nil {
+		slog.Warn("failed to create temporary known_hosts file", "error", err)
+		return nil, knownHostsUnreadable
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		slog.Warn("failed to set permissions on temporary known_hosts file", "error", err)
+		return nil, knownHostsUnreadable
+	}
+	if _, err := io.WriteString(tmp, builder.String()); err != nil {
+		_ = tmp.Close()
+		slog.Warn("failed to write temporary known_hosts file", "error", err)
+		return nil, knownHostsUnreadable
+	}
+	if err := tmp.Close(); err != nil {
+		slog.Warn("failed to close temporary known_hosts file", "error", err)
+		return nil, knownHostsUnreadable
+	}
+	callback, err := knownhosts.New(tmpPath)
+	if err != nil {
+		slog.Warn("failed to parse filtered known_hosts entries", "path", filename, "error", err)
+		return nil, knownHostsUnreadable
+	}
+	return callback, knownHostsReady
+}
+
+func nextKnownHostsWord(line []byte) (string, []byte) {
+	i := bytes.IndexAny(line, "\t ")
+	if i == -1 {
+		return string(line), nil
+	}
+	return string(line[:i]), bytes.TrimLeft(line[i:], " \t")
+}
+
+func parseKnownHostLine(line []byte) (string, error) {
+	var marker string
+	if word, next := nextKnownHostsWord(line); word == "@cert-authority" || word == "@revoked" {
+		marker = word
+		line = next
+	}
+	pattern, line := nextKnownHostsWord(line)
+	if len(pattern) > 0 && pattern[0] == '@' {
+		return "", fmt.Errorf("unexpected marker %q", pattern)
+	}
+	if len(line) == 0 {
+		return "", errors.New("missing host pattern or key type")
+	}
+	wantType, line := nextKnownHostsWord(line)
+	if len(line) == 0 {
+		return "", errors.New("missing key data")
+	}
+	keyBlob, _ := nextKnownHostsWord(line)
+	keyBytes, err := base64.StdEncoding.DecodeString(keyBlob)
+	if err != nil {
+		return "", fmt.Errorf("invalid base64 key: %w", err)
+	}
+	key, err := ssh.ParsePublicKey(keyBytes)
+	if err != nil {
+		return "", fmt.Errorf("unsupported or invalid public key: %w", err)
+	}
+	if key.Type() != wantType {
+		return "", fmt.Errorf("key type mismatch: found %q, want %q", key.Type(), wantType)
+	}
+	if marker != "@revoked" {
+		if err := validateKnownHostPattern(pattern); err != nil {
+			return "", fmt.Errorf("invalid host pattern: %w", err)
+		}
+	}
+	canonical := pattern + " " + wantType + " " + keyBlob
+	if marker != "" {
+		canonical = marker + " " + canonical
+	}
+	// knownhosts.New reads via bufio.Scanner with MaxScanTokenSize (64 KiB).
+	if len(canonical) >= bufio.MaxScanTokenSize {
+		return "", fmt.Errorf("canonical line exceeds %d bytes", bufio.MaxScanTokenSize-1)
+	}
+	return canonical, nil
+}
+
+func validateKnownHostPattern(pattern string) error {
+	if pattern == "" {
+		return errors.New("missing host pattern")
+	}
+	if pattern[0] == '|' {
+		parts := strings.Split(pattern, "|")
+		if len(parts) != 4 {
+			return fmt.Errorf("got %d hash components, want 3", len(parts))
+		}
+		if parts[1] != "1" {
+			return fmt.Errorf("unsupported hash type %q", parts[1])
+		}
+		if _, err := base64.StdEncoding.DecodeString(parts[2]); err != nil {
+			return fmt.Errorf("invalid hash salt: %w", err)
+		}
+		if _, err := base64.StdEncoding.DecodeString(parts[3]); err != nil {
+			return fmt.Errorf("invalid host hash: %w", err)
+		}
+		return nil
+	}
+	for _, entry := range strings.Split(pattern, ",") {
+		if entry == "" {
+			continue
+		}
+		entry = strings.TrimPrefix(entry, "!")
+		if entry == "" {
+			return errors.New("negation without following hostname")
+		}
+		if entry[0] == '[' {
+			if _, _, err := net.SplitHostPort(entry); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 type probePublicKey struct{}
 
-func (probePublicKey) Type() string                              { return "invalid-probe" }
-func (probePublicKey) Marshal() []byte                           { return []byte("sshw-known-hosts-probe") }
-func (probePublicKey) Verify([]byte, *ssh.Signature) error       { return errors.New("probe key") }
+func (probePublicKey) Type() string                        { return "invalid-probe" }
+func (probePublicKey) Marshal() []byte                     { return []byte("sshw-known-hosts-probe") }
+func (probePublicKey) Verify([]byte, *ssh.Signature) error { return errors.New("probe key") }
 
 // systemKnownHostKeyFormats returns the host key formats recorded for profile
 // in the user's OpenSSH known_hosts file (for example "ssh-ed25519" or
 // "ssh-rsa"), so KEX negotiation prefers matching pinned key types.
 func systemKnownHostKeyFormats(profile hosts.Profile, remote net.Addr) []string {
-	callback, ok := openSystemKnownHosts()
-	if !ok {
+	callback, status := openSystemKnownHosts()
+	if status != knownHostsReady {
 		return nil
 	}
 	if remote == nil {
@@ -134,9 +345,13 @@ func systemKnownHostKeyFormats(profile hosts.Profile, remote net.Addr) []string 
 // is still recorded exclusively in the application's own store after the
 // user confirms.
 func systemKnownHosts(profile hosts.Profile, remote net.Addr, key ssh.PublicKey) string {
-	callback, ok := openSystemKnownHosts()
-	if !ok {
-		return ""
+	callback, status := openSystemKnownHosts()
+	switch status {
+	case knownHostsAbsent:
+		return "absent"
+	case knownHostsReady:
+	default:
+		return "unreadable"
 	}
 	if remote == nil {
 		remote = &net.TCPAddr{IP: net.IPv4zero}
@@ -156,7 +371,8 @@ func systemKnownHosts(profile hosts.Profile, remote net.Addr, key ssh.PublicKey)
 	if errors.As(err, &revoked) {
 		return "mismatch"
 	}
-	return ""
+	slog.Warn("unexpected error checking known_hosts", "address", profile.Address(), "error", err)
+	return "unreadable"
 }
 
 func resolveLocalGitDir(directory string) (string, error) {
