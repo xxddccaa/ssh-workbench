@@ -11,12 +11,28 @@ import {
 } from './palette-items'
 import './palette.css'
 
+export type PaletteCloseReason = 'dismiss' | 'execute'
+
+/**
+ * Closes the palette with reason `'execute'` before running the item so the
+ * host can distinguish cancel/dismiss from an action that may open a new dialog.
+ */
+export function executePaletteItem(
+  item: PaletteItem | undefined,
+  onClose: (reason?: PaletteCloseReason) => void,
+): boolean {
+  if (!item) return false
+  onClose('execute')
+  item.run()
+  return true
+}
+
 export function CommandPalette({
   items,
   onClose,
 }: {
   items: PaletteItem[]
-  onClose: () => void
+  onClose: (reason?: PaletteCloseReason) => void
 }) {
   const [query, setQuery] = useState('')
   const [activeGroup, setActiveGroup] = useState<PaletteGroupFilter>('all')
@@ -64,9 +80,7 @@ export function CommandPalette({
   }, [activeIndex, filtered])
 
   function runItem(item: PaletteItem | undefined) {
-    if (!item) return
-    onClose()
-    item.run()
+    executePaletteItem(item, onClose)
   }
 
   function clearSearch() {
@@ -126,7 +140,7 @@ export function CommandPalette({
       wide
       title="命令面板"
       description="快速切换会话、连接主机、插入片段或执行工作区操作。"
-      onClose={onClose}
+      onClose={() => onClose('dismiss')}
     >
       <div className="palette-body">
         <div className="palette-search">

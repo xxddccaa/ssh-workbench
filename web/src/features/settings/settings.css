@@ -467,3 +467,67 @@
   font-size: 11px;
   line-height: 1.7;
 }
+
+@media (max-width: 850px) {
+  .modal:has(.settings-layout) {
+    width: min(880px, calc(100vw - 16px));
+  }
+
+  .settings-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    height: min(76dvh, 640px);
+    min-height: 0;
+  }
+
+  .settings-layout .settings-nav {
+    flex-direction: row;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    border-right: 0;
+    border-bottom: 1px solid var(--border-soft);
+    padding: 8px 10px;
+    gap: 4px;
+  }
+
+  .settings-layout .settings-nav [role='tab'] {
+    width: auto;
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  .settings-layout .settings-pane {
+    padding: 14px 14px 20px;
+    gap: 14px;
+    min-width: 0;
+  }
+
+  .settings-layout .settings-field {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 10px;
+  }
+
+  .settings-layout .settings-options {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .settings-layout .settings-block-header,
+  .settings-layout .settings-actions,
+  .settings-layout .settings-snippet header {
+    flex-wrap: wrap;
+  }
+
+  .settings-layout .settings-block-header,
+  .settings-layout .settings-snippet header {
+    align-items: flex-start;
+  }
+
+  .settings-layout .settings-keys {
+    display: block;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    max-width: 100%;
+  }
+}

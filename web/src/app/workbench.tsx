@@ -96,6 +96,7 @@ import { useTransfers } from '../features/transfers/use-transfers'
 import { useDownloads } from '../features/transfers/use-downloads'
 import { TunnelBadgeButton } from '../features/tunnels/tunnel-badge-button'
 import type { CommandTarget } from '../features/snippets/snippet-panel'
+import { commandLines, terminalInput } from '../features/snippets/commands'
 import type { PaletteItem } from '../features/palette/palette-items'
 import type { PeekRequest } from '../features/peek/quick-peek-modal'
 import type { SettingsSection } from '../features/settings/settings-dialog'
@@ -353,6 +354,25 @@ export function Workbench({
   tabsRef.current = tabs
   const slotsRef = useRef(slots)
   slotsRef.current = slots
+  const focusedSlotRef = useRef(focusedSlot)
+  focusedSlotRef.current = focusedSlot
+  const editorRef = useRef(editor)
+  editorRef.current = editor
+  const editorLayoutRef = useRef(editorLayout)
+  editorLayoutRef.current = editorLayout
+  const anyModalOpenRef = useRef(false)
+  anyModalOpenRef.current = Boolean(
+    hostDialog ||
+      connecting ||
+      upload ||
+      commands ||
+      importing ||
+      peekTarget ||
+      paletteOpen ||
+      settings,
+  )
+  const focusRafIdRef = useRef<number | null>(null)
+  const closingTabKeysRef = useRef<Set<string>>(new Set())
   const transfersRef = useRef(transfers.transfers)
   transfersRef.current = transfers.transfers
   const uploadRef = useRef(upload)
@@ -384,8 +404,28 @@ export function Workbench({
     return () => document.removeEventListener('fullscreenchange', onFullscreen)
   }, [])
 
+  const scheduleTerminalFocus = useCallback(() => {
+    if (focusRafIdRef.current !== null) {
+      cancelAnimationFrame(focusRafIdRef.current)
+      focusRafIdRef.current = null
+    }
+    focusRafIdRef.current = requestAnimationFrame(() => {
+      focusRafIdRef.current = null
+      if (document.querySelector('dialog[open]')) return
+      if (anyModalOpenRef.current) return
+      if (editorRef.current && editorLayoutRef.current === 'full') return
+      const key = slotsRef.current[focusedSlotRef.current] ?? null
+      const tab = key ? tabsRef.current.find((candidate) => candidate.key === key) : undefined
+      tab?.session?.controller.focus()
+    })
+  }, [])
+
   useEffect(
     () => () => {
+      if (focusRafIdRef.current !== null) {
+        cancelAnimationFrame(focusRafIdRef.current)
+        focusRafIdRef.current = null
+      }
       for (const tab of tabsRef.current) tab.session?.controller.dispose()
     },
     [],
@@ -734,8 +774,10 @@ export function Workbench({
   }, [])
 
   function focusTab(key: string): boolean {
-    if (editor && !canCloseEditor()) return false
-    clearEditor()
+    if (editor && editorLayout === 'full') {
+      if (!canCloseEditor()) return false
+      clearEditor()
+    }
     wakeAndTouchTabs([key])
     const placed = placeTab(slots, focusedSlot, key)
     setSlots(placed.slots)
@@ -1085,30 +1127,49 @@ export function Workbench({
   }
 
   async function closeTab(key: string) {
-    const tab = tabs.find((candidate) => candidate.key === key)
+    if (closingTabKeysRef.current.has(key)) return
+    const tab = tabsRef.current.find((candidate) => candidate.key === key)
     if (!tab) return
     const info = tabTerminalInfo(tab)
     if (info && (transfers.pending(info.id) || downloads.pending(info.id))) {
       notice('此会话仍有传输任务，请等待完成或在任务抽屉中取消后关闭。')
       return
     }
-    if (info && editor?.terminalID === info.id && !canCloseEditor()) return
-    if (info) {
-      try {
-        await api.closeTerminal(info.id)
-      } catch (problem) {
-        notice(messageOf(problem))
+    if (info && editorRef.current?.terminalID === info.id && !canCloseEditor()) return
+    closingTabKeysRef.current.add(key)
+    try {
+      if (info) {
+        try {
+          await api.closeTerminal(info.id)
+        } catch (problem) {
+          notice(messageOf(problem))
+        }
+        const latestTab = tabsRef.current.find((candidate) => candidate.key === key)
+        tab.session?.controller.dispose()
+        if (
+          latestTab &&
+          latestTab.session !== tab.session &&
+          tabTerminalInfo(latestTab)?.id === info.id
+        ) {
+          latestTab.session?.controller.dispose()
+        }
+        clearSessionState(info.id)
+        if (editorRef.current?.terminalID === info.id) clearEditor()
       }
-      tab.session?.controller.dispose()
-      clearSessionState(info.id)
-      if (editor?.terminalID === info.id) clearEditor()
+      const latestTabs = tabsRef.current
+      if (!latestTabs.some((candidate) => candidate.key === key)) return
+      const order = latestTabs.map((candidate) => candidate.key)
+      const nextSlots = removeTab(slotsRef.current, key, order)
+      const nextTabs = latestTabs.filter((candidate) => candidate.key !== key)
+      tabsRef.current = nextTabs
+      slotsRef.current = nextSlots
+      setTabs(nextTabs)
+      setSlots(nextSlots)
+      wakeAndTouchTabs(nextSlots.filter((candidate): candidate is string => Boolean(candidate)))
+      setZoomedSlot(null)
+    } finally {
+      closingTabKeysRef.current.delete(key)
     }
-    const order = tabs.map((candidate) => candidate.key)
-    const nextSlots = removeTab(slots, key, order)
-    wakeAndTouchTabs(nextSlots.filter((candidate): candidate is string => Boolean(candidate)))
-    setTabs((current) => current.filter((candidate) => candidate.key !== key))
-    setSlots(nextSlots)
-    setZoomedSlot(null)
   }
 
   function reorder(from: string, to: string) {
@@ -1610,7 +1671,9 @@ export function Workbench({
         : tab.hibernatedInfo
           ? '休眠'
           : '未连接',
-      run: () => focusTab(tab.key),
+      run: () => {
+        if (focusTab(tab.key)) scheduleTerminalFocus()
+      },
     })),
     ...projects
       .filter((project) => hostByID.has(project.hostId))
@@ -1656,10 +1719,28 @@ export function Workbench({
       keywords: snippet.description,
       badge: activeSession?.controller.ready() ? '插入' : '打开面板',
       run: () => {
-        if (activeSession?.controller.ready()) {
-          if (activeSession.controller.sendText(snippet.command)) {
+        if (active && activeSession?.controller.ready()) {
+          const lines = commandLines(snippet.command).length
+          const targetAddress = isLocalHost(active.host)
+            ? 'localhost (本机)'
+            : `${active.host.username}@${active.host.hostname}:${active.host.port}`
+          if (
+            lines > 1 &&
+            !window.confirm(
+              [
+                `「${snippet.name}」共 ${lines} 行。插入时每个换行都等于按下回车：`,
+                `前 ${lines - 1} 行会立即在 ${active.host.name} (${targetAddress}) 上执行，只有最后一行留在提示符等你检查。`,
+                ...(active.host.production ? ['注意：这是生产主机。'] : []),
+                '',
+                '继续插入？',
+              ].join('\n'),
+            )
+          ) {
+            return
+          }
+          if (activeSession.controller.sendText(terminalInput(snippet.command, false))) {
             notice(`已插入片段「${snippet.name}」（未自动回车）。`)
-            activeSession.controller.focus()
+            scheduleTerminalFocus()
             return
           }
         }
@@ -1673,7 +1754,10 @@ export function Workbench({
       subtitle: '屏蔽其余工作台快捷键，直接交给终端内程序（agy / Zellij / Neovim）',
       keywords: 'lock unlock passthrough agy zellij vim 透传 直通',
       shortcut: passthroughShortcut,
-      run: () => runAction('input.passthrough'),
+      run: () => {
+        runAction('input.passthrough')
+        scheduleTerminalFocus()
+      },
     },
     ...(split !== 'single'
       ? [
@@ -1683,7 +1767,10 @@ export function Workbench({
             title: zoomedSlot !== null ? '还原分屏布局' : '放大当前分屏 (Zoom)',
             keywords: 'zoom maximize split 放大 还原',
             shortcut: currentBindings['pane.zoom'] ? describe(currentBindings['pane.zoom']) : '',
-            run: () => toggleZoom(focusedSlot),
+            run: () => {
+              toggleZoom(focusedSlot)
+              scheduleTerminalFocus()
+            },
           },
         ]
       : []),
@@ -1702,7 +1789,10 @@ export function Workbench({
       shortcut: currentBindings[`layout.${mode}`]
         ? describe(currentBindings[`layout.${mode}`])
         : '',
-      run: () => changeSplit(mode),
+      run: () => {
+        changeSplit(mode)
+        scheduleTerminalFocus()
+      },
     })),
     {
       id: 'act:files',
@@ -1710,7 +1800,10 @@ export function Workbench({
       title: filesPanelActive ? '收起远端文件树' : '展开远端文件树',
       keywords: 'sftp files tree drawer 文件 目录树',
       shortcut: currentBindings['files.toggle'] ? describe(currentBindings['files.toggle']) : '',
-      run: toggleFilesPanel,
+      run: () => {
+        toggleFilesPanel()
+        scheduleTerminalFocus()
+      },
     },
     ...(active && activeSession && !isLocalHost(active.host)
       ? [
@@ -1719,7 +1812,7 @@ export function Workbench({
             group: '操作' as const,
             title: '在 VS Code 中打开当前远端目录',
             keywords: 'vscode remote ssh 打开 编辑器',
-            run: () =>
+            run: () => {
               openInVSCode(
                 active.host,
                 directories[activeSession.info.id] ??
@@ -1727,7 +1820,9 @@ export function Workbench({
                   cwd[activeSession.info.id]?.path ??
                   '/',
                 notice,
-              ),
+              )
+              scheduleTerminalFocus()
+            },
           },
         ]
       : []),
@@ -1767,7 +1862,10 @@ export function Workbench({
             title: keyboardLocked ? '退出全屏键盘锁' : '进入全屏键盘锁',
             subtitle: '在全屏下尽量接管系统与浏览器快捷键',
             keywords: 'fullscreen keyboard lock 全屏 锁键',
-            run: () => void toggleKeyboardLock(),
+            run: () => {
+              void toggleKeyboardLock()
+              scheduleTerminalFocus()
+            },
           },
         ]
       : []),
@@ -1791,7 +1889,10 @@ export function Workbench({
       group: '操作',
       title: theme === 'dark' ? '切换浅色主题' : '切换深色主题',
       keywords: 'theme dark light 主题',
-      run: toggleTheme,
+      run: () => {
+        toggleTheme()
+        scheduleTerminalFocus()
+      },
     },
     {
       id: 'act:settings',
@@ -2389,7 +2490,7 @@ export function Workbench({
           onClose={() => {
             broadcastTargetsRef.current = new Set()
             setCommands(null)
-            activeSession?.controller.focus()
+            scheduleTerminalFocus()
           }}
         />
       )}
@@ -2459,16 +2560,16 @@ export function Workbench({
           }}
           onClose={() => {
             setPeekTarget(null)
-            activeSession?.controller.focus()
+            scheduleTerminalFocus()
           }}
         />
       )}
       {paletteOpen && (
         <CommandPalette
           items={paletteItems}
-          onClose={() => {
+          onClose={(reason = 'dismiss') => {
             setPaletteOpen(false)
-            activeSession?.controller.focus()
+            if (reason === 'dismiss') scheduleTerminalFocus()
           }}
         />
       )}
