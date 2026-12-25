@@ -1,23 +1,32 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowDown,
   ArrowUp,
   ChevronDown,
+  ClipboardCopy,
+  CornerDownLeft,
   ExternalLink,
+  Eye,
+  FileCode2,
+  FilePlus,
   Filter,
   Folder,
+  FolderOpen,
   FolderPlus,
   FolderUp,
   GitBranch,
+  KeyRound,
   Link2,
   LoaderCircle,
   PanelLeft,
   PanelRight,
+  Pencil,
   RefreshCw,
   Search,
   Star,
   Terminal,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react'
@@ -28,16 +37,42 @@ import { projectDisplayName } from '../../shared/lib/projects'
 import { fromDataTransfer, fromFileList, type UploadItem } from '../../shared/lib/upload-items'
 import { Modal } from '../../shared/ui/modal'
 import { useNotice } from '../../shared/ui/notices'
-import { FileTreeRoot, sortEntries, type SortKey } from './file-tree'
-import { filterEntriesByGitChanges, formatGitBranchLabel } from './git-status'
+import { isRenderablePath } from '../peek/preview-kind'
+import {
+  FileTreeRoot,
+  filterTreeEntriesForSearch,
+  sortEntries,
+  type SortKey,
+} from './file-tree'
+import {
+  filterEntriesByGitChanges,
+  findMatchingRepoRoot,
+  forgetRepoRoot,
+  formatGitBranchLabel,
+  normalizeGitPath,
+  planGitStatusCacheUpdate,
+  rememberRepoRoot,
+} from './git-status'
 
 export { sortEntries }
 
 type Operation =
-  | { kind: 'mkdir' }
+  | { kind: 'touch'; parentPath: string }
+  | { kind: 'mkdir'; parentPath: string }
   | { kind: 'rename'; entry: FileEntry }
   | { kind: 'delete'; entry: FileEntry; usage?: TreeUsage }
   | { kind: 'chmod'; entry: FileEntry }
+
+type ContextMenuState = {
+  entry: FileEntry
+  x: number
+  y: number
+}
+
+function joinRemotePath(directory: string, name: string): string {
+  if (directory === '/') return `/${name}`
+  return `${directory.replace(/\/+$/, '')}/${name}`
+}
 
 const permissionBits = [
   ['所有者', 0o400, 0o200, 0o100],
@@ -104,12 +139,16 @@ export function FilePanel({
   const [ascending, setAscending] = useState(true)
   const [operation, setOperation] = useState<Operation | null>(null)
   const [name, setName] = useState('')
+  const [openAfterCreate, setOpenAfterCreate] = useState(false)
   const [mode, setMode] = useState(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
+  const [knownRepoRoots, setKnownRepoRoots] = useState<Record<string, readonly string[]>>({})
   const picker = useRef<HTMLInputElement>(null)
   const folderPicker = useRef<HTMLInputElement>(null)
   const projectMenuRef = useRef<HTMLDivElement>(null)
+  const contextMenuRef = useRef<HTMLDivElement>(null)
   const callback = useRef(onDirectory)
   callback.current = onDirectory
   const notify = useNotice()
@@ -121,9 +160,56 @@ export function FilePanel({
     staleTime: 15000,
   })
   const currentDir = listing.data?.path
+  const matchedRepoRoot = useMemo(() => {
+    if (!currentDir) return null
+    return findMatchingRepoRoot(currentDir, knownRepoRoots[terminalID] ?? [])
+  }, [currentDir, knownRepoRoots, terminalID])
+  const gitStatusCacheKey = matchedRepoRoot ?? currentDir ?? ''
   const gitStatusQuery = useQuery({
-    queryKey: ['files', terminalID, 'git-status', currentDir ?? ''],
-    queryFn: ({ signal }) => api.gitStatus(terminalID, currentDir!, signal),
+    queryKey: ['files', terminalID, 'git-status', gitStatusCacheKey],
+    queryFn: async ({ signal }) => {
+      const targetDir = currentDir!
+      const activeKey = gitStatusCacheKey
+      const outerRoot = matchedRepoRoot
+      const queryKey = ['files', terminalID, 'git-status', activeKey] as const
+      const previousOuterData = queries.getQueryData<typeof gitStatusQuery.data>(queryKey)
+      const result = await api.gitStatus(terminalID, targetDir, signal)
+      if (signal.aborted) return result
+      const plan = planGitStatusCacheUpdate(result, activeKey, outerRoot, previousOuterData)
+      if (result.isRepo && result.repoRoot) {
+        const normalizedRoot = normalizeGitPath(result.repoRoot)
+        if (plan.nestedRootToWrite) {
+          queries.setQueryData(['files', terminalID, 'git-status', plan.nestedRootToWrite], result)
+        }
+        setKnownRepoRoots((previous) => {
+          const current = previous[terminalID] ?? []
+          const next = rememberRepoRoot(current, normalizedRoot)
+          return next === current ? previous : { ...previous, [terminalID]: next }
+        })
+      } else if (outerRoot) {
+        setKnownRepoRoots((previous) => {
+          const current = previous[terminalID] ?? []
+          const next = forgetRepoRoot(current, outerRoot)
+          return next === current ? previous : { ...previous, [terminalID]: next }
+        })
+      }
+      if (plan.outerAction === 'invalidate') {
+        const snapshot = plan.valueForActiveKey
+        setTimeout(() => {
+          if (queries.getQueryData(queryKey) === snapshot) {
+            void queries.invalidateQueries({ queryKey, exact: true, refetchType: 'none' })
+          }
+        }, 0)
+      } else if (plan.outerAction === 'remove') {
+        setTimeout(() => {
+          const latest = queries.getQueryData<typeof gitStatusQuery.data>(queryKey)
+          if (latest && !latest.isRepo && latest.repoRoot === '') {
+            queries.removeQueries({ queryKey, exact: true })
+          }
+        }, 0)
+      }
+      return plan.valueForActiveKey
+    },
     enabled: Boolean(currentDir),
     retry: false,
     staleTime: 15000,
@@ -170,7 +256,41 @@ export function FilePanel({
       window.removeEventListener('keydown', onKey)
     }
   }, [projectsOpen])
+  useLayoutEffect(() => {
+    const node = contextMenuRef.current
+    if (!contextMenu || !node) return
+    const rect = node.getBoundingClientRect()
+    const maxX = Math.max(8, window.innerWidth - rect.width - 8)
+    const maxY = Math.max(8, window.innerHeight - rect.height - 8)
+    const nextX = Math.min(Math.max(8, contextMenu.x), maxX)
+    const nextY = Math.min(Math.max(8, contextMenu.y), maxY)
+    node.style.left = `${nextX}px`
+    node.style.top = `${nextY}px`
+  }, [contextMenu])
+  useEffect(() => {
+    if (!contextMenu) return
+    const closeMenu = () => setContextMenu(null)
+    const onDown = (event: MouseEvent) => {
+      if (contextMenuRef.current && !contextMenuRef.current.contains(event.target as Node)) {
+        setContextMenu(null)
+      }
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setContextMenu(null)
+    }
+    window.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('scroll', closeMenu, true)
+    window.addEventListener('resize', closeMenu)
+    return () => {
+      window.removeEventListener('mousedown', onDown)
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('scroll', closeMenu, true)
+      window.removeEventListener('resize', closeMenu)
+    }
+  }, [contextMenu])
   function navigate(path: string) {
+    setContextMenu(null)
     setDirectory(path)
     setFollow(false)
   }
@@ -183,8 +303,10 @@ export function FilePanel({
     })
   }
   async function openOperation(next: Operation) {
+    setContextMenu(null)
     setError('')
     setName(next.kind === 'rename' ? next.entry.name : '')
+    setOpenAfterCreate(false)
     if (next.kind === 'chmod') setMode(parseInt(next.entry.mode, 8) & 0o777)
     if (next.kind === 'delete' && next.entry.directory) {
       setOperation(next)
@@ -202,12 +324,14 @@ export function FilePanel({
     setOperation(next)
   }
   async function mutate() {
-    if (!operation || !listing.data) return
+    if (!operation) return
     setBusy(true)
     setError('')
     try {
+      if (operation.kind === 'touch')
+        await api.mutateFile(terminalID, { operation: 'touch', path: operation.parentPath, name })
       if (operation.kind === 'mkdir')
-        await api.mutateFile(terminalID, { operation: 'mkdir', path: listing.data.path, name })
+        await api.mutateFile(terminalID, { operation: 'mkdir', path: operation.parentPath, name })
       if (operation.kind === 'rename')
         await api.mutateFile(terminalID, { operation: 'rename', path: operation.entry.path, name })
       if (operation.kind === 'chmod')
@@ -227,6 +351,18 @@ export function FilePanel({
           expected: entries,
         })
       }
+      if (
+        (operation.kind === 'touch' || operation.kind === 'mkdir') &&
+        listing.data?.path &&
+        operation.parentPath !== listing.data.path
+      ) {
+        setExpanded((previous) => {
+          if (previous.has(operation.parentPath)) return previous
+          const next = new Set(previous)
+          next.add(operation.parentPath)
+          return next
+        })
+      }
       if (operation.kind === 'rename' || operation.kind === 'delete') {
         const oldPath = operation.entry.path
         const prefix = oldPath.endsWith('/') ? oldPath : `${oldPath}/`
@@ -241,7 +377,13 @@ export function FilePanel({
         })
       }
       await queries.invalidateQueries({ queryKey: ['files', terminalID] })
+      const shouldOpen = operation.kind === 'touch' && openAfterCreate
+      const createdPath =
+        operation.kind === 'touch' ? joinRemotePath(operation.parentPath, name) : ''
       setOperation(null)
+      if (shouldOpen && createdPath) {
+        onEdit(createdPath)
+      }
     } catch (problem) {
       setError(messageOf(problem))
     } finally {
@@ -257,15 +399,15 @@ export function FilePanel({
     }
   }
   const entries = useMemo(() => {
-    const matched =
-      listing.data?.entries.filter(
-        (entry) =>
-          (hidden || !entry.name.startsWith('.')) &&
-          entry.name.toLocaleLowerCase().includes(search.toLocaleLowerCase()),
-      ) ?? []
+    const matched = filterTreeEntriesForSearch(
+      listing.data?.entries ?? [],
+      hidden,
+      search,
+      expanded,
+    )
     const gitFiltered = filterEntriesByGitChanges(matched, gitStatus, activeOnlyChanged)
     return sortEntries(gitFiltered, sortKey, ascending)
-  }, [listing.data, hidden, search, gitStatus, activeOnlyChanged, sortKey, ascending])
+  }, [listing.data, hidden, search, expanded, gitStatus, activeOnlyChanged, sortKey, ascending])
   function sortButton(key: SortKey, label: string) {
     const selected = sortKey === key
     return (
@@ -591,10 +733,24 @@ export function FilePanel({
           <button
             type="button"
             className="icon-button bordered compact-icon"
+            aria-label="新建文件"
+            title="新建文件"
+            disabled={!listing.data}
+            onClick={() => {
+              if (listing.data) void openOperation({ kind: 'touch', parentPath: listing.data.path })
+            }}
+          >
+            <FilePlus size={12} />
+          </button>
+          <button
+            type="button"
+            className="icon-button bordered compact-icon"
             aria-label="新建文件夹"
             title="新建文件夹"
             disabled={!listing.data}
-            onClick={() => void openOperation({ kind: 'mkdir' })}
+            onClick={() => {
+              if (listing.data) void openOperation({ kind: 'mkdir', parentPath: listing.data.path })
+            }}
           >
             <FolderPlus size={12} />
           </button>
@@ -747,9 +903,11 @@ export function FilePanel({
             handlers={{
               terminalID,
               hidden,
+              search,
               sortKey,
               ascending,
               expanded,
+              contextMenuPath: contextMenu?.entry.path ?? null,
               gitStatus,
               onlyChanged: activeOnlyChanged,
               onToggleDir: toggleDir,
@@ -761,26 +919,173 @@ export function FilePanel({
               onChmod: (entry) => void openOperation({ kind: 'chmod', entry }),
               onRename: (entry) => void openOperation({ kind: 'rename', entry }),
               onDelete: (entry) => void openOperation({ kind: 'delete', entry }),
+              onContextMenu: (entry, event) =>
+                setContextMenu({ entry, x: event.clientX, y: event.clientY }),
             }}
           />
         )}
       </div>
       <footer className="file-footer">
         <span>{listing.data ? `${entries.length} 个项目 · 可拖入终端` : '未读取'}</span>
-        <span>{follow ? '目录来自 Shell 报告' : '单击展开目录 · 双击设根'}</span>
+        <span>{follow ? '目录来自 Shell 报告' : '单击展开目录 · 右键更多操作'}</span>
       </footer>
+      {contextMenu && (() => {
+        const { entry } = contextMenu
+        const isDir = entry.directory && !entry.symlink
+        const isExpanded = isDir && expanded.has(entry.path)
+        const targetDir = isDir ? entry.path : parentPath(entry.path)
+        const canPreview = Boolean(
+          onPreview && !entry.symlink && !entry.directory && isRenderablePath(entry.name),
+        )
+        const closeAnd = (action: () => void) => {
+          setContextMenu(null)
+          action()
+        }
+        return (
+          <div
+            ref={contextMenuRef}
+            className="file-context-menu"
+            role="menu"
+            aria-label={`${entry.name} 操作菜单`}
+            style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
+            onContextMenu={(event) => event.preventDefault()}
+          >
+            {isDir ? (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="file-context-menu-item"
+                  onClick={() => closeAnd(() => toggleDir(entry.path))}
+                >
+                  <Folder size={13} />
+                  <span>{isExpanded ? '收起文件夹' : '展开文件夹'}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="file-context-menu-item"
+                  onClick={() => closeAnd(() => navigate(entry.path))}
+                >
+                  <FolderOpen size={13} />
+                  <span>设为根目录</span>
+                </button>
+              </>
+            ) : !entry.symlink ? (
+              <button
+                type="button"
+                role="menuitem"
+                className="file-context-menu-item"
+                onClick={() => closeAnd(() => onEdit(entry.path))}
+              >
+                <FileCode2 size={13} />
+                <span>打开 / 编辑</span>
+              </button>
+            ) : null}
+            {canPreview && (
+              <button
+                type="button"
+                role="menuitem"
+                className="file-context-menu-item"
+                onClick={() => closeAnd(() => onPreview?.(entry.path))}
+              >
+                <Eye size={13} />
+                <span>预览</span>
+              </button>
+            )}
+            {!entry.symlink && <div className="file-context-menu-separator" role="separator" />}
+            <button
+              type="button"
+              role="menuitem"
+              className="file-context-menu-item"
+              onClick={() => void openOperation({ kind: 'touch', parentPath: targetDir })}
+            >
+              <FilePlus size={13} />
+              <span>新建文件</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="file-context-menu-item"
+              onClick={() => void openOperation({ kind: 'mkdir', parentPath: targetDir })}
+            >
+              <FolderPlus size={13} />
+              <span>新建文件夹</span>
+            </button>
+            <div className="file-context-menu-separator" role="separator" />
+            {onInsertPath && (
+              <button
+                type="button"
+                role="menuitem"
+                className="file-context-menu-item"
+                onClick={() => closeAnd(() => onInsertPath(entry.path))}
+              >
+                <CornerDownLeft size={13} />
+                <span>写入路径到终端</span>
+              </button>
+            )}
+            <button
+              type="button"
+              role="menuitem"
+              className="file-context-menu-item"
+              onClick={() => closeAnd(() => void copyPath(entry.path))}
+            >
+              <ClipboardCopy size={13} />
+              <span>复制远端路径</span>
+            </button>
+            <div className="file-context-menu-separator" role="separator" />
+            {!entry.symlink && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="file-context-menu-item"
+                  onClick={() => void openOperation({ kind: 'rename', entry })}
+                >
+                  <Pencil size={13} />
+                  <span>重命名</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="file-context-menu-item"
+                  onClick={() => void openOperation({ kind: 'chmod', entry })}
+                >
+                  <KeyRound size={13} />
+                  <span>修改权限</span>
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              role="menuitem"
+              className="file-context-menu-item danger"
+              onClick={() => void openOperation({ kind: 'delete', entry })}
+            >
+              <Trash2 size={13} />
+              <span>删除</span>
+            </button>
+          </div>
+        )
+      })()}
       {operation && (
         <Modal
           title={
-            operation.kind === 'mkdir'
-              ? '新建文件夹'
-              : operation.kind === 'rename'
-                ? '重命名'
-                : operation.kind === 'chmod'
-                  ? '修改权限'
-                  : '确认删除'
+            operation.kind === 'touch'
+              ? '新建文件'
+              : operation.kind === 'mkdir'
+                ? '新建文件夹'
+                : operation.kind === 'rename'
+                  ? '重命名'
+                  : operation.kind === 'chmod'
+                    ? '修改权限'
+                    : '确认删除'
           }
-          description={`${hostLabel} · ${operation.kind === 'mkdir' ? listing.data?.path : operation.entry.path}`}
+          description={`${hostLabel} · ${
+            operation.kind === 'touch' || operation.kind === 'mkdir'
+              ? operation.parentPath
+              : operation.entry.path
+          }`}
           onClose={() => {
             if (!busy) setOperation(null)
           }}
@@ -820,16 +1125,29 @@ export function FilePanel({
                 ) : (
                   <p className="muted-copy">此操作无法撤销。</p>
                 ))}
-              {(operation.kind === 'mkdir' || operation.kind === 'rename') && (
+              {(operation.kind === 'touch' ||
+                operation.kind === 'mkdir' ||
+                operation.kind === 'rename') && (
                 <label>
                   名称
                   <input
                     autoFocus
                     required
                     value={name}
+                    placeholder={operation.kind === 'touch' ? '例如 notes.txt' : undefined}
                     onChange={(event) => setName(event.target.value)}
                     maxLength={255}
                   />
+                </label>
+              )}
+              {operation.kind === 'touch' && (
+                <label className="checkbox-inline">
+                  <input
+                    type="checkbox"
+                    checked={openAfterCreate}
+                    onChange={(event) => setOpenAfterCreate(event.target.checked)}
+                  />
+                  <span>创建后立即在编辑器中打开</span>
                 </label>
               )}
               {operation.kind === 'chmod' && (

@@ -1,8 +1,12 @@
 package textdoc
 
 import (
+	"errors"
+	"strings"
 	"testing"
 	"time"
+
+	"sshworkbench/internal/fault"
 )
 
 func TestFormatIsPreservedAndMixedEndingsAreReadOnly(test *testing.T) {
@@ -33,5 +37,37 @@ func TestFormatIsPreservedAndMixedEndingsAreReadOnly(test *testing.T) {
 	}
 	if _, err := Encode(document, string(make([]byte, Limit+1))); err == nil {
 		test.Fatal("oversized content accepted")
+	}
+}
+
+func TestEncodeWithLineEndingConvertsMixedToLFOnlyWhenExplicit(test *testing.T) {
+	modified := time.Unix(1700000000, 0)
+	mixed, err := Decode("/mixed.txt", []byte("\ufeffa\r\nb\nc\rd"), modified, 0644)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if !mixed.BOM || mixed.LineEnding != "mixed" {
+		test.Fatalf("unexpected mixed doc: %+v", mixed)
+	}
+
+	for _, target := range []string{"", "mixed", "crlf"} {
+		_, err := EncodeWithLineEnding(mixed, "a\r\nb\nc\rd", target)
+		var problem *fault.Error
+		if !errors.As(err, &problem) || problem.Status != 409 || problem.Code != "mixed_line_endings" {
+			test.Fatalf("target=%q: expected 409 mixed_line_endings, got %v", target, err)
+		}
+	}
+
+	encoded, err := EncodeWithLineEnding(mixed, "a\r\nb\nc\rd", "lf")
+	if err != nil {
+		test.Fatalf("explicit lf conversion failed: %v", err)
+	}
+	if string(encoded) != "\ufeffa\nb\nc\nd" {
+		test.Fatalf("unexpected converted bytes: %q", encoded)
+	}
+
+	// Preserve 2 MiB limit after prepending the 3-byte UTF-8 BOM.
+	if _, err := EncodeWithLineEnding(mixed, strings.Repeat("x", Limit-2), "lf"); err == nil {
+		test.Fatal("expected BOM to push Limit-2 content over Limit")
 	}
 }

@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
 } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -259,6 +260,11 @@ export function Workbench({
   const [connecting, setConnecting] = useState<Connecting | null>(null)
   const [quickConnecting, setQuickConnecting] = useState<string | null>(null)
   const [editor, setEditor] = useState<EditorTarget | null>(null)
+  const [editorLayout, setEditorLayout] = useState<'split' | 'full'>('split')
+  const [editorSplitRatio, setEditorSplitRatio] = useState(50)
+  const [resizingEditor, setResizingEditor] = useState(false)
+  const editorSplitRef = useRef<{ startX: number; startRatio: number; width: number } | null>(null)
+  const sessionWorkspaceRef = useRef<HTMLDivElement>(null)
   const [settings, setSettings] = useState<SettingsSection | null>(null)
   const [importing, setImporting] = useState(false)
   const [drawer, setDrawer] = useState<'transfers' | 'tunnels' | null>(null)
@@ -584,6 +590,7 @@ export function Workbench({
   function clearEditor() {
     editorDirty.current = false
     setEditor(null)
+    setEditorLayout('split')
   }
   const wakeAndTouchTabs = useCallback((keys: Iterable<string>): Map<string, Session> => {
     const keySet = new Set(keys)
@@ -1431,8 +1438,8 @@ export function Workbench({
         title={tab.host.name}
         protocol={localTab ? 'LOCAL' : 'SSH'}
         production={!!tab.host.production}
-        focused={focused && !editor}
-        suspended={!!editor}
+        focused={focused && !(editor && editorLayout === 'full')}
+        suspended={Boolean(editor && editorLayout === 'full')}
         canZoom={split !== 'single'}
         zoomed={zoomedSlot === slot}
         allowDrop={!localTab}
@@ -1472,6 +1479,8 @@ export function Workbench({
     activeSSH && filesDock === 'left' ? sidebarView : 'hosts'
   const filesPanelActive =
     activeSSH && (filesDock === 'left' ? sidebar && sidebarView === 'files' : filesVisible)
+  const splitEditor = Boolean(editor && editorLayout === 'split')
+  const fullEditor = Boolean(editor && editorLayout === 'full')
 
   function toggleFilesPanel() {
     if (!activeSSH) return
@@ -2171,8 +2180,19 @@ export function Workbench({
               onQuickConnect={handleQuickConnect}
             />
           ) : (
-            <div className="session-workspace">
-              <div className="terminal-stage" style={{ display: editor ? 'none' : undefined }}>
+            <div
+              ref={sessionWorkspaceRef}
+              className={`session-workspace${splitEditor ? ' editor-split' : ''}${fullEditor ? ' editor-full' : ''}${resizingEditor ? ' resizing-editor' : ''}`}
+              style={
+                splitEditor
+                  ? ({
+                      '--terminal-split-grow': editorSplitRatio,
+                      '--editor-split-grow': 100 - editorSplitRatio,
+                    } as CSSProperties)
+                  : undefined
+              }
+            >
+              <div className="terminal-stage" style={{ display: fullEditor ? 'none' : undefined }}>
                 <PaneGrid
                   split={split}
                   sizes={sizes}
@@ -2181,12 +2201,62 @@ export function Workbench({
                   render={renderSlot}
                 />
               </div>
+              {splitEditor && (
+                <div
+                  className={`editor-resizer ${resizingEditor ? 'resizing' : ''}`}
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-label="调整终端与编辑器分栏宽度"
+                  title="拖动调整终端与编辑器分栏比例（双击恢复均分）"
+                  onPointerDown={(event) => {
+                    const container = sessionWorkspaceRef.current
+                    if (!container) return
+                    const terminalEl = container.querySelector('.terminal-stage')
+                    const editorEl = container.querySelector('.editor-panel')
+                    const totalWidth =
+                      (terminalEl?.getBoundingClientRect().width ?? 0) +
+                      (editorEl?.getBoundingClientRect().width ?? 0)
+                    if (totalWidth <= 0) return
+                    event.preventDefault()
+                    event.currentTarget.setPointerCapture(event.pointerId)
+                    editorSplitRef.current = {
+                      startX: event.clientX,
+                      startRatio: editorSplitRatio,
+                      width: totalWidth,
+                    }
+                    setResizingEditor(true)
+                  }}
+                  onPointerMove={(event) => {
+                    const drag = editorSplitRef.current
+                    if (!drag) return
+                    const deltaPct = ((event.clientX - drag.startX) / drag.width) * 100
+                    setEditorSplitRatio(Math.min(78, Math.max(22, drag.startRatio + deltaPct)))
+                  }}
+                  onPointerUp={() => {
+                    editorSplitRef.current = null
+                    setResizingEditor(false)
+                  }}
+                  onPointerCancel={() => {
+                    editorSplitRef.current = null
+                    setResizingEditor(false)
+                  }}
+                  onLostPointerCapture={() => {
+                    editorSplitRef.current = null
+                    setResizingEditor(false)
+                  }}
+                  onDoubleClick={() => setEditorSplitRatio(50)}
+                />
+              )}
               {editor && (
                 <Suspense fallback={null}>
                   <EditorPanel
                     key={`${editor.terminalID}:${editor.path}`}
                     source={{ kind: 'remote', ...editor }}
                     theme={theme}
+                    layoutMode={editorLayout}
+                    onToggleLayout={() =>
+                      setEditorLayout((current) => (current === 'split' ? 'full' : 'split'))
+                    }
                     onClose={clearEditor}
                     onDirtyChange={setDirty}
                     onSaved={() =>

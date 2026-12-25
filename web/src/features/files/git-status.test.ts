@@ -1,12 +1,17 @@
 import { describe, expect, it } from 'vitest'
 import type { FileEntry, GitStatusResponse } from '../../shared/api/types'
+import { filterTreeEntriesForSearch, matchesFileSearch, splitSearchHighlight } from './file-tree'
 import {
   bubbleDirectoryStatuses,
   filterEntriesByGitChanges,
+  findMatchingRepoRoot,
+  forgetRepoRoot,
   formatGitBranchLabel,
   getGitStatusMeta,
   gitStatusPriority,
   higherGitStatus,
+  planGitStatusCacheUpdate,
+  rememberRepoRoot,
   resolveEntryGitDecoration,
   toRepoRelativePath,
 } from './git-status'
@@ -250,5 +255,176 @@ describe('filterEntriesByGitChanges and branch label', () => {
   it('formats detached and normal branch labels', () => {
     expect(formatGitBranchLabel({ branch: 'feature/ui', detached: false })).toBe('feature/ui')
     expect(formatGitBranchLabel({ branch: 'HEAD', detached: true })).toBe('HEAD (游离)')
+  })
+})
+
+describe('repoRoot cache matching and nested repository precedence', () => {
+  it('matches repo root and subdirectories while rejecting sibling prefix collisions', () => {
+    const roots = ['/workspace/app']
+    expect(findMatchingRepoRoot('/workspace/app', roots)).toBe('/workspace/app')
+    expect(findMatchingRepoRoot('/workspace/app/src/components', roots)).toBe('/workspace/app')
+    expect(findMatchingRepoRoot('/workspace/app/', roots)).toBe('/workspace/app')
+    expect(findMatchingRepoRoot('/workspace/app-other', roots)).toBeNull()
+    expect(findMatchingRepoRoot('/workspace/app-other/src', roots)).toBeNull()
+    expect(findMatchingRepoRoot('/etc/hosts', roots)).toBeNull()
+    expect(findMatchingRepoRoot('src/app', roots)).toBeNull()
+  })
+
+  it('prefers the longest matching root for nested repositories regardless of order', () => {
+    const roots = rememberRepoRoot(
+      rememberRepoRoot(['/'], '/workspace/monorepo'),
+      '/workspace/monorepo/packages/web',
+    )
+    expect(roots).toEqual(['/workspace/monorepo/packages/web', '/workspace/monorepo', '/'])
+    expect(findMatchingRepoRoot('/workspace/monorepo/packages/web/src', roots)).toBe(
+      '/workspace/monorepo/packages/web',
+    )
+    expect(findMatchingRepoRoot('/workspace/monorepo/packages/api', roots)).toBe(
+      '/workspace/monorepo',
+    )
+    expect(findMatchingRepoRoot('/var/log', roots)).toBe('/')
+
+    // Re-adding an existing normalized root returns the exact same reference.
+    expect(rememberRepoRoot(roots, '/workspace/monorepo/')).toBe(roots)
+    expect(forgetRepoRoot(roots, '/nonexistent')).toBe(roots)
+    expect(forgetRepoRoot(roots, '/workspace/monorepo/packages/web/')).toEqual([
+      '/workspace/monorepo',
+      '/',
+    ])
+  })
+})
+
+describe('subtree search filtering and highlight splitting', () => {
+  it('filters names case-insensitively and ignores whitespace-only queries', () => {
+    expect(matchesFileSearch('AppPanel.tsx', '')).toBe(true)
+    expect(matchesFileSearch('AppPanel.tsx', '   ')).toBe(true)
+    expect(matchesFileSearch('AppPanel.tsx', 'panel')).toBe(true)
+    expect(matchesFileSearch('AppPanel.tsx', 'PANEL')).toBe(true)
+    expect(matchesFileSearch('AppPanel.tsx', 'editor')).toBe(false)
+  })
+
+  it('splits matched fragments while preserving original casing', () => {
+    expect(splitSearchHighlight('AppPanel.tsx', '')).toEqual([
+      { text: 'AppPanel.tsx', match: false },
+    ])
+    expect(splitSearchHighlight('AppPanel.tsx', 'xyz')).toEqual([
+      { text: 'AppPanel.tsx', match: false },
+    ])
+    expect(splitSearchHighlight('AppPanel.tsx', 'p')).toEqual([
+      { text: 'A', match: false },
+      { text: 'p', match: true },
+      { text: 'p', match: true },
+      { text: 'P', match: true },
+      { text: 'anel.tsx', match: false },
+    ])
+    expect(splitSearchHighlight('file-panel.tsx', 'PANEL')).toEqual([
+      { text: 'file-', match: false },
+      { text: 'panel', match: true },
+      { text: '.tsx', match: false },
+    ])
+  })
+
+  it('keeps expanded non-symlink subdirectories visible when searching deeper levels', () => {
+    const expanded = new Set([
+      '/workspace/src',
+      '/workspace/src/features',
+      '/workspace/src/features/editor',
+      '/workspace/src/linked-dir',
+    ])
+    const entries: FileEntry[] = [
+      makeEntry({ name: 'features', path: '/workspace/src/features', directory: true }),
+      makeEntry({ name: 'collapsed', path: '/workspace/src/collapsed', directory: true }),
+      makeEntry({
+        name: 'linked-dir',
+        path: '/workspace/src/linked-dir',
+        directory: true,
+        symlink: true,
+      }),
+      makeEntry({ name: '.hidden-dir', path: '/workspace/src/.hidden-dir', directory: true }),
+      makeEntry({ name: 'editor-panel.tsx', path: '/workspace/src/editor-panel.tsx' }),
+      makeEntry({ name: 'other.ts', path: '/workspace/src/other.ts' }),
+    ]
+
+    expect(filterTreeEntriesForSearch(entries, true, 'panel', expanded).map((e) => e.name)).toEqual(
+      ['features', 'editor-panel.tsx'],
+    )
+    expect(
+      filterTreeEntriesForSearch(entries, false, '', new Set()).map((e) => e.name),
+    ).toEqual(['features', 'collapsed', 'linked-dir', 'editor-panel.tsx', 'other.ts'])
+    // Hidden expanded dirs stay hidden when hidden=false.
+    const hiddenExpanded = new Set(['/workspace/src/.hidden-dir'])
+    expect(
+      filterTreeEntriesForSearch(entries, false, 'panel', hiddenExpanded).map((e) => e.name),
+    ).toEqual(['editor-panel.tsx'])
+  })
+})
+
+describe('planGitStatusCacheUpdate', () => {
+  const outerStatus: GitStatusResponse = {
+    isRepo: true,
+    repoRoot: '/workspace/monorepo',
+    branch: 'main',
+    detached: false,
+    ahead: 0,
+    behind: 0,
+    changedCount: 1,
+    entries: { 'README.md': 'modified' },
+    directories: {},
+  }
+  const nestedStatus: GitStatusResponse = {
+    isRepo: true,
+    repoRoot: '/workspace/monorepo/packages/subrepo',
+    branch: 'feat/sub',
+    detached: false,
+    ahead: 1,
+    behind: 0,
+    changedCount: 1,
+    entries: { 'index.ts': 'modified' },
+    directories: {},
+  }
+
+  it('prevents nested repository results from overwriting the outer repoRoot cache entry', () => {
+    const withOuter = planGitStatusCacheUpdate(
+      nestedStatus,
+      '/workspace/monorepo',
+      '/workspace/monorepo',
+      outerStatus,
+    )
+    expect(withOuter.nestedRootToWrite).toBe('/workspace/monorepo/packages/subrepo')
+    expect(withOuter.valueForActiveKey).toBe(outerStatus)
+    expect(withOuter.outerAction).toBe('invalidate')
+
+    const withoutOuter = planGitStatusCacheUpdate(
+      nestedStatus,
+      '/workspace/monorepo',
+      '/workspace/monorepo',
+      undefined,
+    )
+    expect(withoutOuter.nestedRootToWrite).toBe('/workspace/monorepo/packages/subrepo')
+    expect(withoutOuter.valueForActiveKey.isRepo).toBe(false)
+    expect(withoutOuter.valueForActiveKey.repoRoot).toBe('')
+    expect(withoutOuter.outerAction).toBe('remove')
+  })
+
+  it('writes normal repo discoveries without touching unrelated outer keys', () => {
+    const initial = planGitStatusCacheUpdate(
+      outerStatus,
+      '/workspace/monorepo/src',
+      null,
+      undefined,
+    )
+    expect(initial.nestedRootToWrite).toBe('/workspace/monorepo')
+    expect(initial.valueForActiveKey).toBe(outerStatus)
+    expect(initial.outerAction).toBe('none')
+
+    const sameRoot = planGitStatusCacheUpdate(
+      outerStatus,
+      '/workspace/monorepo',
+      '/workspace/monorepo',
+      outerStatus,
+    )
+    expect(sameRoot.nestedRootToWrite).toBeNull()
+    expect(sameRoot.valueForActiveKey).toBe(outerStatus)
+    expect(sameRoot.outerAction).toBe('none')
   })
 })

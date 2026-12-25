@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { useMemo, type MouseEvent as ReactMouseEvent } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import {
   ChevronDown,
@@ -27,6 +27,73 @@ import { filterEntriesByGitChanges, resolveEntryGitDecoration } from './git-stat
 
 export type SortKey = 'name' | 'size' | 'modified'
 
+export interface HighlightSegment {
+  text: string
+  match: boolean
+}
+
+export function filterTreeEntriesForSearch(
+  entries: readonly FileEntry[],
+  hidden: boolean,
+  search: string,
+  expanded: ReadonlySet<string>,
+): FileEntry[] {
+  const trimmedSearch = search.trim()
+  return entries.filter((entry) => {
+    if (!hidden && entry.name.startsWith('.')) return false
+    if (!trimmedSearch) return true
+    if (entry.directory && !entry.symlink && expanded.has(entry.path)) return true
+    return matchesFileSearch(entry.name, trimmedSearch)
+  })
+}
+
+export function matchesFileSearch(name: string, search: string): boolean {
+  const needle = search.trim().toLocaleLowerCase()
+  if (!needle) return true
+  return name.toLocaleLowerCase().includes(needle)
+}
+
+export function splitSearchHighlight(name: string, search: string): HighlightSegment[] {
+  const needle = search.trim().toLocaleLowerCase()
+  if (!needle) return [{ text: name, match: false }]
+  const lowerName = name.toLocaleLowerCase()
+  if (!lowerName.includes(needle)) return [{ text: name, match: false }]
+  if (lowerName.length !== name.length) return [{ text: name, match: true }]
+  const segments: HighlightSegment[] = []
+  let cursor = 0
+  while (cursor < name.length) {
+    const index = lowerName.indexOf(needle, cursor)
+    if (index === -1) {
+      segments.push({ text: name.slice(cursor), match: false })
+      break
+    }
+    if (index > cursor) {
+      segments.push({ text: name.slice(cursor, index), match: false })
+    }
+    segments.push({ text: name.slice(index, index + needle.length), match: true })
+    cursor = index + needle.length
+  }
+  return segments
+}
+
+function HighlightedName({ name, search }: { name: string; search: string }) {
+  const segments = splitSearchHighlight(name, search)
+  if (segments.length === 1 && !segments[0].match) return <>{name}</>
+  return (
+    <>
+      {segments.map((segment, index) =>
+        segment.match ? (
+          <mark className="file-search-hit" key={index}>
+            {segment.text}
+          </mark>
+        ) : (
+          segment.text
+        ),
+      )}
+    </>
+  )
+}
+
 export function sortEntries(entries: FileEntry[], key: SortKey, ascending: boolean) {
   const direction = ascending ? 1 : -1
   return [...entries].sort((first, second) => {
@@ -44,9 +111,11 @@ export function sortEntries(entries: FileEntry[], key: SortKey, ascending: boole
 export interface FileTreeHandlers {
   terminalID: string
   hidden: boolean
+  search: string
   sortKey: SortKey
   ascending: boolean
   expanded: ReadonlySet<string>
+  contextMenuPath?: string | null
   gitStatus?: GitStatusResponse
   onlyChanged?: boolean
   onToggleDir: (path: string) => void
@@ -58,6 +127,7 @@ export interface FileTreeHandlers {
   onChmod: (entry: FileEntry) => void
   onRename: (entry: FileEntry) => void
   onDelete: (entry: FileEntry) => void
+  onContextMenu?: (entry: FileEntry, event: ReactMouseEvent<HTMLDivElement>) => void
 }
 
 function FileTreeRows({
@@ -71,7 +141,9 @@ function FileTreeRows({
 }) {
   const {
     terminalID,
+    search,
     expanded,
+    contextMenuPath,
     onToggleDir,
     onSetRoot,
     onEdit,
@@ -81,6 +153,7 @@ function FileTreeRows({
     onChmod,
     onRename,
     onDelete,
+    onContextMenu,
   } = handlers
 
   return (
@@ -102,11 +175,12 @@ function FileTreeRows({
         const gitClass = decoration
           ? `git-status-${decoration.status}${decoration.isDirectoryBubble ? ' git-dir-bubble' : ''}`
           : ''
+        const menuOpenClass = entry.accessible && contextMenuPath === entry.path ? ' context-menu-open' : ''
 
         return (
           <div className="file-tree-node" key={entry.path || `unsupported-${level}-${index}`}>
             <div
-              className={`file-row file-tree-row ${!entry.accessible ? 'unsupported' : ''} ${gitClass}`}
+              className={`file-row file-tree-row ${!entry.accessible ? 'unsupported' : ''} ${gitClass}${menuOpenClass}`}
               style={{ paddingLeft: `${8 + level * 14}px` }}
               draggable={entry.accessible}
               onDragStart={(event) => {
@@ -117,6 +191,12 @@ function FileTreeRows({
                 event.dataTransfer.setData(REMOTE_PATH_MIME, entry.path)
                 event.dataTransfer.setData('text/plain', entry.path)
                 event.dataTransfer.effectAllowed = 'copy'
+              }}
+              onContextMenu={(event) => {
+                if (!entry.accessible || !onContextMenu) return
+                event.preventDefault()
+                event.stopPropagation()
+                onContextMenu(entry, event)
               }}
             >
               <button
@@ -158,7 +238,9 @@ function FileTreeRows({
                   <FileText size={14} className="tree-icon" />
                 )}
                 <span className="file-tree-label">
-                  <strong>{entry.name}</strong>
+                  <strong>
+                    <HighlightedName name={entry.name} search={entry.accessible ? search : ''} />
+                  </strong>
                   {entry.symlink && <small>符号链接</small>}
                 </span>
               </button>
@@ -325,8 +407,12 @@ function LazyFileTreeBranch({
   })
 
   const entries = useMemo(() => {
-    const visible =
-      listing.data?.entries.filter((entry) => handlers.hidden || !entry.name.startsWith('.')) ?? []
+    const visible = filterTreeEntriesForSearch(
+      listing.data?.entries ?? [],
+      handlers.hidden,
+      handlers.search,
+      handlers.expanded,
+    )
     const gitFiltered = filterEntriesByGitChanges(
       visible,
       handlers.gitStatus,
@@ -336,6 +422,8 @@ function LazyFileTreeBranch({
   }, [
     listing.data,
     handlers.hidden,
+    handlers.search,
+    handlers.expanded,
     handlers.gitStatus,
     handlers.onlyChanged,
     handlers.sortKey,
@@ -360,7 +448,11 @@ function LazyFileTreeBranch({
   if (entries.length === 0) {
     return (
       <div className="file-tree-status" style={{ paddingLeft: `${24 + level * 14}px` }}>
-        {handlers.onlyChanged ? '无变更文件' : '空目录'}
+        {handlers.onlyChanged
+          ? '无变更文件'
+          : handlers.search.trim()
+            ? '无匹配文件'
+            : '空目录'}
       </div>
     )
   }

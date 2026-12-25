@@ -237,6 +237,112 @@ export function filterEntriesByGitChanges<T extends Pick<FileEntry, 'path' | 'di
   })
 }
 
+/**
+ * Matches directory against cached repository roots, preferring the longest
+ * matching root so nested Git repositories take precedence over outer ones.
+ */
+export function findMatchingRepoRoot(
+  directory: string,
+  knownRoots: readonly string[],
+): string | null {
+  const normalizedDir = normalizeGitPath(directory)
+  if (!normalizedDir.startsWith('/')) return null
+  let best: string | null = null
+  for (const rawRoot of knownRoots) {
+    const root = normalizeGitPath(rawRoot)
+    if (!root.startsWith('/')) continue
+    const matches =
+      normalizedDir === root ||
+      (root === '/' ? normalizedDir.startsWith('/') : normalizedDir.startsWith(`${root}/`))
+    if (matches && (!best || root.length > best.length)) {
+      best = root
+    }
+  }
+  return best
+}
+
+/**
+ * Adds a normalized repository root to the cached list, sorted longest-first
+ * for nested-repo precedence. Returns the input array unchanged if already present.
+ */
+export function rememberRepoRoot(knownRoots: readonly string[], repoRoot: string): readonly string[] {
+  const normalizedRoot = normalizeGitPath(repoRoot)
+  if (!normalizedRoot.startsWith('/')) return knownRoots
+  if (knownRoots.includes(normalizedRoot)) return knownRoots
+  const next = new Set<string>()
+  for (const item of knownRoots) {
+    const normalized = normalizeGitPath(item)
+    if (normalized.startsWith('/')) next.add(normalized)
+  }
+  next.add(normalizedRoot)
+  return Array.from(next).sort((first, second) => second.length - first.length || first.localeCompare(second))
+}
+
+/**
+ * Removes a repository root from the cached list when a directory is no longer
+ * inside a Git repository. Returns the input array unchanged if absent.
+ */
+export function forgetRepoRoot(knownRoots: readonly string[], repoRoot: string): readonly string[] {
+  const normalizedRoot = normalizeGitPath(repoRoot)
+  if (!knownRoots.includes(normalizedRoot)) return knownRoots
+  return knownRoots.filter((item) => normalizeGitPath(item) !== normalizedRoot)
+}
+
+export interface GitStatusCacheUpdate {
+  nestedRootToWrite: string | null
+  valueForActiveKey: GitStatusResponse
+  outerAction: 'none' | 'invalidate' | 'remove'
+}
+
+const EMPTY_NON_REPO_STATUS: GitStatusResponse = {
+  isRepo: false,
+  repoRoot: '',
+  branch: '',
+  detached: false,
+  ahead: 0,
+  behind: 0,
+  changedCount: 0,
+  entries: {},
+  directories: {},
+}
+
+/**
+ * Decides how to store a fetched git-status response without allowing a nested
+ * repository probe to overwrite and pollute an outer repoRoot cache entry.
+ */
+export function planGitStatusCacheUpdate(
+  result: GitStatusResponse,
+  activeCacheKey: string,
+  matchedRepoRoot: string | null,
+  previousOuterData?: GitStatusResponse,
+): GitStatusCacheUpdate {
+  if (!result.isRepo || !result.repoRoot) {
+    return {
+      nestedRootToWrite: null,
+      valueForActiveKey: result,
+      outerAction: 'none',
+    }
+  }
+  const normalizedRoot = normalizeGitPath(result.repoRoot)
+  const nestedInsideOuter = Boolean(matchedRepoRoot && normalizedRoot !== matchedRepoRoot)
+  if (nestedInsideOuter) {
+    const hasValidOuterData = Boolean(
+      previousOuterData?.isRepo &&
+        normalizeGitPath(previousOuterData.repoRoot) === matchedRepoRoot,
+    )
+    return {
+      nestedRootToWrite: normalizedRoot,
+      valueForActiveKey: hasValidOuterData ? previousOuterData! : EMPTY_NON_REPO_STATUS,
+      outerAction: hasValidOuterData ? 'invalidate' : 'remove',
+    }
+  }
+  return {
+    nestedRootToWrite: normalizedRoot && normalizedRoot !== activeCacheKey ? normalizedRoot : null,
+    valueForActiveKey: result,
+    outerAction: 'none',
+  }
+}
+
 export function formatGitBranchLabel(gitStatus: Pick<GitStatusResponse, 'branch' | 'detached'>): string {
   if (gitStatus.detached) return 'HEAD (游离)'
   return gitStatus.branch || 'HEAD'

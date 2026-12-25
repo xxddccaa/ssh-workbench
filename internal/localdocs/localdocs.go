@@ -133,7 +133,7 @@ func (service *Service) Save(identifier string, edited textdoc.Document) (textdo
 	if edited.Version != current.Version {
 		return textdoc.Document{}, textdoc.Conflict()
 	}
-	content, err := textdoc.Encode(current, edited.Content)
+	content, err := textdoc.EncodeWithLineEnding(current, edited.Content, edited.LineEnding)
 	if err != nil {
 		return textdoc.Document{}, err
 	}
