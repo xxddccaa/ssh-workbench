@@ -36,6 +36,14 @@ export interface ExitState {
 
 const MAX_WRITE_BATCH = 128 * 1024
 const ACK_COALESCE_THRESHOLD = 32 * 1024
+const REJECTED_CLOSE_CODES = new Set([1002, 1008, 4001])
+const REJECTED_CLOSE_REASON =
+  /\b(?:session|terminal)\s+(?:not\s+found|missing|unknown|gone)\b|\bprotocol\s+(?:error|rejected|mismatch|violation)\b/i
+
+function isRejectedClose(event: Pick<CloseEvent, 'code' | 'reason'>): boolean {
+  if (REJECTED_CLOSE_CODES.has(event.code)) return true
+  return typeof event.reason === 'string' && REJECTED_CLOSE_REASON.test(event.reason)
+}
 
 const darkTheme = {
   background: '#101419',
@@ -118,6 +126,7 @@ export class TerminalController {
   private resumeOnConnect: boolean
   private awaitingSnapshot = false
   private helloReceived = false
+  private everConnected = false
   private helloRows = 0
   private helloCols = 0
   private suppressResizeSend = false
@@ -130,6 +139,7 @@ export class TerminalController {
   private lastDisconnectAt = 0
   private remoteEnded = false
   private autoReattachBlocked = false
+  private protocolRejected = false
   private metaCSendsInterrupt: boolean
 
   constructor(
@@ -324,9 +334,7 @@ export class TerminalController {
       this.scheduleFlush(this.generation)
     } else if (
       document.visibilityState === 'visible' &&
-      this.status === 'disconnected' &&
-      !this.remoteEnded &&
-      !this.autoReattachBlocked &&
+      this.canAutoReattach() &&
       Date.now() - this.lastDisconnectAt >= 3000
     ) {
       this.reattach(false)
@@ -334,10 +342,19 @@ export class TerminalController {
   }
 
   private onOnline = () => {
-    if (this.disposed) return
-    if (this.status === 'disconnected' && !this.remoteEnded && !this.autoReattachBlocked) {
+    if (this.canAutoReattach()) {
       this.reattach(false)
     }
+  }
+
+  private canAutoReattach() {
+    return (
+      !this.disposed &&
+      this.status === 'disconnected' &&
+      !this.remoteEnded &&
+      !this.protocolRejected &&
+      !this.autoReattachBlocked
+    )
   }
 
   isRemoteEnded = () => this.remoteEnded
@@ -354,7 +371,11 @@ export class TerminalController {
       this.status === 'connected'
     )
       return
-    if (manual) this.autoReattachBlocked = false
+    if (!manual && !this.canAutoReattach()) return
+    if (manual) {
+      this.autoReattachBlocked = false
+      this.protocolRejected = false
+    }
     clearTimeout(this.retryTimer)
     this.retryTimer = 0
     this.retryCount = 0
@@ -950,7 +971,9 @@ export class TerminalController {
             if (!('version' in message) || message.version !== 1)
               throw new Error('终端协议版本不兼容。')
             this.helloReceived = true
+            this.everConnected = true
             this.autoReattachBlocked = false
+            this.protocolRejected = false
             if (!this.awaitingSnapshot) {
               this.resumeOnConnect = false
             }
@@ -1032,19 +1055,20 @@ export class TerminalController {
       if (this.remoteEnded) {
         return
       }
-      if ([1000, 1002, 1008, 4001].includes(event.code) || this.status === 'exited') {
-        const nextStatus =
-          this.status === 'exited' || event.code === 1000 ? 'exited' : 'disconnected'
-        if (nextStatus === 'disconnected') {
-          this.lastDisconnectAt = Date.now()
-          if (!this.helloReceived) this.autoReattachBlocked = true
-        }
-        this.setStatus(nextStatus)
+      if (this.status === 'exited' || event.code === 1000) {
+        this.setStatus('exited')
+        return
+      }
+      if (isRejectedClose(event)) {
+        this.lastDisconnectAt = Date.now()
+        this.protocolRejected = true
+        if (!this.everConnected) this.autoReattachBlocked = true
+        this.setStatus('disconnected')
         return
       }
       if (this.retryCount >= 7) {
         this.lastDisconnectAt = Date.now()
-        if (!this.helloReceived) this.autoReattachBlocked = true
+        if (!this.everConnected) this.autoReattachBlocked = true
         this.setStatus('disconnected')
         return
       }
