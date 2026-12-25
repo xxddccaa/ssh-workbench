@@ -578,6 +578,127 @@ describe('executeDownload & createDownloadManager', () => {
     expect(writable.close).not.toHaveBeenCalled()
   })
 
+  it('cancels the response reader and aborts writable when writable.write throws a non-abort error', async () => {
+    const events: string[] = []
+    let readCount = 0
+    const readerCancel = vi.fn(async () => {
+      events.push('reader.cancel')
+    })
+    const releaseLock = vi.fn(() => {
+      events.push('reader.releaseLock')
+    })
+    const reader = {
+      read: vi.fn(async () => {
+        readCount += 1
+        if (readCount === 1) {
+          return { done: false, value: new Uint8Array([1, 2, 3, 4]) }
+        }
+        return { done: true, value: undefined }
+      }),
+      cancel: readerCancel,
+      releaseLock,
+    }
+    const writable = {
+      write: vi.fn(async () => {
+        events.push('writable.write')
+        throw new Error('No space left on device')
+      }),
+      close: vi.fn(async () => {
+        events.push('writable.close')
+      }),
+      abort: vi.fn(async () => {
+        events.push('writable.abort')
+      }),
+    }
+    const createObjectURL = vi.fn(() => 'blob:should-not-exist')
+    const saveDirectURL = vi.fn()
+
+    const result = await executeDownload(
+      {
+        url: '/api/v1/terminals/t1/download?path=%2Ftmp%2Fbig.bin',
+        fallbackName: 'big.bin',
+        signal: new AbortController().signal,
+      },
+      {
+        streamThresholdBytes: 2,
+        fetchImpl: vi.fn(
+          async () =>
+            ({
+              ok: true,
+              status: 200,
+              headers: new Headers({ 'Content-Length': '8' }),
+              body: { getReader: () => reader },
+            }) as unknown as Response,
+        ),
+        showSaveFilePicker: vi.fn(async () => ({
+          createWritable: vi.fn(async () => writable),
+        })),
+        createObjectURL,
+        saveDirectURL,
+      },
+    )
+
+    expect(result.status).toBe('error')
+    expect(result.error).toBe('No space left on device')
+    expect(readerCancel).toHaveBeenCalledTimes(1)
+    expect(writable.abort).toHaveBeenCalledTimes(1)
+    expect(writable.close).not.toHaveBeenCalled()
+    expect(releaseLock).toHaveBeenCalledTimes(1)
+    expect(events).toEqual([
+      'writable.write',
+      'reader.cancel',
+      'writable.abort',
+      'reader.releaseLock',
+    ])
+    expect(createObjectURL).not.toHaveBeenCalled()
+    expect(saveDirectURL).not.toHaveBeenCalled()
+  })
+
+  it('keeps expectedSize consistent across Blob branch progress and result when Content-Length is omitted', async () => {
+    const chunkA = new Uint8Array([1, 2, 3, 4])
+    const chunkB = new Uint8Array([5, 6, 7, 8, 9, 10])
+    const progressUpdates: Array<{ loadedBytes: number; totalBytes: number | null; percent: number | null }> = []
+    const scheduler = createRevokeScheduler()
+
+    const result = await executeDownload(
+      {
+        url: '/api/v1/terminals/t1/download?path=%2Ftmp%2Fsmall.bin',
+        fallbackName: 'small.bin',
+        expectedSize: 10,
+        signal: new AbortController().signal,
+        onProgress: (update) => {
+          progressUpdates.push(update)
+        },
+      },
+      {
+        streamThresholdBytes: 100,
+        throttleMs: 0,
+        fetchImpl: vi.fn(
+          async () =>
+            new Response(streamFromChunks([chunkA, chunkB]), {
+              status: 200,
+              headers: { 'Content-Type': 'application/octet-stream' },
+            }),
+        ),
+        createObjectURL: () => 'blob:small-1',
+        revokeObjectURL: () => undefined,
+        saveObjectURL: () => undefined,
+        scheduleRevoke: scheduler.scheduleRevoke,
+      },
+    )
+
+    expect(result).toEqual({
+      status: 'done',
+      name: 'small.bin',
+      loadedBytes: 10,
+      totalBytes: 10,
+      percent: 100,
+    })
+    expect(progressUpdates.map((item) => item.totalBytes)).toEqual([10, 10, 10, 10])
+    expect(progressUpdates.map((item) => item.loadedBytes)).toEqual([0, 4, 10, 10])
+    expect(progressUpdates.map((item) => item.percent)).toEqual([0, 40, 100, 100])
+  })
+
   it('intercepts non-2xx JSON and non-JSON errors without calling createObjectURL or save trigger', async () => {
     const createObjectURL = vi.fn(() => 'blob:should-not-happen')
     const revokeObjectURL = vi.fn()

@@ -509,7 +509,10 @@ export async function executeDownload(
         await writable.close()
         finished = true
       } catch (error) {
-        if (!finished) await discardWritable(writable)
+        if (!finished) {
+          await reader.cancel().catch(() => undefined)
+          await discardWritable(writable)
+        }
         if (isAbortError(error, signal)) {
           return {
             status: 'cancelled',
@@ -568,8 +571,8 @@ export async function executeDownload(
               status: 'cancelled',
               name: filename,
               loadedBytes,
-              totalBytes,
-              percent: computeDownloadPercent(loadedBytes, totalBytes),
+              totalBytes: effectiveTotalBytes,
+              percent: computeDownloadPercent(loadedBytes, effectiveTotalBytes),
             }
           }
           const { done, value } = await reader.read()
@@ -577,11 +580,11 @@ export async function executeDownload(
           if (value && value.byteLength > 0) {
             chunks.push(new Uint8Array(value))
             loadedBytes += value.byteLength
-            const percent = computeDownloadPercent(loadedBytes, totalBytes)
+            const percent = computeDownloadPercent(loadedBytes, effectiveTotalBytes)
             const currentTime = now()
             if (percent === 100 || lastPublish === 0 || currentTime - lastPublish >= throttleMs) {
               lastPublish = currentTime
-              onProgress?.({ name: filename, loadedBytes, totalBytes, percent })
+              onProgress?.({ name: filename, loadedBytes, totalBytes: effectiveTotalBytes, percent })
             }
           }
         }
@@ -601,8 +604,8 @@ export async function executeDownload(
           status: 'cancelled',
           name: filename,
           loadedBytes: 0,
-          totalBytes,
-          percent: computeDownloadPercent(0, totalBytes),
+          totalBytes: effectiveTotalBytes,
+          percent: computeDownloadPercent(0, effectiveTotalBytes),
         }
       }
       loadedBytes = blob.size
@@ -613,16 +616,16 @@ export async function executeDownload(
         status: 'cancelled',
         name: filename,
         loadedBytes,
-        totalBytes,
-        percent: computeDownloadPercent(loadedBytes, totalBytes),
+        totalBytes: effectiveTotalBytes,
+        percent: computeDownloadPercent(loadedBytes, effectiveTotalBytes),
       }
     }
     return {
       status: 'error',
       name: filename,
       loadedBytes,
-      totalBytes,
-      percent: computeDownloadPercent(loadedBytes, totalBytes),
+      totalBytes: effectiveTotalBytes,
+      percent: computeDownloadPercent(loadedBytes, effectiveTotalBytes),
       error: messageOf(error),
     }
   }
@@ -632,13 +635,13 @@ export async function executeDownload(
       status: 'cancelled',
       name: filename,
       loadedBytes,
-      totalBytes,
-      percent: computeDownloadPercent(loadedBytes, totalBytes),
+      totalBytes: effectiveTotalBytes,
+      percent: computeDownloadPercent(loadedBytes, effectiveTotalBytes),
     }
   }
 
-  const finalPercent = computeDownloadPercent(loadedBytes, totalBytes)
-  onProgress?.({ name: filename, loadedBytes, totalBytes, percent: finalPercent })
+  const finalPercent = computeDownloadPercent(loadedBytes, effectiveTotalBytes)
+  onProgress?.({ name: filename, loadedBytes, totalBytes: effectiveTotalBytes, percent: finalPercent })
 
   let objectURL: string | null = null
   let revoked = false
@@ -657,7 +660,7 @@ export async function executeDownload(
       status: 'error',
       name: filename,
       loadedBytes,
-      totalBytes,
+      totalBytes: effectiveTotalBytes,
       percent: finalPercent,
       error: messageOf(error),
     }
@@ -671,7 +674,7 @@ export async function executeDownload(
     status: 'done',
     name: filename,
     loadedBytes,
-    totalBytes,
+    totalBytes: effectiveTotalBytes,
     percent: finalPercent,
   }
 }
