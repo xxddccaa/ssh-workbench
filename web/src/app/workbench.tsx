@@ -85,6 +85,7 @@ import {
   HIBERNATION_CHECK_INTERVAL_MS,
   HIBERNATION_IDLE_MS,
   HOT_TERMINAL_LIMIT,
+  selectHotRestoreKeys,
   tabTerminalInfo,
   wakeHibernatedTabs,
 } from '../features/terminal/controller/hibernation'
@@ -445,7 +446,7 @@ export function Workbench({
       if (found) usedSessionIDs.add(found.id)
       return found
     }
-    const restoredTabs: Tab[] = []
+    const pendingTabs: { key: string; host: HostProfile; match?: TerminalInfo }[] = []
     for (const savedTab of workspace.layout.tabs) {
       const host = known.get(savedTab.hostId)
       if (!host) continue
@@ -459,21 +460,44 @@ export function Workbench({
         match = takeByID(savedMappings[mappingIndex].terminalId)
       }
       if (!match) match = takeByHost(savedTab.hostId)
-      const session = match ? sessionForRef.current(match, host, key, true) : undefined
-      restoredTabs.push({ key, host, session, lastActiveAt: Date.now() })
+      pendingTabs.push({ key, host, match })
     }
     const nextSplit = workspace.layout.split
+    const initialSlots = resizeSlots(
+      [],
+      nextSplit,
+      pendingTabs.map((tab) => tab.key),
+      null,
+    )
+    const hotKeys = selectHotRestoreKeys(
+      pendingTabs.map((tab) => ({ key: tab.key, hasMatch: Boolean(tab.match) })),
+      new Set(initialSlots.filter((key): key is string => Boolean(key))),
+      HOT_TERMINAL_LIMIT,
+    )
+    const now = Date.now()
+    const restoredTabs: Tab[] = pendingTabs.map(({ key, host, match }) => {
+      if (!match) return { key, host, session: undefined, lastActiveAt: now }
+      if (hotKeys.has(key)) {
+        return {
+          key,
+          host,
+          session: sessionForRef.current(match, host, key, true),
+          lastActiveAt: now,
+        }
+      }
+      return {
+        key,
+        host,
+        session: undefined,
+        hibernatedInfo: match,
+        hibernated: true,
+        lastActiveAt: now,
+      }
+    })
     setTabs(restoredTabs)
     setSplit(nextSplit)
     setSizes(workspace.layout.sizes)
-    setSlots(
-      resizeSlots(
-        [],
-        nextSplit,
-        restoredTabs.map((tab) => tab.key),
-        null,
-      ),
-    )
+    setSlots(initialSlots)
     setFocusedSlot(0)
     setRestored(true)
   }, [
@@ -497,10 +521,10 @@ export function Workbench({
   const latestWorkspaceRef = useRef<Workspace | null>(null)
 
   const persistWorkspace = useCallback(
-    (workspace: Workspace, showError = false) => {
+    (workspace: Workspace, showError = false, options?: { keepalive?: boolean }) => {
       const seq = ++saveSeqRef.current
       void api
-        .saveWorkspace(workspace)
+        .saveWorkspace(workspace, options)
         .then((saved) => {
           if (seq === saveSeqRef.current) queries.setQueryData(['workspace'], saved)
         })
@@ -544,7 +568,8 @@ export function Workbench({
   useEffect(() => {
     if (!restored) return
     const flush = () => {
-      if (latestWorkspaceRef.current) persistWorkspace(latestWorkspaceRef.current)
+      if (latestWorkspaceRef.current)
+        persistWorkspace(latestWorkspaceRef.current, false, { keepalive: true })
     }
     window.addEventListener('pagehide', flush)
     return () => window.removeEventListener('pagehide', flush)
@@ -871,6 +896,28 @@ export function Workbench({
     persistWorkspace(ws, true)
   }
 
+  function clearSessionState(terminalID: string) {
+    delete cwdRef.current[terminalID]
+    delete cwdSyncedRef.current[terminalID]
+    setDirectories((current) => {
+      if (!(terminalID in current)) return current
+      const next = { ...current }
+      delete next[terminalID]
+      return next
+    })
+    setCwd((current) => {
+      if (!(terminalID in current)) return current
+      const next = { ...current }
+      delete next[terminalID]
+      return next
+    })
+    setFileReveal((current) => (current?.terminalID === terminalID ? null : current))
+    queries.removeQueries({ queryKey: ['files', terminalID] })
+    queries.removeQueries({ queryKey: ['git-status', terminalID] })
+    queries.removeQueries({ queryKey: ['sessionPorts', terminalID] })
+    queries.removeQueries({ queryKey: ['peek', terminalID] })
+  }
+
   function completeConnection(host: HostProfile, replaceKey: string | undefined, result: LaunchResult) {
     if (!result.terminal) return
     const key = replaceKey ?? crypto.randomUUID()
@@ -879,7 +926,10 @@ export function Workbench({
     if (previousTab) {
       previousTab.session?.controller.dispose()
       const previousInfo = tabTerminalInfo(previousTab)
-      if (previousInfo) void api.closeTerminal(previousInfo.id).catch(() => undefined)
+      if (previousInfo) {
+        void api.closeTerminal(previousInfo.id).catch(() => undefined)
+        if (previousInfo.id !== result.terminal.id) clearSessionState(previousInfo.id)
+      }
     }
     const now = Date.now()
     setTabs((current) =>
@@ -1036,6 +1086,7 @@ export function Workbench({
         notice(messageOf(problem))
       }
       tab.session?.controller.dispose()
+      clearSessionState(info.id)
       if (editor?.terminalID === info.id) clearEditor()
     }
     const order = tabs.map((candidate) => candidate.key)
@@ -1267,6 +1318,12 @@ export function Workbench({
             (candidate) => tabTerminalInfo(candidate)?.id === terminalId,
           )
           return current?.session?.controller.sendText(text) ?? false
+        },
+        subscribe: (listener: () => void) => {
+          const current = tabsRef.current.find(
+            (candidate) => tabTerminalInfo(candidate)?.id === terminalId,
+          )
+          return current?.session?.controller.subscribe(listener) ?? (() => undefined)
         },
       },
     ]

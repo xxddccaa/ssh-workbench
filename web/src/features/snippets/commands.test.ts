@@ -7,6 +7,7 @@ import {
   planBroadcast,
   runBroadcast,
   sendOnce,
+  subscribeSelectedTargets,
   tally,
   terminalInput,
   validateSnippet,
@@ -169,5 +170,71 @@ describe('broadcast execution', () => {
     const again = plan([one.value])
     expect(sendOnce(again, ledger, resolve)).toHaveLength(1)
     expect(one.sent).toHaveLength(2)
+  })
+})
+
+describe('broadcast readiness subscriptions', () => {
+  function subscribableTarget(id: string) {
+    const listeners = new Set<() => void>()
+    const value: Sendable = {
+      ...target(id).value,
+      subscribe: (listener) => {
+        listeners.add(listener)
+        return () => {
+          listeners.delete(listener)
+        }
+      },
+    }
+    return {
+      value,
+      listeners,
+      emit: () => {
+        for (const listener of listeners) listener()
+      },
+    }
+  }
+
+  it('subscribes only selected targets, re-subscribes cleanly on target updates, and unsubscribes on cleanup', () => {
+    const first = subscribableTarget('a')
+    const second = subscribableTarget('b')
+    const plain = target('c').value
+    let ticks = 0
+
+    const noopCleanup = subscribeSelectedTargets([first.value, second.value, plain], new Set(), () => {
+      ticks++
+    })
+    expect(first.listeners.size).toBe(0)
+    expect(second.listeners.size).toBe(0)
+    noopCleanup()
+
+    const cleanup = subscribeSelectedTargets(
+      [first.value, second.value, plain],
+      new Set(['a', 'c']),
+      () => {
+        ticks++
+      },
+    )
+    expect(first.listeners.size).toBe(1)
+    expect(second.listeners.size).toBe(0)
+
+    first.emit()
+    second.emit()
+    expect(ticks).toBe(1)
+
+    // Clean up old subscription (e.g., target deselected, targets list replaced after wake, or unmount).
+    cleanup()
+    expect(first.listeners.size).toBe(0)
+    first.emit()
+    expect(ticks).toBe(1)
+
+    // Re-subscribing after a woken controller attaches starts delivering readiness updates immediately.
+    const woken = subscribableTarget('a')
+    const wokenCleanup = subscribeSelectedTargets([woken.value], new Set(['a']), () => {
+      ticks++
+    })
+    woken.emit()
+    expect(ticks).toBe(2)
+    wokenCleanup()
+    expect(woken.listeners.size).toBe(0)
   })
 })

@@ -14,6 +14,7 @@ export interface CommandTarget {
   production: boolean
   ready: () => boolean // true when the terminal socket can accept input right now
   send: (text: string) => boolean // writes text to that terminal; returns false if not sent
+  subscribe?: (listener: () => void) => () => void // notifies when terminal readiness may change
 }
 
 type Mode = 'snippets' | 'broadcast'
