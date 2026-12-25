@@ -1,0 +1,197 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { AuthState } from '../shared/api/types'
+
+vi.stubGlobal('location', { hash: '', pathname: '/', search: '' })
+
+const { AUTH_POLL_INTERVAL_MS, startAuthPolling } = await import('./application')
+
+interface FakeDocument {
+  visibilityState: DocumentVisibilityState
+  addEventListener: ReturnType<typeof vi.fn<(type: string, listener: () => void) => void>>
+  removeEventListener: ReturnType<typeof vi.fn<(type: string, listener: () => void) => void>>
+  emitVisibilityChange: (state: DocumentVisibilityState) => void
+  listenerCount: () => number
+}
+
+function createFakeDocument(initial: DocumentVisibilityState = 'visible'): FakeDocument {
+  const listeners = new Set<() => void>()
+  const doc: FakeDocument = {
+    visibilityState: initial,
+    addEventListener: vi.fn((type: string, listener: () => void) => {
+      if (type === 'visibilitychange') listeners.add(listener)
+    }),
+    removeEventListener: vi.fn((type: string, listener: () => void) => {
+      if (type === 'visibilitychange') listeners.delete(listener)
+    }),
+    emitVisibilityChange(state: DocumentVisibilityState) {
+      doc.visibilityState = state
+      for (const listener of [...listeners]) listener()
+    },
+    listenerCount: () => listeners.size,
+  }
+  return doc
+}
+
+async function flushMicrotasks() {
+  await Promise.resolve()
+  await Promise.resolve()
+}
+
+function authState(overrides: Partial<AuthState> = {}): AuthState {
+  return {
+    authenticated: true,
+    authRequired: true,
+    remote: false,
+    version: '0.5.0',
+    ...overrides,
+  }
+}
+
+describe('startAuthPolling', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it.each([false, undefined])(
+    'does not register timer or visibility listener when authRequired is %s',
+    async (authRequired) => {
+      const doc = createFakeDocument('visible')
+      const setIntervalSpy = vi.fn(setInterval)
+      const clearIntervalSpy = vi.fn(clearInterval)
+      const fetchAuth = vi.fn(async () => authState({ authRequired }))
+      const onExpired = vi.fn()
+
+      const stop = startAuthPolling({
+        authRequired,
+        fetchAuth,
+        onExpired,
+        env: { doc, setInterval: setIntervalSpy, clearInterval: clearIntervalSpy },
+      })
+
+      expect(setIntervalSpy).not.toHaveBeenCalled()
+      expect(doc.addEventListener).not.toHaveBeenCalled()
+
+      await vi.advanceTimersByTimeAsync(AUTH_POLL_INTERVAL_MS * 3)
+      doc.emitVisibilityChange('hidden')
+      doc.emitVisibilityChange('visible')
+      await flushMicrotasks()
+
+      expect(fetchAuth).not.toHaveBeenCalled()
+      expect(onExpired).not.toHaveBeenCalled()
+
+      stop()
+      expect(clearIntervalSpy).not.toHaveBeenCalled()
+      expect(doc.removeEventListener).not.toHaveBeenCalled()
+    },
+  )
+
+  it('polls every 30s while visible and expires when unauthenticated', async () => {
+    const doc = createFakeDocument('visible')
+    const fetchAuth = vi
+      .fn<() => Promise<AuthState>>()
+      .mockResolvedValueOnce(authState({ authenticated: true, authRequired: true }))
+      .mockResolvedValueOnce(authState({ authenticated: false, authRequired: false }))
+      .mockResolvedValueOnce(authState({ authenticated: false, authRequired: true }))
+    const onExpired = vi.fn()
+
+    const stop = startAuthPolling({
+      authRequired: true,
+      fetchAuth,
+      onExpired,
+      env: { doc, setInterval, clearInterval },
+    })
+
+    await vi.advanceTimersByTimeAsync(AUTH_POLL_INTERVAL_MS)
+    await flushMicrotasks()
+    expect(fetchAuth).toHaveBeenCalledTimes(1)
+    expect(onExpired).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(AUTH_POLL_INTERVAL_MS)
+    await flushMicrotasks()
+    expect(fetchAuth).toHaveBeenCalledTimes(2)
+    expect(onExpired).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(AUTH_POLL_INTERVAL_MS)
+    await flushMicrotasks()
+    expect(fetchAuth).toHaveBeenCalledTimes(3)
+    expect(onExpired).toHaveBeenCalledTimes(1)
+
+    stop()
+  })
+
+  it('skips interval polling while hidden and rechecks immediately when returning to visible', async () => {
+    const doc = createFakeDocument('hidden')
+    const fetchAuth = vi.fn(async () => authState({ authenticated: true, authRequired: true }))
+    const onExpired = vi.fn()
+
+    const stop = startAuthPolling({
+      authRequired: true,
+      fetchAuth,
+      onExpired,
+      env: { doc, setInterval, clearInterval },
+    })
+
+    await vi.advanceTimersByTimeAsync(AUTH_POLL_INTERVAL_MS * 2)
+    await flushMicrotasks()
+    expect(fetchAuth).not.toHaveBeenCalled()
+
+    doc.emitVisibilityChange('hidden')
+    await flushMicrotasks()
+    expect(fetchAuth).not.toHaveBeenCalled()
+
+    doc.emitVisibilityChange('visible')
+    await flushMicrotasks()
+    expect(fetchAuth).toHaveBeenCalledTimes(1)
+
+    doc.emitVisibilityChange('hidden')
+    await vi.advanceTimersByTimeAsync(AUTH_POLL_INTERVAL_MS)
+    await flushMicrotasks()
+    expect(fetchAuth).toHaveBeenCalledTimes(1)
+
+    stop()
+  })
+
+  it('cleans up timer, visibility listener, and ignores in-flight results after stop', async () => {
+    const doc = createFakeDocument('visible')
+    const clearIntervalSpy = vi.fn(clearInterval)
+    let resolveAuth!: (state: AuthState) => void
+    const fetchAuth = vi.fn(
+      () =>
+        new Promise<AuthState>((resolve) => {
+          resolveAuth = resolve
+        }),
+    )
+    const onExpired = vi.fn()
+
+    const stop = startAuthPolling({
+      authRequired: true,
+      fetchAuth,
+      onExpired,
+      env: { doc, setInterval, clearInterval: clearIntervalSpy },
+    })
+
+    expect(doc.listenerCount()).toBe(1)
+
+    await vi.advanceTimersByTimeAsync(AUTH_POLL_INTERVAL_MS)
+    expect(fetchAuth).toHaveBeenCalledTimes(1)
+
+    stop()
+    expect(clearIntervalSpy).toHaveBeenCalledTimes(1)
+    expect(doc.removeEventListener).toHaveBeenCalledTimes(1)
+    expect(doc.listenerCount()).toBe(0)
+
+    resolveAuth(authState({ authenticated: false, authRequired: true }))
+    await flushMicrotasks()
+    expect(onExpired).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(AUTH_POLL_INTERVAL_MS * 2)
+    doc.emitVisibilityChange('hidden')
+    doc.emitVisibilityChange('visible')
+    await flushMicrotasks()
+    expect(fetchAuth).toHaveBeenCalledTimes(1)
+  })
+})
