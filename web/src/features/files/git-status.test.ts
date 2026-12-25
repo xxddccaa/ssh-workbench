@@ -149,6 +149,45 @@ describe('resolveEntryGitDecoration and badge/color mapping', () => {
     )
     expect(clean).toBeNull()
   })
+
+  it('trusts precomputed directories without scanning entries on clean directories', () => {
+    let enumeratedEntries = 0
+    const trackedEntries = new Proxy<Record<string, GitStatusResponse['entries'][string]>>(
+      { 'src/app.tsx': 'modified' },
+      {
+        ownKeys(target) {
+          enumeratedEntries++
+          return Reflect.ownKeys(target)
+        },
+      },
+    )
+    const statusWithPrecomputedDirs: GitStatusResponse = {
+      ...sampleGitStatus,
+      entries: trackedEntries,
+      directories: { src: 'modified' },
+    }
+
+    expect(
+      resolveEntryGitDecoration(
+        makeEntry({ name: 'docs', path: '/workspace/app/docs', directory: true }),
+        statusWithPrecomputedDirs,
+      ),
+    ).toBeNull()
+    expect(enumeratedEntries).toBe(0)
+
+    // Still falls back to scanning entries when precomputed directories is absent.
+    const statusWithoutDirs = {
+      ...sampleGitStatus,
+      entries: { 'pkg/sub/file.ts': 'modified' },
+      directories: undefined,
+    } as unknown as GitStatusResponse
+    expect(
+      resolveEntryGitDecoration(
+        makeEntry({ name: 'pkg', path: '/workspace/app/pkg', directory: true }),
+        statusWithoutDirs,
+      ),
+    ).toMatchObject({ status: 'modified', badge: '•', isDirectoryBubble: true })
+  })
 })
 
 describe('filterEntriesByGitChanges and branch label', () => {
@@ -165,6 +204,47 @@ describe('filterEntriesByGitChanges and branch label', () => {
     expect(filterEntriesByGitChanges(entries, sampleGitStatus, false)).toHaveLength(6)
     const filtered = filterEntriesByGitChanges(entries, sampleGitStatus, true)
     expect(filtered.map((item) => item.name)).toEqual(['src', 'app.tsx'])
+  })
+
+  it('keeps directly changed directories such as dirty or untracked submodules', () => {
+    const submoduleStatus: GitStatusResponse = {
+      isRepo: true,
+      repoRoot: '/workspace/app',
+      branch: 'main',
+      detached: false,
+      ahead: 0,
+      behind: 0,
+      changedCount: 2,
+      entries: {
+        'vendor/submod': 'modified',
+        'vendor/nested': 'untracked',
+        'vendor/ignored-dir': 'ignored',
+      },
+      directories: {
+        vendor: 'modified',
+      },
+    }
+
+    const parentEntries: FileEntry[] = [
+      makeEntry({ name: 'vendor', path: '/workspace/app/vendor', directory: true }),
+      makeEntry({ name: 'clean-dir', path: '/workspace/app/clean-dir', directory: true }),
+    ]
+    expect(
+      filterEntriesByGitChanges(parentEntries, submoduleStatus, true).map((item) => item.name),
+    ).toEqual(['vendor'])
+
+    const vendorChildren: FileEntry[] = [
+      makeEntry({ name: 'submod', path: '/workspace/app/vendor/submod', directory: true }),
+      makeEntry({ name: 'nested', path: '/workspace/app/vendor/nested', directory: true }),
+      makeEntry({ name: 'ignored-dir', path: '/workspace/app/vendor/ignored-dir', directory: true }),
+      makeEntry({ name: 'clean-sub', path: '/workspace/app/vendor/clean-sub', directory: true }),
+    ]
+    expect(
+      resolveEntryGitDecoration(vendorChildren[0], submoduleStatus),
+    ).toMatchObject({ status: 'modified', badge: 'M', isDirectoryBubble: false })
+    expect(
+      filterEntriesByGitChanges(vendorChildren, submoduleStatus, true).map((item) => item.name),
+    ).toEqual(['submod', 'nested'])
   })
 
   it('formats detached and normal branch labels', () => {

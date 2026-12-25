@@ -157,9 +157,11 @@ function directoryBubbleStatus(
   relPath: string,
   gitStatus: GitStatusResponse,
 ): GitFileStatus | undefined {
-  const direct = gitStatus.directories?.[relPath]
-  if (direct && direct !== 'ignored') return direct
-  // Fallback scan when a caller supplies entries without precomputed directories.
+  if (gitStatus.directories != null) {
+    const direct = gitStatus.directories[relPath]
+    return direct && direct !== 'ignored' ? direct : undefined
+  }
+  // Fallback scan only when a caller omits precomputed directories.
   const prefix = relPath ? `${relPath}/` : ''
   let best: GitFileStatus | undefined
   for (const [key, status] of Object.entries(gitStatus.entries)) {
@@ -231,9 +233,7 @@ export function filterEntriesByGitChanges<T extends Pick<FileEntry, 'path' | 'di
   if (!onlyChanged || !gitStatus?.isRepo) return entries
   return entries.filter((entry) => {
     const decoration = resolveEntryGitDecoration(entry, gitStatus)
-    if (!decoration || decoration.status === 'ignored') return false
-    if (entry.directory && !entry.symlink) return decoration.isDirectoryBubble
-    return true
+    return Boolean(decoration && decoration.status !== 'ignored')
   })
 }
 
