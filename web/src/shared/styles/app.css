@@ -843,6 +843,28 @@ svg {
   border-color: color-mix(in srgb, var(--accent), transparent 45%);
   background: var(--accent-dark);
 }
+.passthrough-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid #d4a65a88;
+  background: #3a2e19aa;
+  color: #f4d38a;
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+:root[data-theme='light'] .passthrough-chip {
+  border-color: #b7791f66;
+  background: #fef3c7;
+  color: #92400e;
+}
+.passthrough-chip:hover {
+  filter: brightness(1.08);
+}
 .tool-badge-btn {
   position: relative;
 }
@@ -2671,10 +2693,90 @@ svg {
   }
 }
 @media (max-width: 850px) {
+  .workbench {
+    min-width: 0;
+  }
+  .tab-bar {
+    min-height: 44px;
+    height: auto;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+  .tab-bar::-webkit-scrollbar {
+    display: none;
+  }
+  .tab-bar > .icon-button {
+    align-self: center;
+    min-width: 32px;
+    min-height: 32px;
+    width: 32px;
+    height: 32px;
+    margin: 4px 2px;
+  }
+  .topbar-tools {
+    gap: 2px;
+    padding: 0 6px 0 2px;
+    flex-shrink: 0;
+  }
+  .topbar-tools .icon-button,
+  .topbar-tools .split-switcher .icon-button {
+    min-width: 32px;
+    min-height: 32px;
+    width: 32px;
+    height: 32px;
+  }
+  .topbar-chip {
+    min-width: 32px;
+    min-height: 32px;
+    height: 32px;
+    padding: 0 8px;
+    margin: 0 2px;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .topbar-chip span {
+    display: none;
+  }
+  .passthrough-chip {
+    max-width: 132px;
+    min-height: 32px;
+    height: 32px;
+    padding: 0 8px;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+  .passthrough-chip span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .overview-tab {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+  .topbar-tools .split-switcher {
+    gap: 2px;
+    padding: 0 2px;
+    flex-shrink: 0;
+  }
+  .connecting-pill {
+    max-width: 160px;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+  .connecting-pill span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .sidebar-shell {
     position: absolute;
     left: 0;
-    top: 40px;
+    top: 44px;
     bottom: 0;
     z-index: 10;
     max-width: 85vw;
@@ -2683,11 +2785,31 @@ svg {
   .file-panel.dock-right {
     position: absolute;
     right: 0;
-    top: 40px;
+    top: 44px;
     bottom: 0;
     z-index: 8;
     width: 310px;
     box-shadow: -15px 0 40px #0002;
+  }
+  .modal {
+    width: min(490px, calc(100vw - 16px));
+    max-height: calc(100dvh - 24px);
+  }
+  .modal-wide {
+    width: min(680px, calc(100vw - 16px));
+  }
+  .modal-surface {
+    max-height: calc(100dvh - 24px);
+  }
+  .modal-header {
+    padding: 16px 16px 14px;
+    gap: 12px;
+  }
+  .modal-header h2 {
+    font-size: 16px;
+  }
+  .modal-body {
+    padding: 16px;
   }
   .welcome-features {
     gap: 15px;
