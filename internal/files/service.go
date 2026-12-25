@@ -673,8 +673,12 @@ func (service *Service) Upload(ctx context.Context, owner, terminalID, directory
 			return fault.New(409, "path_conflict", "上传路径中的 "+segment+" 不是普通目录，已停止。")
 		case errors.Is(statError, fs.ErrNotExist):
 			if err := remote.Mkdir(parent); err != nil {
-				if info, again := remote.Lstat(parent); again != nil || !info.IsDir() {
+				info, again := remote.Lstat(parent)
+				if again != nil {
 					return FileError(err)
+				}
+				if !info.IsDir() || info.Mode()&fs.ModeSymlink != 0 {
+					return fault.New(409, "path_conflict", "上传路径中的 "+segment+" 不是普通目录，已停止。")
 				}
 			}
 		case statError != nil:
@@ -690,15 +694,22 @@ func (service *Service) Upload(ctx context.Context, owner, terminalID, directory
 	} else if !errors.Is(statError, fs.ErrNotExist) {
 		return FileError(statError)
 	}
-	writer, err := remote.Create(filename)
+	// Stage into a unique hidden sibling file so a dropped transfer never
+	// leaves a partial target file that would block retries with 409.
+	partPath := path.Join(parent, ".sshwb-up-"+ident.New()+".part")
+	writer, err := remote.Create(partPath)
 	if err != nil {
 		return FileError(err)
 	}
+	closed := false
 	committed := false
 	defer func() {
-		writer.Close()
+		if !closed {
+			closed = true
+			_ = writer.Close()
+		}
 		if !committed {
-			remote.Remove(filename)
+			_ = remote.Remove(partPath)
 		}
 	}()
 	count, err := io.Copy(writer, io.LimitReader(content, UploadLimit+1))
@@ -708,7 +719,29 @@ func (service *Service) Upload(ctx context.Context, owner, terminalID, directory
 	if count > UploadLimit {
 		return fault.New(413, "upload_too_large", "单个文件不得超过 1 GiB。")
 	}
+	closed = true
 	if err := writer.Close(); err != nil {
+		return FileError(err)
+	}
+	// Re-check before renaming so a target file or symlink swapped in during
+	// transfer fails with 409 instead of relying solely on server Rename errors.
+	if !realDirectory(remote, parent) {
+		return fault.New(409, "path_conflict", "上传目标目录在检查后发生了变化，已停止。")
+	}
+	if _, statError := remote.Lstat(filename); statError == nil {
+		return fault.New(409, "file_exists", "同名文件已经存在，未覆盖。请重命名后上传。")
+	} else if !errors.Is(statError, fs.ErrNotExist) {
+		return FileError(statError)
+	}
+	if err := remote.Rename(partPath, filename); err != nil {
+		// OpenSSH SFTP v3 returns SSH_FX_FAILURE rather than ErrExist when the
+		// destination already exists, so inspect the target path before mapping.
+		if errors.Is(err, fs.ErrExist) {
+			return fault.New(409, "file_exists", "同名文件已经存在，未覆盖。请重命名后上传。")
+		}
+		if _, statError := remote.Lstat(filename); statError == nil {
+			return fault.New(409, "file_exists", "同名文件已经存在，未覆盖。请重命名后上传。")
+		}
 		return FileError(err)
 	}
 	committed = true
