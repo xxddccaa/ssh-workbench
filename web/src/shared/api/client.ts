@@ -10,6 +10,7 @@ import type {
   HostProfile,
   ImportPreview,
   ImportResult,
+  KnownKey,
   LocalDocument,
   Mutation,
   PathPeek,
@@ -137,6 +138,9 @@ export const api = {
     )
   },
   deleteHost: (hostID: string) => request<void>(`/hosts/${encoded(hostID)}`, { method: 'DELETE' }),
+  knownKeys: () => request<KnownKey[]>('/known-keys'),
+  deleteKnownKey: (address: string) =>
+    request<void>(`/known-keys?address=${encoded(address)}`, { method: 'DELETE' }),
   startAttempt: (input: AttemptRequest, signal?: AbortSignal) =>
     request<Attempt>('/attempts', { ...json('POST', input), signal }),
   waitAttempt: (attemptID: string, after: number, signal?: AbortSignal) =>

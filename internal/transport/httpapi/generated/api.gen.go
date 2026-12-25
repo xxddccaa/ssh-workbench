@@ -924,6 +924,14 @@ type ImportSource struct {
 // ImportSourceSource defines model for ImportSource.Source.
 type ImportSourceSource string
 
+// KnownKey defines model for KnownKey.
+type KnownKey struct {
+	Address     string    `json:"address"`
+	Algorithm   string    `json:"algorithm"`
+	Fingerprint string    `json:"fingerprint"`
+	TrustedAt   time.Time `json:"trustedAt"`
+}
+
 // LaunchResult defines model for LaunchResult.
 type LaunchResult struct {
 	Terminal *TerminalInfo `json:"terminal,omitempty"`
@@ -1320,6 +1328,12 @@ type ApplySSHConfigParams struct {
 // PreviewSSHConfigParams defines parameters for PreviewSSHConfig.
 type PreviewSSHConfigParams struct {
 	XCSRFToken CSRF `json:"X-CSRF-Token"`
+}
+
+// DeleteKnownKeyParams defines parameters for DeleteKnownKey.
+type DeleteKnownKeyParams struct {
+	Address    string `form:"address" json:"address"`
+	XCSRFToken CSRF   `json:"X-CSRF-Token"`
 }
 
 // SaveLocalDocumentParams defines parameters for SaveLocalDocument.

@@ -57,6 +57,31 @@ func (server *Server) deleteHost(response http.ResponseWriter, request *http.Req
 	response.WriteHeader(204)
 }
 
+func (server *Server) listKnownKeys(response http.ResponseWriter, request *http.Request) {
+	if server.Trust == nil {
+		writeError(response, fault.New(503, "trust_store_unavailable", "主机信任记录服务不可用。"))
+		return
+	}
+	keys, err := server.Trust.ListKnownKeys(request.Context())
+	if err != nil {
+		writeError(response, err)
+		return
+	}
+	writeJSON(response, 200, keys)
+}
+
+func (server *Server) deleteKnownKey(response http.ResponseWriter, request *http.Request) {
+	if server.Trust == nil {
+		writeError(response, fault.New(503, "trust_store_unavailable", "主机信任记录服务不可用。"))
+		return
+	}
+	if err := server.Trust.DeleteKnownKey(request.Context(), request.URL.Query().Get("address")); err != nil {
+		writeError(response, err)
+		return
+	}
+	response.WriteHeader(204)
+}
+
 func (server *Server) listTerminals(response http.ResponseWriter, request *http.Request) {
 	writeJSON(response, 200, server.Terminals.List(owner(request)))
 }

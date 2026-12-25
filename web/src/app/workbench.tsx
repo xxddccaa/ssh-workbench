@@ -163,6 +163,7 @@ type Connecting = {
   quickConnect?: QuickConnectTarget
   initialAttempt?: Attempt
   initialError?: string
+  initialErrorDetail?: Attempt['error']
   promptMode?: 'password' | 'passphrase'
 }
 
@@ -991,6 +992,7 @@ export function Workbench({
                 ? 'password'
                 : undefined,
           initialError: final.error?.message ?? '连接失败。',
+          initialErrorDetail: final.error?.code === 'host_key_changed' ? final.error : undefined,
         })
       }
     } catch (problem) {
@@ -2197,6 +2199,7 @@ export function Workbench({
           quickConnect={connecting.quickConnect}
           initialAttempt={connecting.initialAttempt}
           initialError={connecting.initialError}
+          initialErrorDetail={connecting.initialErrorDetail}
           promptMode={connecting.promptMode}
           purpose={{ kind: 'terminal', rows: 28, cols: 100 }}
           onClose={() => {

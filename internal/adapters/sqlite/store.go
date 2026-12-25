@@ -205,6 +205,40 @@ func (store *Store) AddKnownKey(ctx context.Context, key connections.KnownKey) e
 	return nil
 }
 
+func (store *Store) ListKnownKeys(ctx context.Context) ([]connections.KnownKey, error) {
+	rows, err := store.database.QueryContext(ctx, "SELECT address,algorithm,fingerprint,public_key,trusted_at FROM known_keys ORDER BY address")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	keys := make([]connections.KnownKey, 0)
+	for rows.Next() {
+		var key connections.KnownKey
+		var trustedAt string
+		if err := rows.Scan(&key.Address, &key.Algorithm, &key.Fingerprint, &key.PublicKey, &trustedAt); err != nil {
+			return nil, err
+		}
+		key.TrustedAt, err = time.Parse(time.RFC3339, trustedAt)
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	return keys, rows.Err()
+}
+
+func (store *Store) DeleteKnownKey(ctx context.Context, address string) error {
+	result, err := store.database.ExecContext(ctx, "DELETE FROM known_keys WHERE address=?", address)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count == 0 {
+		return fault.New(404, "known_key_not_found", "主机信任记录不存在。")
+	}
+	return err
+}
+
 func (store *Store) GetSetting(ctx context.Context, name string) (string, error) {
 	var value string
 	err := store.database.QueryRowContext(ctx, "SELECT value FROM settings WHERE name=?", name).Scan(&value)
