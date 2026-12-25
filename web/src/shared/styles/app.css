@@ -19,6 +19,14 @@
   --accent-text: #12291f;
   --danger: #ed9696;
   --danger-bg: #382329;
+  --git-modified: #e2c08d;
+  --git-added: #73c991;
+  --git-untracked: #73c991;
+  --git-deleted: #f17474;
+  --git-renamed: #4ec9b0;
+  --git-conflict: #ff6b6b;
+  --git-ignored: #8c98a8;
+  --git-ignored-opacity: 0.52;
   --shadow: 0 24px 90px #0008;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
@@ -42,6 +50,14 @@
   --accent-text: #fff;
   --danger: #b23748;
   --danger-bg: #fce9ed;
+  --git-modified: #9a6700;
+  --git-added: #1a7f37;
+  --git-untracked: #1a7f37;
+  --git-deleted: #cf222e;
+  --git-renamed: #0e7c7b;
+  --git-conflict: #d1242f;
+  --git-ignored: #6d7b8b;
+  --git-ignored-opacity: 0.52;
   --shadow: 0 24px 90px #16253725;
 }
 
@@ -1684,6 +1700,172 @@ svg {
 .file-row-actions .icon-button {
   width: 20px;
   height: 22px;
+}
+.git-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 2px;
+  min-width: 0;
+}
+.git-branch-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border-soft);
+  font-size: 10.5px;
+  color: var(--text);
+}
+.git-branch-icon {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+.git-branch-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: 'SFMono-Regular', Consolas, monospace;
+  font-weight: 500;
+}
+.git-sync-counts {
+  flex-shrink: 0;
+  font-family: 'SFMono-Regular', Consolas, monospace;
+  font-size: 10px;
+  color: var(--muted);
+}
+.git-changed-count {
+  flex-shrink: 0;
+  min-width: 16px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9.5px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--git-modified), transparent 82%);
+  color: var(--git-modified);
+}
+.git-filter-toggle {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 21px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 10px;
+  white-space: nowrap;
+}
+.git-filter-toggle:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.git-filter-toggle.active {
+  border-color: color-mix(in srgb, var(--accent), transparent 40%);
+  background: color-mix(in srgb, var(--accent), transparent 86%);
+  color: var(--accent);
+  font-weight: 550;
+}
+.file-tree-row.git-status-modified .file-tree-label strong {
+  color: var(--git-modified);
+}
+.file-tree-row.git-status-added .file-tree-label strong {
+  color: var(--git-added);
+}
+.file-tree-row.git-status-untracked .file-tree-label strong {
+  color: var(--git-untracked);
+}
+.file-tree-row.git-status-deleted .file-tree-label strong {
+  color: var(--git-deleted);
+}
+.file-tree-row.git-status-deleted:not(.git-dir-bubble) .file-tree-label strong {
+  text-decoration: line-through;
+}
+.file-tree-row.git-status-renamed .file-tree-label strong {
+  color: var(--git-renamed);
+}
+.file-tree-row.git-status-conflict .file-tree-label strong {
+  color: var(--git-conflict);
+  font-weight: 550;
+}
+.file-tree-row.git-status-ignored {
+  opacity: var(--git-ignored-opacity);
+}
+.file-tree-row.git-status-ignored:hover,
+.file-tree-row.git-status-ignored:focus-within {
+  opacity: 0.78;
+}
+.file-tree-row.git-dir-bubble.git-status-modified .folder-icon {
+  color: var(--git-modified);
+}
+.file-tree-row.git-dir-bubble.git-status-added .folder-icon,
+.file-tree-row.git-dir-bubble.git-status-untracked .folder-icon {
+  color: var(--git-untracked);
+}
+.file-tree-row.git-dir-bubble.git-status-deleted .folder-icon {
+  color: var(--git-deleted);
+}
+.file-tree-row.git-dir-bubble.git-status-renamed .folder-icon {
+  color: var(--git-renamed);
+}
+.file-tree-row.git-dir-bubble.git-status-conflict .folder-icon {
+  color: var(--git-conflict);
+}
+.git-badge,
+.git-dir-dot {
+  flex-shrink: 0;
+  margin-right: 4px;
+  font-family: 'SFMono-Regular', Consolas, monospace;
+  line-height: 1;
+  user-select: none;
+  transition: opacity 0.12s ease;
+}
+.git-badge {
+  min-width: 14px;
+  text-align: center;
+  font-size: 10.5px;
+  font-weight: 650;
+}
+.git-dir-dot {
+  min-width: 12px;
+  text-align: center;
+  font-size: 15px;
+  font-weight: 700;
+}
+.git-tone-modified {
+  color: var(--git-modified);
+}
+.git-tone-added {
+  color: var(--git-added);
+}
+.git-tone-untracked {
+  color: var(--git-untracked);
+}
+.git-tone-deleted {
+  color: var(--git-deleted);
+}
+.git-tone-renamed {
+  color: var(--git-renamed);
+}
+.git-tone-conflict {
+  color: var(--git-conflict);
+}
+.file-row:hover .git-badge,
+.file-row:focus-within .git-badge,
+.file-row:hover .git-dir-dot,
+.file-row:focus-within .git-dir-dot {
+  opacity: 0;
 }
 .file-footer {
   border-top: 1px solid var(--border-soft);

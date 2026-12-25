@@ -306,7 +306,7 @@ func Compose(ctx context.Context, store *sqlite.Store, options Options) (httpapi
 	if localFiles {
 		sshConfigResolver = importService
 	}
-	fileService := files.New(connector, terminalService)
+	fileService := files.NewWithGitProber(connector, connector, terminalService)
 	terminalService.OnSessionClose(fileService.EvictTerminal)
 	services := httpapi.Services{
 		Hosts:           hostService,

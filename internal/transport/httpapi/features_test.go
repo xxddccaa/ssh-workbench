@@ -10,6 +10,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -24,6 +27,7 @@ import (
 	"sshworkbench/internal/bootstrap"
 	"sshworkbench/internal/connections"
 	"sshworkbench/internal/transport/httpapi"
+	contract "sshworkbench/internal/transport/httpapi/generated"
 	"sshworkbench/internal/tunnels"
 	"sshworkbench/tests/fixtures/sshserver"
 )
@@ -280,5 +284,67 @@ func TestMultiHopProxyJumpAndSessionPortDiscovery(test *testing.T) {
 	if !bytes.Contains(rawPeekDir, []byte(`"kind":"directory"`)) || !bytes.Contains(rawPeekDir, []byte("app.yaml")) {
 		test.Fatalf("unexpected remote dir peek response: %s", rawPeekDir)
 	}
+	// Fixture SSH server rejects non-port-discovery exec: git-status must degrade gracefully with 200 isRepo=false.
+	rawGit, _ := fixture.call("GET", "/api/v1/terminals/"+terminal.ID+"/files/git-status?path=/workspace", nil, 200)
+	var remoteGit contract.GitStatusResponse
+	if err := json.Unmarshal(rawGit, &remoteGit); err != nil {
+		test.Fatal(err)
+	}
+	if remoteGit.IsRepo || remoteGit.Entries == nil || remoteGit.Directories == nil {
+		test.Fatalf("expected graceful non-repo response, got %+v", remoteGit)
+	}
 	_ = connections.LocalHostID
+}
+
+func TestGitStatusEndpointLocalTerminal(test *testing.T) {
+	if !localpty.Supported() {
+		test.Skip("local PTY unsupported")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		test.Skip("git not installed")
+	}
+	repoDir := test.TempDir()
+	cmd := exec.Command("git", "-C", repoDir, "init", "-b", "main")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		test.Fatalf("git init failed: %v\n%s", err, out)
+	}
+	if err := os.MkdirAll(filepath.Join(repoDir, "pkg"), 0755); err != nil {
+		test.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "pkg", "new.go"), []byte("package pkg\n"), 0644); err != nil {
+		test.Fatal(err)
+	}
+
+	fixture := newHarnessWithMode(test, false, false)
+	terminal := fixture.open(map[string]any{
+		"purpose": "terminal",
+		"hostId":  connections.LocalHostID,
+		"rows":    24,
+		"cols":    80,
+	})
+	defer fixture.call("DELETE", "/api/v1/terminals/"+terminal.ID, nil, 204)
+
+	raw, _ := fixture.call("GET", "/api/v1/terminals/"+terminal.ID+"/files/git-status?path="+url.QueryEscape(repoDir), nil, 200)
+	var status contract.GitStatusResponse
+	if err := json.Unmarshal(raw, &status); err != nil {
+		test.Fatal(err)
+	}
+	if !status.IsRepo || status.Branch != "main" || status.ChangedCount != 1 {
+		test.Fatalf("unexpected local git status: %+v", status)
+	}
+	if status.Entries["pkg/new.go"] != contract.Untracked || status.Directories["pkg"] != contract.Untracked {
+		test.Fatalf("unexpected entries/directories: %+v / %+v", status.Entries, status.Directories)
+	}
+
+	nonGitDir := test.TempDir()
+	nonRaw, _ := fixture.call("GET", "/api/v1/terminals/"+terminal.ID+"/files/git-status?path="+url.QueryEscape(nonGitDir), nil, 200)
+	var nonStatus contract.GitStatusResponse
+	if err := json.Unmarshal(nonRaw, &nonStatus); err != nil {
+		test.Fatal(err)
+	}
+	if nonStatus.IsRepo || nonStatus.RepoRoot != "" || nonStatus.Branch != "" || len(nonStatus.Entries) != 0 {
+		test.Fatalf("expected non-repo response, got %+v", nonStatus)
+	}
+
+	fixture.call("GET", "/api/v1/terminals/does-not-exist/files/git-status?path=/tmp", nil, 404)
 }

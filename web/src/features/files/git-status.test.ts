@@ -1,0 +1,174 @@
+import { describe, expect, it } from 'vitest'
+import type { FileEntry, GitStatusResponse } from '../../shared/api/types'
+import {
+  bubbleDirectoryStatuses,
+  filterEntriesByGitChanges,
+  formatGitBranchLabel,
+  getGitStatusMeta,
+  gitStatusPriority,
+  higherGitStatus,
+  resolveEntryGitDecoration,
+  toRepoRelativePath,
+} from './git-status'
+
+function makeEntry(overrides: Partial<FileEntry> & Pick<FileEntry, 'name' | 'path'>): FileEntry {
+  return {
+    size: 128,
+    directory: false,
+    symlink: false,
+    accessible: true,
+    mode: '0644',
+    modifiedAt: '2026-01-01T00:00:00Z',
+    ...overrides,
+  }
+}
+
+const sampleGitStatus: GitStatusResponse = {
+  isRepo: true,
+  repoRoot: '/workspace/app',
+  branch: 'main',
+  detached: false,
+  ahead: 2,
+  behind: 1,
+  changedCount: 6,
+  entries: {
+    'src/app.tsx': 'modified',
+    'src/new.ts': 'added',
+    'src/draft.ts': 'untracked',
+    'src/old.ts': 'deleted',
+    'src/renamed.ts': 'renamed',
+    'src/merge/conflict.ts': 'conflict',
+    dist: 'ignored',
+    'src/debug.log': 'ignored',
+  },
+  directories: {
+    src: 'conflict',
+    'src/merge': 'conflict',
+  },
+}
+
+describe('toRepoRelativePath', () => {
+  it('normalizes both absolute and relative paths cleanly', () => {
+    expect(toRepoRelativePath('/workspace/app/src/app.tsx', '/workspace/app')).toBe('src/app.tsx')
+    expect(toRepoRelativePath('/workspace/app/src/', '/workspace/app/')).toBe('src')
+    expect(toRepoRelativePath('/workspace/app', '/workspace/app')).toBe('')
+    expect(toRepoRelativePath('./src/app.tsx', '/workspace/app')).toBe('src/app.tsx')
+    expect(toRepoRelativePath('src/app.tsx', '/workspace/app')).toBe('src/app.tsx')
+  })
+
+  it('rejects paths outside the repository root without prefix collision', () => {
+    expect(toRepoRelativePath('/workspace/app-other/src/a.ts', '/workspace/app')).toBeNull()
+    expect(toRepoRelativePath('/etc/hosts', '/workspace/app')).toBeNull()
+    expect(toRepoRelativePath('../outside.ts', '/workspace/app')).toBeNull()
+  })
+})
+
+describe('status priority and directory bubbling', () => {
+  it('enforces conflict > modified > added/untracked > deleted > renamed > ignored', () => {
+    const ordered = [
+      'conflict',
+      'modified',
+      'added',
+      'untracked',
+      'deleted',
+      'renamed',
+      'ignored',
+    ] as const
+    for (let i = 0; i < ordered.length - 1; i++) {
+      expect(gitStatusPriority(ordered[i])).toBeGreaterThan(gitStatusPriority(ordered[i + 1]))
+      expect(higherGitStatus(ordered[i + 1], ordered[i])).toBe(ordered[i])
+    }
+  })
+
+  it('bubbles highest-priority active status to ancestor dirs and ignores ignored entries', () => {
+    const bubbled = bubbleDirectoryStatuses({
+      'a/b/r.ts': 'renamed',
+      'a/b/d.ts': 'deleted',
+      'a/u.ts': 'untracked',
+      'a/m.ts': 'modified',
+      'c/ignored.log': 'ignored',
+      'x/y/c.ts': 'conflict',
+      'x/m.ts': 'modified',
+    })
+    expect(bubbled['a/b']).toBe('deleted')
+    expect(bubbled.a).toBe('modified')
+    expect(bubbled.c).toBeUndefined()
+    expect(bubbled['x/y']).toBe('conflict')
+    expect(bubbled.x).toBe('conflict')
+  })
+})
+
+describe('resolveEntryGitDecoration and badge/color mapping', () => {
+  it('maps badges and color tokens for every status', () => {
+    expect(getGitStatusMeta('modified')).toMatchObject({ badge: 'M', colorVar: '--git-modified' })
+    expect(getGitStatusMeta('added')).toMatchObject({ badge: 'A', colorVar: '--git-added' })
+    expect(getGitStatusMeta('untracked')).toMatchObject({
+      badge: 'U',
+      colorVar: '--git-untracked',
+    })
+    expect(getGitStatusMeta('deleted')).toMatchObject({ badge: 'D', colorVar: '--git-deleted' })
+    expect(getGitStatusMeta('renamed')).toMatchObject({ badge: 'R', colorVar: '--git-renamed' })
+    expect(getGitStatusMeta('conflict')).toMatchObject({ badge: '!', colorVar: '--git-conflict' })
+    expect(getGitStatusMeta('ignored')).toMatchObject({ badge: 'I', colorVar: '--git-ignored' })
+  })
+
+  it('decorates changed files, bubbled folders, and children inside ignored folders', () => {
+    const mod = resolveEntryGitDecoration(
+      makeEntry({ name: 'app.tsx', path: '/workspace/app/src/app.tsx' }),
+      sampleGitStatus,
+    )
+    expect(mod).toMatchObject({ status: 'modified', badge: 'M', isDirectoryBubble: false })
+
+    const relMatch = resolveEntryGitDecoration(
+      makeEntry({ name: 'renamed.ts', path: 'src/renamed.ts' }),
+      sampleGitStatus,
+    )
+    expect(relMatch).toMatchObject({ status: 'renamed', badge: 'R', isDirectoryBubble: false })
+
+    const dir = resolveEntryGitDecoration(
+      makeEntry({ name: 'src', path: '/workspace/app/src', directory: true }),
+      sampleGitStatus,
+    )
+    expect(dir).toMatchObject({ status: 'conflict', badge: '•', isDirectoryBubble: true })
+
+    const ignoredDir = resolveEntryGitDecoration(
+      makeEntry({ name: 'dist', path: '/workspace/app/dist', directory: true }),
+      sampleGitStatus,
+    )
+    expect(ignoredDir).toMatchObject({ status: 'ignored', isDirectoryBubble: false })
+
+    const nestedIgnoredFile = resolveEntryGitDecoration(
+      makeEntry({ name: 'bundle.js', path: '/workspace/app/dist/bundle.js' }),
+      sampleGitStatus,
+    )
+    expect(nestedIgnoredFile).toMatchObject({ status: 'ignored', isDirectoryBubble: false })
+
+    const clean = resolveEntryGitDecoration(
+      makeEntry({ name: 'README.md', path: '/workspace/app/README.md' }),
+      sampleGitStatus,
+    )
+    expect(clean).toBeNull()
+  })
+})
+
+describe('filterEntriesByGitChanges and branch label', () => {
+  it('keeps only changed files and ancestor directories when enabled', () => {
+    const entries: FileEntry[] = [
+      makeEntry({ name: 'src', path: '/workspace/app/src', directory: true }),
+      makeEntry({ name: 'dist', path: '/workspace/app/dist', directory: true }),
+      makeEntry({ name: 'docs', path: '/workspace/app/docs', directory: true }),
+      makeEntry({ name: 'app.tsx', path: '/workspace/app/src/app.tsx' }),
+      makeEntry({ name: 'debug.log', path: '/workspace/app/src/debug.log' }),
+      makeEntry({ name: 'README.md', path: '/workspace/app/README.md' }),
+    ]
+
+    expect(filterEntriesByGitChanges(entries, sampleGitStatus, false)).toHaveLength(6)
+    const filtered = filterEntriesByGitChanges(entries, sampleGitStatus, true)
+    expect(filtered.map((item) => item.name)).toEqual(['src', 'app.tsx'])
+  })
+
+  it('formats detached and normal branch labels', () => {
+    expect(formatGitBranchLabel({ branch: 'feature/ui', detached: false })).toBe('feature/ui')
+    expect(formatGitBranchLabel({ branch: 'HEAD', detached: true })).toBe('HEAD (游离)')
+  })
+})

@@ -29,6 +29,16 @@ type Connector interface {
 	OpenFiles(context.Context, connections.Target) (Remote, error)
 }
 
+type GitProbeResult struct {
+	IsRepo    bool
+	RepoRoot  string
+	Porcelain []byte
+}
+
+type GitProber interface {
+	ProbeGitStatus(ctx context.Context, target connections.Target, directory string) (GitProbeResult, error)
+}
+
 type TargetSource interface {
 	Target(string, string) (connections.Target, error)
 }

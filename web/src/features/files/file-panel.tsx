@@ -5,9 +5,11 @@ import {
   ArrowUp,
   ChevronDown,
   ExternalLink,
+  Filter,
   Folder,
   FolderPlus,
   FolderUp,
+  GitBranch,
   Link2,
   LoaderCircle,
   PanelLeft,
@@ -27,6 +29,7 @@ import { fromDataTransfer, fromFileList, type UploadItem } from '../../shared/li
 import { Modal } from '../../shared/ui/modal'
 import { useNotice } from '../../shared/ui/notices'
 import { FileTreeRoot, sortEntries, type SortKey } from './file-tree'
+import { filterEntriesByGitChanges, formatGitBranchLabel } from './git-status'
 
 export { sortEntries }
 
@@ -93,6 +96,7 @@ export function FilePanel({
   const [address, setAddress] = useState(initialPath || '.')
   const [search, setSearch] = useState('')
   const [hidden, setHidden] = useState(true)
+  const [onlyChanged, setOnlyChanged] = useState(false)
   const [follow, setFollow] = useState(false)
   const [projectsOpen, setProjectsOpen] = useState(false)
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
@@ -116,6 +120,16 @@ export function FilePanel({
     retry: false,
     staleTime: 15000,
   })
+  const currentDir = listing.data?.path
+  const gitStatusQuery = useQuery({
+    queryKey: ['files', terminalID, 'git-status', currentDir ?? ''],
+    queryFn: ({ signal }) => api.gitStatus(terminalID, currentDir!, signal),
+    enabled: Boolean(currentDir),
+    retry: false,
+    staleTime: 15000,
+  })
+  const gitStatus = gitStatusQuery.data?.isRepo ? gitStatusQuery.data : undefined
+  const activeOnlyChanged = Boolean(onlyChanged && gitStatus?.isRepo)
   useEffect(() => {
     if (listing.data) {
       setAddress(listing.data.path)
@@ -242,19 +256,16 @@ export function FilePanel({
       notify('浏览器未授予剪贴板权限。')
     }
   }
-  const entries = useMemo(
-    () =>
-      sortEntries(
-        listing.data?.entries.filter(
-          (entry) =>
-            (hidden || !entry.name.startsWith('.')) &&
-            entry.name.toLocaleLowerCase().includes(search.toLocaleLowerCase()),
-        ) ?? [],
-        sortKey,
-        ascending,
-      ),
-    [listing.data, hidden, search, sortKey, ascending],
-  )
+  const entries = useMemo(() => {
+    const matched =
+      listing.data?.entries.filter(
+        (entry) =>
+          (hidden || !entry.name.startsWith('.')) &&
+          entry.name.toLocaleLowerCase().includes(search.toLocaleLowerCase()),
+      ) ?? []
+    const gitFiltered = filterEntriesByGitChanges(matched, gitStatus, activeOnlyChanged)
+    return sortEntries(gitFiltered, sortKey, ascending)
+  }, [listing.data, hidden, search, gitStatus, activeOnlyChanged, sortKey, ascending])
   function sortButton(key: SortKey, label: string) {
     const selected = sortKey === key
     return (
@@ -640,6 +651,41 @@ export function FilePanel({
             {sortButton('modified', '时间')}
           </div>
         </div>
+        {gitStatus?.isRepo && (
+          <div className="git-bar" aria-label="Git 仓库状态">
+            <span
+              className="git-branch-badge"
+              title={`Git 仓库根目录：${gitStatus.repoRoot}${
+                gitStatus.ahead > 0 || gitStatus.behind > 0
+                  ? `\n领先 ${gitStatus.ahead} / 落后 ${gitStatus.behind}`
+                  : ''
+              }\n变更文件数：${gitStatus.changedCount}`}
+            >
+              <GitBranch size={11} className="git-branch-icon" />
+              <span className="git-branch-name">{formatGitBranchLabel(gitStatus)}</span>
+              {(gitStatus.ahead > 0 || gitStatus.behind > 0) && (
+                <span className="git-sync-counts">
+                  {gitStatus.ahead > 0 ? `↑${gitStatus.ahead}` : ''}
+                  {gitStatus.ahead > 0 && gitStatus.behind > 0 ? ' ' : ''}
+                  {gitStatus.behind > 0 ? `↓${gitStatus.behind}` : ''}
+                </span>
+              )}
+              {gitStatus.changedCount > 0 && (
+                <span className="git-changed-count">{gitStatus.changedCount}</span>
+              )}
+            </span>
+            <button
+              type="button"
+              className={`git-filter-toggle ${activeOnlyChanged ? 'active' : ''}`}
+              aria-pressed={activeOnlyChanged}
+              title="仅显示有 Git 变更的文件及其祖先目录"
+              onClick={() => setOnlyChanged((previous) => !previous)}
+            >
+              <Filter size={10} />
+              <span>仅看变更</span>
+            </button>
+          </div>
+        )}
       </div>
       <div
         className="file-list"
@@ -675,8 +721,24 @@ export function FilePanel({
         {listing.isSuccess && entries.length === 0 && (
           <div className="panel-empty">
             <Folder size={30} />
-            <p>{search ? '没有匹配的文件' : '目录是空的'}</p>
-            <span>可以将文件或文件夹拖到这里上传</span>
+            <p>
+              {activeOnlyChanged
+                ? '当前目录下没有 Git 变更'
+                : search
+                  ? '没有匹配的文件'
+                  : '目录是空的'}
+            </p>
+            {activeOnlyChanged ? (
+              <button
+                type="button"
+                className="button secondary small"
+                onClick={() => setOnlyChanged(false)}
+              >
+                显示全部文件
+              </button>
+            ) : (
+              <span>可以将文件或文件夹拖到这里上传</span>
+            )}
           </div>
         )}
         {entries.length > 0 && (
@@ -688,6 +750,8 @@ export function FilePanel({
               sortKey,
               ascending,
               expanded,
+              gitStatus,
+              onlyChanged: activeOnlyChanged,
               onToggleDir: toggleDir,
               onSetRoot: navigate,
               onEdit,

@@ -405,6 +405,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/terminals/{terminalID}/files/git-status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                terminalID: string;
+            };
+            cookie?: never;
+        };
+        get: operations["gitStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/terminals/{terminalID}/forwards": {
         parameters: {
             query?: never;
@@ -762,6 +780,22 @@ export interface components {
         ForwardRequest: {
             localPort?: number;
             remotePort: number;
+        };
+        GitFileStatus: "modified" | "added" | "untracked" | "deleted" | "renamed" | "conflict" | "ignored";
+        GitStatusResponse: {
+            ahead: number;
+            behind: number;
+            branch: string;
+            changedCount: number;
+            detached: boolean;
+            directories: {
+                [key: string]: components["schemas"]["GitFileStatus"];
+            };
+            entries: {
+                [key: string]: components["schemas"]["GitFileStatus"];
+            };
+            isRepo: boolean;
+            repoRoot: string;
         };
         HostInput: {
             authMode: "auto" | "password" | "key" | "agent" | "keyboard-interactive";
@@ -1867,6 +1901,30 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            default: components["responses"]["Failure"];
+        };
+    };
+    gitStatus: {
+        parameters: {
+            query?: {
+                path?: string;
+            };
+            header?: never;
+            path: {
+                terminalID: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitStatusResponse"];
+                };
             };
             default: components["responses"]["Failure"];
         };

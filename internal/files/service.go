@@ -73,6 +73,7 @@ type pooledRemote struct {
 
 type Service struct {
 	connector Connector
+	gitProber GitProber
 	targets   TargetSource
 	slots     chan struct{}
 	uploads   chan struct{}
@@ -82,8 +83,14 @@ type Service struct {
 }
 
 func New(connector Connector, targets TargetSource) *Service {
+	prober, _ := connector.(GitProber)
+	return NewWithGitProber(connector, prober, targets)
+}
+
+func NewWithGitProber(connector Connector, prober GitProber, targets TargetSource) *Service {
 	return &Service{
 		connector: connector,
+		gitProber: prober,
 		targets:   targets,
 		slots:     make(chan struct{}, 8),
 		uploads:   make(chan struct{}, 2),

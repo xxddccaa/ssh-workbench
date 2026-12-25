@@ -1,10 +1,12 @@
 package sshtransport
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -12,6 +14,7 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 
 	"sshworkbench/internal/fault"
+	"sshworkbench/internal/files"
 	"sshworkbench/internal/hosts"
 )
 
@@ -153,4 +156,90 @@ func systemKnownHosts(profile hosts.Profile, remote net.Addr, key ssh.PublicKey)
 		return "mismatch"
 	}
 	return ""
+}
+
+func resolveLocalGitDir(directory string) (string, error) {
+	cleaned := strings.TrimSpace(directory)
+	if cleaned == "" || cleaned == "." || cleaned == "~" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		return home, nil
+	}
+	normalized := strings.ReplaceAll(cleaned, "\\", "/")
+	if strings.HasPrefix(normalized, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		return filepath.Clean(filepath.Join(home, filepath.FromSlash(strings.TrimPrefix(normalized, "~/")))), nil
+	}
+	return filepath.Clean(filepath.FromSlash(normalized)), nil
+}
+
+func runLocalCommandLimited(ctx context.Context, limit int64, name string, args ...string) ([]byte, bool, error) {
+	cmdCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(cmdCtx, name, args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, false, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, false, err
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(stdout, limit+1))
+	truncated := false
+	if int64(len(raw)) > limit {
+		raw = raw[:limit]
+		truncated = true
+		cancel()
+	}
+	waitErr := cmd.Wait()
+	if readErr != nil && !truncated {
+		return nil, false, readErr
+	}
+	if waitErr != nil && !truncated {
+		return raw, false, waitErr
+	}
+	return raw, truncated, nil
+}
+
+// probeLocalGitStatus runs read-only git status commands directly (without a
+// shell) for local terminals when LocalFiles is enabled.
+func (connector *Connector) probeLocalGitStatus(ctx context.Context, directory string) (files.GitProbeResult, error) {
+	if !connector.options.LocalFiles {
+		return files.GitProbeResult{}, fault.New(403, "local_files_disabled", "当前模式禁止读取服务端本机文件。")
+	}
+	dir, err := resolveLocalGitDir(directory)
+	if err != nil {
+		return files.GitProbeResult{IsRepo: false}, nil
+	}
+	execCtx, cancel := context.WithTimeout(ctx, files.GitStatusTimeout)
+	defer cancel()
+	rootOut, _, err := runLocalCommandLimited(execCtx, 16*1024, "git", "-C", dir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return files.GitProbeResult{IsRepo: false}, nil
+	}
+	repoRoot := strings.TrimRight(string(rootOut), "\r\n")
+	if repoRoot == "" {
+		return files.GitProbeResult{IsRepo: false}, nil
+	}
+	porcelain, truncated, err := runLocalCommandLimited(
+		execCtx,
+		files.GitStatusOutputLimit,
+		"git", "-C", dir, "status", "--porcelain=v1", "-z", "-b", "-uall", "--ignored=matching",
+	)
+	if err != nil && !truncated {
+		return files.GitProbeResult{IsRepo: false}, nil
+	}
+	if execCtx.Err() != nil {
+		return files.GitProbeResult{IsRepo: false}, nil
+	}
+	return files.GitProbeResult{
+		IsRepo:    true,
+		RepoRoot:  filepath.ToSlash(repoRoot),
+		Porcelain: porcelain,
+	}, nil
 }

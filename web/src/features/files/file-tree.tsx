@@ -19,10 +19,11 @@ import {
   Trash2,
 } from 'lucide-react'
 import { api, messageOf } from '../../shared/api/client'
-import type { FileEntry } from '../../shared/api/types'
+import type { FileEntry, GitStatusResponse } from '../../shared/api/types'
 import { formatBytes, shortDate } from '../../shared/lib/format'
 import { REMOTE_PATH_MIME } from '../../shared/lib/remote-path'
 import { isRenderablePath } from '../peek/preview-kind'
+import { filterEntriesByGitChanges, resolveEntryGitDecoration } from './git-status'
 
 export type SortKey = 'name' | 'size' | 'modified'
 
@@ -46,6 +47,8 @@ export interface FileTreeHandlers {
   sortKey: SortKey
   ascending: boolean
   expanded: ReadonlySet<string>
+  gitStatus?: GitStatusResponse
+  onlyChanged?: boolean
   onToggleDir: (path: string) => void
   onSetRoot: (path: string) => void
   onEdit: (path: string) => void
@@ -85,8 +88,10 @@ function FileTreeRows({
       {entries.map((entry, index) => {
         const isDir = entry.directory && !entry.symlink
         const isExpanded = isDir && expanded.has(entry.path)
+        const decoration = resolveEntryGitDecoration(entry, handlers.gitStatus)
+        const gitTitleSuffix = decoration ? `\nGit：${decoration.label}` : ''
         const title = entry.accessible
-          ? `${entry.path}\n${entry.mode} · ${shortDate(entry.modifiedAt)}${
+          ? `${entry.path}\n${entry.mode} · ${shortDate(entry.modifiedAt)}${gitTitleSuffix}${
               entry.symlink
                 ? '\n符号链接（可拖动或插入路径）'
                 : isDir
@@ -94,11 +99,14 @@ function FileTreeRows({
                   : '\n拖动写入路径 · 点击编辑'
             }`
           : entry.name
+        const gitClass = decoration
+          ? `git-status-${decoration.status}${decoration.isDirectoryBubble ? ' git-dir-bubble' : ''}`
+          : ''
 
         return (
           <div className="file-tree-node" key={entry.path || `unsupported-${level}-${index}`}>
             <div
-              className={`file-row file-tree-row ${!entry.accessible ? 'unsupported' : ''}`}
+              className={`file-row file-tree-row ${!entry.accessible ? 'unsupported' : ''} ${gitClass}`}
               style={{ paddingLeft: `${8 + level * 14}px` }}
               draggable={entry.accessible}
               onDragStart={(event) => {
@@ -154,6 +162,19 @@ function FileTreeRows({
                   {entry.symlink && <small>符号链接</small>}
                 </span>
               </button>
+              {decoration && decoration.status !== 'ignored' && (
+                <span
+                  className={
+                    decoration.isDirectoryBubble
+                      ? `git-dir-dot git-tone-${decoration.status}`
+                      : `git-badge git-tone-${decoration.status}`
+                  }
+                  title={decoration.label}
+                  aria-label={decoration.label}
+                >
+                  {decoration.badge}
+                </span>
+              )}
               {entry.accessible && (
                 <div
                   className="file-row-actions"
@@ -303,16 +324,23 @@ function LazyFileTreeBranch({
     staleTime: 15000,
   })
 
-  const entries = useMemo(
-    () =>
-      sortEntries(
-        listing.data?.entries.filter((entry) => handlers.hidden || !entry.name.startsWith('.')) ??
-          [],
-        handlers.sortKey,
-        handlers.ascending,
-      ),
-    [listing.data, handlers.hidden, handlers.sortKey, handlers.ascending],
-  )
+  const entries = useMemo(() => {
+    const visible =
+      listing.data?.entries.filter((entry) => handlers.hidden || !entry.name.startsWith('.')) ?? []
+    const gitFiltered = filterEntriesByGitChanges(
+      visible,
+      handlers.gitStatus,
+      Boolean(handlers.onlyChanged),
+    )
+    return sortEntries(gitFiltered, handlers.sortKey, handlers.ascending)
+  }, [
+    listing.data,
+    handlers.hidden,
+    handlers.gitStatus,
+    handlers.onlyChanged,
+    handlers.sortKey,
+    handlers.ascending,
+  ])
 
   if (listing.isPending) {
     return (
@@ -332,7 +360,7 @@ function LazyFileTreeBranch({
   if (entries.length === 0) {
     return (
       <div className="file-tree-status" style={{ paddingLeft: `${24 + level * 14}px` }}>
-        空目录
+        {handlers.onlyChanged ? '无变更文件' : '空目录'}
       </div>
     )
   }

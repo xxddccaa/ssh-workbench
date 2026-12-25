@@ -5,6 +5,7 @@ import type {
   CredentialRecord,
   Credentials,
   FileListing,
+  GitStatusResponse,
   HostInput,
   HostProfile,
   ImportPreview,
@@ -154,6 +155,11 @@ export const api = {
     request<FileListing>(`/terminals/${encoded(terminalID)}/files?path=${encoded(directory)}`, {
       signal,
     }),
+  gitStatus: (terminalID: string, directory: string, signal?: AbortSignal) =>
+    request<GitStatusResponse>(
+      `/terminals/${encoded(terminalID)}/files/git-status?path=${encoded(directory)}`,
+      { signal },
+    ),
   peekPath: (
     terminalID: string,
     path: string,

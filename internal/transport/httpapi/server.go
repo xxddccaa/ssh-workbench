@@ -108,6 +108,7 @@ func New(config Config, services Services, assets fs.FS) (http.Handler, error) {
 	protected("GET /api/v1/terminals", server.listTerminals)
 	protected("DELETE /api/v1/terminals/{terminalID}", server.closeTerminal)
 	protected("GET /api/v1/terminals/{terminalID}/files", server.listFiles)
+	protected("GET /api/v1/terminals/{terminalID}/files/git-status", server.gitStatus)
 	protected("GET /api/v1/terminals/{terminalID}/peek", server.peekPath)
 	protected("POST /api/v1/terminals/{terminalID}/files", server.mutateFile)
 	protected("GET /api/v1/terminals/{terminalID}/usage", server.treeUsage)

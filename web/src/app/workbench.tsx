@@ -1913,6 +1913,9 @@ export function Workbench({
                     theme={theme}
                     onClose={clearEditor}
                     onDirtyChange={setDirty}
+                    onSaved={() =>
+                      void queries.invalidateQueries({ queryKey: ['files', editor.terminalID] })
+                    }
                   />
                 </Suspense>
               )}

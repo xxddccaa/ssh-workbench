@@ -29,12 +29,14 @@ export function EditorPanel({
   standalone = false,
   onClose,
   onDirtyChange,
+  onSaved,
 }: {
   source: DocumentSource
   theme: 'dark' | 'light'
   standalone?: boolean
   onClose?: () => void
   onDirtyChange?: (dirty: boolean) => void
+  onSaved?: (document: RemoteDocument) => void
 }) {
   const [document, setDocument] = useState<RemoteDocument | null>(null)
   const [content, setContent] = useState('')
@@ -107,6 +109,7 @@ export function EditorPanel({
       setDocument(next)
       setContent(next.content)
       setSaved(true)
+      onSaved?.(next)
     } catch (problem) {
       setError(messageOf(problem))
     } finally {

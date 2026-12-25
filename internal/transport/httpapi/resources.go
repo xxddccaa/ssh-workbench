@@ -78,6 +78,21 @@ func (server *Server) listFiles(response http.ResponseWriter, request *http.Requ
 	writeJSON(response, 200, listing)
 }
 
+func (server *Server) gitStatus(response http.ResponseWriter, request *http.Request) {
+	status, err := server.Files.GitStatus(
+		request.Context(),
+		owner(request),
+		request.PathValue("terminalID"),
+		request.URL.Query().Get("path"),
+		server.config.LocalFiles,
+	)
+	if err != nil {
+		writeError(response, err)
+		return
+	}
+	writeJSON(response, 200, gitStatusOutput(status))
+}
+
 func (server *Server) peekPath(response http.ResponseWriter, request *http.Request) {
 	query := request.URL.Query()
 	result, err := server.Files.Peek(
