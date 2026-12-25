@@ -17,9 +17,34 @@ import (
 )
 
 const (
-	wsPingInterval = 15 * time.Second
-	wsPongTimeout  = 10 * time.Second
+	wsPingInterval        = 15 * time.Second
+	wsPongTimeout         = 10 * time.Second
+	wsControlWriteTimeout = 10 * time.Second
+	wsFrameHeaderSize     = 9
 )
+
+type wsWriter interface {
+	Write(ctx context.Context, messageType websocket.MessageType, data []byte) error
+}
+
+func writeWSControlFrame(ctx context.Context, writer wsWriter, timeout time.Duration, payload []byte) error {
+	writeContext, cancelWrite := context.WithTimeout(ctx, timeout)
+	defer cancelWrite()
+	return writer.Write(writeContext, websocket.MessageText, payload)
+}
+
+func encodeDataFrame(buf []byte, offset uint64, data []byte) []byte {
+	needed := wsFrameHeaderSize + len(data)
+	if cap(buf) < needed {
+		buf = make([]byte, needed)
+	} else {
+		buf = buf[:needed]
+	}
+	buf[0] = 1
+	binary.BigEndian.PutUint64(buf[1:9], offset)
+	copy(buf[9:], data)
+	return buf
+}
 
 func (server *Server) terminalSocket(response http.ResponseWriter, request *http.Request) {
 	session, err := server.Terminals.Get(owner(request), request.PathValue("terminalID"))
@@ -150,7 +175,7 @@ func (server *Server) terminalSocket(response http.ResponseWriter, request *http
 		helloPayload["snapshot"] = true
 	}
 	hello, _ := json.Marshal(helloPayload)
-	if err := connection.Write(ctx, websocket.MessageText, hello); err != nil {
+	if err := writeWSControlFrame(ctx, connection, wsControlWriteTimeout, hello); err != nil {
 		return
 	}
 	if snapshot != nil {
@@ -165,6 +190,7 @@ func (server *Server) terminalSocket(response http.ResponseWriter, request *http
 			return
 		}
 	}
+	frameBuf := make([]byte, 0, wsFrameHeaderSize+terminals.FrameLimit)
 	for {
 		outstanding := offset - acknowledged.Load()
 		if outstanding >= terminals.WindowLimit {
@@ -187,20 +213,19 @@ func (server *Server) terminalSocket(response http.ResponseWriter, request *http
 					message["exitSignal"] = info.ExitSignal
 				}
 				state, _ := json.Marshal(message)
-				connection.Write(ctx, websocket.MessageText, state)
+				if err := writeWSControlFrame(ctx, connection, wsControlWriteTimeout, state); err != nil {
+					return
+				}
 				connection.Close(websocket.StatusNormalClosure, "terminal ended")
 			}
 			return
 		}
 		available := terminals.WindowLimit - outstanding
 		data := chunk.Data[:min(uint64(len(chunk.Data)), available)]
-		frame := make([]byte, 9+len(data))
-		frame[0] = 1
-		binary.BigEndian.PutUint64(frame[1:9], chunk.Offset)
-		copy(frame[9:], data)
+		frameBuf = encodeDataFrame(frameBuf, chunk.Offset, data)
 		sent.Store(offset + uint64(len(data)))
 		writeContext, cancelWrite := context.WithTimeout(ctx, 10*time.Second)
-		err = connection.Write(writeContext, websocket.MessageBinary, frame)
+		err = connection.Write(writeContext, websocket.MessageBinary, frameBuf)
 		cancelWrite()
 		if err != nil {
 			return
