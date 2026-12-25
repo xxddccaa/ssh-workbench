@@ -1198,6 +1198,14 @@ svg {
   height: 100%;
   width: 100%;
 }
+/* Isolate terminal text rendering from :root's antialiased/optimizeLegibility so
+   DOM fallback rendering stays crisp instead of thin and washed out. */
+.terminal-surface,
+.terminal-surface .xterm,
+.terminal-surface .xterm * {
+  -webkit-font-smoothing: auto;
+  text-rendering: optimizeSpeed;
+}
 .terminal-surface > .xterm {
   height: 100%;
 }
@@ -2590,10 +2598,17 @@ svg {
 .pane-cell .pane-group {
   position: absolute;
 }
+/* Use even pixel sizes so 50%/50% splits never land panes on half-pixel offsets. */
 .pane-separator {
-  flex: 0 0 5px;
+  flex: 0 0 4px;
   background: var(--border-soft);
   transition: background 0.15s;
+}
+.pane-separator.horizontal {
+  width: 4px;
+}
+.pane-separator.vertical {
+  height: 4px;
 }
 .pane-separator:hover,
 .pane-separator:focus-visible,

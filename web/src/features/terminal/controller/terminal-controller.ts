@@ -4,6 +4,7 @@ import { SearchAddon } from '@xterm/addon-search'
 import { Unicode11Addon } from '@xterm/addon-unicode11'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import { WebglAddon } from '@xterm/addon-webgl'
+import { getWebglPool, type WebglPool, type WebglPoolClient } from './webgl-pool'
 import {
   binaryInput,
   inputFrames,
@@ -87,8 +88,13 @@ export class TerminalController {
   private readonly listeners = new Set<() => void>()
   private readonly encoder = new TextEncoder()
   private socket: WebSocket | null = null
-  private webgl?: WebglAddon
-  private webglFallback = false
+  private readonly webglPool: WebglPool
+  private readonly webglClient: WebglPoolClient
+  private mounted = false
+  private renderingSuspended = false
+  private lastDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
+  private dprMediaQuery?: MediaQueryList
+  private fontsListenerAttached = false
   private resizeObserver?: ResizeObserver
   private resizeTimer = 0
   private resizeFrame = 0
@@ -138,9 +144,24 @@ export class TerminalController {
     theme: 'dark' | 'light',
     options: TerminalOptions,
     resume = false,
+    webglPool: WebglPool = getWebglPool(),
   ) {
     this.resumeOnConnect = resume
     this.metaCSendsInterrupt = options.metaCSendsInterrupt ?? false
+    this.webglPool = webglPool
+    this.webglClient = {
+      id: this.id,
+      isEligible: () => !this.disposed && this.opened && this.mounted && !this.renderingSuspended,
+      attachAddon: () => {
+        const addon = new WebglAddon()
+        this.terminal.loadAddon(addon)
+        return addon
+      },
+      getCanvases: () => this.surface.querySelectorAll('canvas'),
+      onAttached: () => {
+        this.alignCanvasPixels()
+      },
+    }
     this.surface.className = 'terminal-surface'
     this.terminal = new Terminal({
       allowProposedApi: true,
@@ -149,7 +170,9 @@ export class TerminalController {
       fontSize: options.fontSize,
       lineHeight: 1.0,
       customGlyphs: true,
-      rescaleOverlappingGlyphs: true,
+      // Disable horizontal squashing of wide CJK / Nerd Font glyphs so WebGL
+      // renders them at native crispness instead of subpixel-blurred scaling.
+      rescaleOverlappingGlyphs: false,
       macOptionIsMeta: options.macOptionIsMeta ?? true,
       macOptionClickForcesSelection: true,
       cursorBlink: !window.matchMedia('(prefers-reduced-motion: reduce)').matches,
@@ -280,7 +303,10 @@ export class TerminalController {
   }
 
   /** Called by the workbench when the pane gains focus. */
-  private trackFocus = () => this.callbacks.focused?.()
+  private trackFocus = () => {
+    this.touchWebgl()
+    this.callbacks.focused?.()
+  }
 
   /**
    * When a tab moves to the background while an rAF flush is pending, the
@@ -351,46 +377,105 @@ export class TerminalController {
     for (const listener of this.listeners) listener()
   }
 
-  private attachWebgl() {
-    if (this.disposed || !this.opened || this.webgl || this.webglFallback) return
-    try {
-      const webgl = new WebglAddon()
-      webgl.onContextLoss(() => {
-        if (this.webgl === webgl) {
-          this.webgl = undefined
-          this.webglFallback = true
-          webgl.dispose()
-        }
-      })
-      this.terminal.loadAddon(webgl)
-      this.webgl = webgl
-    } catch {
-      this.webgl = undefined
-      this.webglFallback = true
-    }
+  private attachWebgl(resetRecovery = false) {
+    if (this.disposed || !this.opened || !this.mounted || this.renderingSuspended) return
+    if (resetRecovery) this.webglPool.resetRecovery(this.id)
+    this.webglPool.acquire(this.webglClient)
   }
 
   private detachWebgl() {
-    const webgl = this.webgl
-    if (!webgl) return
-    // Clear reference before dispose so intentional unmount does not mark webglFallback.
-    this.webgl = undefined
-    webgl.dispose()
+    this.webglPool.release(this.id, 'release')
+  }
+
+  touchWebgl() {
+    if (this.disposed || !this.opened || !this.mounted || this.renderingSuspended) return
+    this.webglPool.touch(this.id)
+  }
+
+  /** Releases WebGL GPU resources without closing the WebSocket or backend PTY. */
+  suspendRendering() {
+    if (this.disposed || this.renderingSuspended) return
+    this.renderingSuspended = true
+    this.detachWebgl()
+  }
+
+  /** Restores WebGL rendering and forces a metric/atlas refresh after being hidden. */
+  resumeRendering() {
+    if (this.disposed || !this.renderingSuspended) return
+    this.renderingSuspended = false
+    if (this.opened && this.mounted) {
+      this.attachWebgl(true)
+      this.refreshRenderMetrics(true)
+    }
+  }
+
+  private onDprChange = () => {
+    if (this.disposed) return
+    this.watchDpr()
+    this.refreshRenderMetrics(true)
+  }
+
+  private watchDpr() {
+    this.unwatchDpr()
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const dpr = window.devicePixelRatio || 1
+    this.lastDpr = dpr
+    const query = window.matchMedia(`(resolution: ${dpr}dppx)`)
+    this.dprMediaQuery = query
+    if (typeof query.addEventListener === 'function') {
+      query.addEventListener('change', this.onDprChange, { once: true })
+    } else if (typeof query.addListener === 'function') {
+      query.addListener(this.onDprChange)
+    }
+  }
+
+  private unwatchDpr() {
+    const query = this.dprMediaQuery
+    if (!query) return
+    this.dprMediaQuery = undefined
+    if (typeof query.removeEventListener === 'function') {
+      query.removeEventListener('change', this.onDprChange)
+    } else if (typeof query.removeListener === 'function') {
+      query.removeListener(this.onDprChange)
+    }
+  }
+
+  private onFontsLoaded = () => {
+    if (this.disposed || !this.opened || !this.mounted || this.renderingSuspended) return
+    this.refreshRenderMetrics(true)
+  }
+
+  private watchFonts() {
+    const fonts = typeof document !== 'undefined' ? document.fonts : undefined
+    if (!fonts) return
+    void fonts.ready.then(() => {
+      if (!this.disposed && this.opened && this.mounted && !this.renderingSuspended) {
+        this.refreshRenderMetrics(true)
+      }
+    })
+    if (!this.fontsListenerAttached && typeof fonts.addEventListener === 'function') {
+      fonts.addEventListener('loadingdone', this.onFontsLoaded)
+      this.fontsListenerAttached = true
+    }
   }
 
   mount(container: HTMLElement) {
     if (this.disposed) return
+    this.mounted = true
     container.append(this.surface)
     if (!this.opened) {
       this.terminal.open(this.surface)
       this.opened = true
       this.terminal.textarea?.addEventListener('focus', this.trackFocus)
-      void document.fonts.ready.then(() => {
-        if (!this.disposed) this.resize(true)
-      })
+      this.watchDpr()
+      this.watchFonts()
       this.connect()
+    } else {
+      this.watchDpr()
     }
-    this.attachWebgl()
+    if (!this.renderingSuspended) {
+      this.attachWebgl(true)
+    }
     this.resizeObserver?.disconnect()
     this.resizeObserver = new ResizeObserver(() => this.resize(false))
     this.resizeObserver.observe(container)
@@ -398,7 +483,9 @@ export class TerminalController {
   }
 
   unmount() {
+    this.mounted = false
     this.hideHoverTooltip()
+    this.unwatchDpr()
     this.resizeObserver?.disconnect()
     this.detachWebgl()
     this.surface.remove()
@@ -428,22 +515,88 @@ export class TerminalController {
     clearTimeout(this.resizeTimer)
     cancelAnimationFrame(this.resizeFrame)
     const run = () => {
-      this.resizeFrame = requestAnimationFrame(() => this.fitNow())
+      this.resizeFrame = requestAnimationFrame(() => this.fitNow(false))
     }
     if (immediate) run()
     else this.resizeTimer = window.setTimeout(run, 100)
   }
 
-  private fitNow() {
+  private refreshRenderMetrics(forceClearAtlas = false) {
+    if (this.disposed || !this.opened || !this.mounted || this.renderingSuspended) return
+    clearTimeout(this.resizeTimer)
+    cancelAnimationFrame(this.resizeFrame)
+    this.resizeFrame = requestAnimationFrame(() => this.fitNow(forceClearAtlas))
+  }
+
+  private alignCanvasPixels() {
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
+    if (!Number.isFinite(dpr) || dpr <= 0) return
+    for (const canvas of this.surface.querySelectorAll('canvas')) {
+      if (canvas.width <= 0 || canvas.height <= 0) continue
+      const expectedWidth = canvas.width / dpr
+      const expectedHeight = canvas.height / dpr
+      const currentWidth = Number.parseFloat(canvas.style.width)
+      const currentHeight = Number.parseFloat(canvas.style.height)
+      if (!Number.isFinite(currentWidth) || Math.abs(currentWidth - expectedWidth) > 0.01) {
+        canvas.style.width = `${expectedWidth}px`
+      }
+      if (!Number.isFinite(currentHeight) || Math.abs(currentHeight - expectedHeight) > 0.01) {
+        canvas.style.height = `${expectedHeight}px`
+      }
+    }
+  }
+
+  private forceRendererRefresh() {
+    // Re-measure font/DPR metrics inside xterm even when rows and cols stay
+    // unchanged, preventing a stale DPR canvas or blurry texture atlas.
+    const core = (
+      this.terminal as unknown as {
+        _core?: { _renderService?: { handleDevicePixelRatioChange?: () => void } }
+      }
+    )._core
+    try {
+      core?._renderService?.handleDevicePixelRatioChange?.()
+    } catch {
+      // Fall through to public atlas/refresh APIs.
+    }
+    this.terminal.clearTextureAtlas()
+    this.webglPool.clearTextureAtlas(this.id)
+    if (this.terminal.rows > 0) {
+      this.terminal.refresh(0, this.terminal.rows - 1)
+    }
+  }
+
+  private fitNow(forceRefresh = false) {
     if (
       this.disposed ||
       this.restoring ||
       this.awaitingSnapshot ||
+      this.renderingSuspended ||
       this.surface.clientWidth < 40 ||
       this.surface.clientHeight < 30
     )
       return
+    const currentDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
+    const dprChanged = currentDpr !== this.lastDpr
+    if (dprChanged) {
+      this.lastDpr = currentDpr
+      this.watchDpr()
+    }
+    const prevCols = this.terminal.cols
+    const prevRows = this.terminal.rows
+    if (forceRefresh || dprChanged) {
+      this.forceRendererRefresh()
+    }
     this.fit.fit()
+    if (
+      (forceRefresh || dprChanged) &&
+      this.terminal.cols === prevCols &&
+      this.terminal.rows === prevRows &&
+      this.terminal.rows > 0
+    ) {
+      this.terminal.refresh(0, this.terminal.rows - 1)
+    }
+    this.alignCanvasPixels()
   }
 
   private sendResize(rows: number, cols: number) {
@@ -456,7 +609,9 @@ export class TerminalController {
   }
 
   focus() {
-    if (!this.disposed) this.terminal.focus()
+    if (this.disposed) return
+    this.touchWebgl()
+    this.terminal.focus()
   }
   setTheme(theme: 'dark' | 'light') {
     this.terminal.options.theme = theme === 'dark' ? darkTheme : lightTheme
@@ -897,12 +1052,18 @@ export class TerminalController {
     this.clearOutputQueue()
     document.removeEventListener('visibilitychange', this.onVisibilityChange)
     window.removeEventListener('online', this.onOnline)
+    if (this.fontsListenerAttached && typeof document !== 'undefined' && document.fonts) {
+      document.fonts.removeEventListener('loadingdone', this.onFontsLoaded)
+      this.fontsListenerAttached = false
+    }
+    this.unwatchDpr()
+    this.mounted = false
     this.resizeObserver?.disconnect()
     this.terminal.textarea?.removeEventListener('focus', this.trackFocus)
     this.socket?.close(1000, 'view closed')
     this.listeners.clear()
     this.hideHoverTooltip()
-    this.detachWebgl()
+    this.webglPool.unregister(this.id)
     this.terminal.dispose()
     this.surface.remove()
   }

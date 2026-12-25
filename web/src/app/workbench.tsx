@@ -80,6 +80,14 @@ import {
 } from '../features/hosts/host-helpers'
 import { useAttempt } from '../features/connect/use-attempt'
 import { TerminalController } from '../features/terminal/controller/terminal-controller'
+import {
+  applyHibernationSweep,
+  HIBERNATION_CHECK_INTERVAL_MS,
+  HIBERNATION_IDLE_MS,
+  HOT_TERMINAL_LIMIT,
+  tabTerminalInfo,
+  wakeHibernatedTabs,
+} from '../features/terminal/controller/hibernation'
 import { TerminalPane } from '../features/terminal/ui/terminal-pane'
 import { FilePanel } from '../features/files/file-panel'
 import { useTransfers } from '../features/transfers/use-transfers'
@@ -139,11 +147,14 @@ interface Session {
   info: TerminalInfo
   controller: TerminalController
 }
-/** A tab is a host slot in the workspace; it may have no live session after a reload. */
+/** A tab is a host slot in the workspace; it may have no live session after a reload or while hibernated. */
 interface Tab {
   key: string
   host: HostProfile
   session?: Session
+  hibernatedInfo?: TerminalInfo
+  hibernated?: boolean
+  lastActiveAt: number
 }
 type EditorTarget = { terminalID: string; path: string }
 type Connecting = {
@@ -184,9 +195,10 @@ function loadTabSessions(): { hostId: string; terminalId: string }[] {
 
 function saveTabSessions(tabs: Tab[]) {
   try {
-    const entries = tabs
-      .filter((tab) => tab.session)
-      .map((tab) => ({ hostId: tab.host.id, terminalId: tab.session!.info.id }))
+    const entries = tabs.flatMap((tab) => {
+      const info = tabTerminalInfo(tab)
+      return info ? [{ hostId: tab.host.id, terminalId: info.id }] : []
+    })
     localStorage.setItem(TAB_SESSION_STORAGE, JSON.stringify(entries))
   } catch {
     // Ignore storage quota/privacy failures.
@@ -326,6 +338,14 @@ export function Workbench({
   tabsRef.current = tabs
   const slotsRef = useRef(slots)
   slotsRef.current = slots
+  const transfersRef = useRef(transfers.transfers)
+  transfersRef.current = transfers.transfers
+  const uploadRef = useRef(upload)
+  uploadRef.current = upload
+  const broadcastTargetsRef = useRef<ReadonlySet<string>>(new Set())
+  const handleBroadcastTargetsChange = useCallback((selected: ReadonlySet<string>) => {
+    broadcastTargetsRef.current = selected
+  }, [])
 
   const terminalOptions = useMemo(
     () => ({
@@ -442,7 +462,7 @@ export function Workbench({
       }
       if (!match) match = takeByHost(savedTab.hostId)
       const session = match ? sessionForRef.current(match, host, key, true) : undefined
-      restoredTabs.push({ key, host, session })
+      restoredTabs.push({ key, host, session, lastActiveAt: Date.now() })
     }
     const nextSplit = workspace.layout.split
     setTabs(restoredTabs)
@@ -542,9 +562,115 @@ export function Workbench({
     editorDirty.current = false
     setEditor(null)
   }
+  const wakeAndTouchTabs = useCallback((keys: Iterable<string>): Map<string, Session> => {
+    const keySet = new Set(keys)
+    if (keySet.size === 0) return new Map()
+    const now = Date.now()
+    // Create woken controllers outside setTabs so React StrictMode double-renders
+    // never instantiate duplicate WebSockets or leak xterm instances.
+    const { tabs: wokenSnapshot, wokenKeys } = wakeHibernatedTabs(
+      tabsRef.current,
+      keySet,
+      now,
+      (info, host, key, resume) => sessionForRef.current(info, host, key, resume),
+    )
+    const wokenByKey = new Map<string, Session>()
+    for (const key of wokenKeys) {
+      const wokenTab = wokenSnapshot.find((candidate) => candidate.key === key)
+      if (wokenTab?.session) wokenByKey.set(key, wokenTab.session)
+    }
+    const needsTouch = tabsRef.current.some(
+      (tab) => keySet.has(tab.key) && now - tab.lastActiveAt >= 1000,
+    )
+    if (wokenByKey.size === 0 && !needsTouch) return wokenByKey
+    const applyUpdate = (list: Tab[]) =>
+      list.map((tab) => {
+        if (!keySet.has(tab.key)) return tab
+        const woken = wokenByKey.get(tab.key)
+        if (woken) {
+          return {
+            ...tab,
+            session: woken,
+            hibernatedInfo: undefined,
+            hibernated: false,
+            lastActiveAt: now,
+          }
+        }
+        return { ...tab, lastActiveAt: now }
+      })
+    tabsRef.current = applyUpdate(tabsRef.current)
+    setTabs(applyUpdate)
+    return wokenByKey
+  }, [])
+
+  useEffect(() => {
+    if (!commands) broadcastTargetsRef.current = new Set()
+  }, [commands])
+
+  // Ensure any hibernated tab that enters a visible split slot is immediately
+  // woken via backend VT snapshot resume.
+  useEffect(() => {
+    const visibleKeys = slots.filter((key): key is string => Boolean(key))
+    const hasHibernatedVisible = visibleKeys.some((key) => {
+      const tab = tabs.find((candidate) => candidate.key === key)
+      return Boolean(tab?.hibernated && tab.hibernatedInfo && !tab.session)
+    })
+    if (hasHibernatedVisible) {
+      wakeAndTouchTabs(visibleKeys)
+    }
+  }, [slots, tabs, wakeAndTouchTabs])
+
+  // Periodically hibernate idle background tabs outside the hot window by
+  // disposing only their frontend TerminalController (never closing the remote PTY).
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const currentTabs = tabsRef.current
+      if (currentTabs.length === 0) return
+      const visibleKeys = new Set(slotsRef.current.filter((key): key is string => Boolean(key)))
+      const uploadingTerminalIds = new Set<string>()
+      for (const transfer of transfersRef.current) {
+        if (transfer.status === 'queued' || transfer.status === 'uploading') {
+          uploadingTerminalIds.add(transfer.terminalID)
+        }
+      }
+      const pendingUploadId = uploadRef.current?.tab.session?.info.id
+      if (pendingUploadId) uploadingTerminalIds.add(pendingUploadId)
+
+      const { hibernatedKeys } = applyHibernationSweep(currentTabs, {
+        now: Date.now(),
+        visibleKeys,
+        uploadingTerminalIds,
+        broadcastTargetIds: broadcastTargetsRef.current,
+        hotLimit: HOT_TERMINAL_LIMIT,
+        idleMs: HIBERNATION_IDLE_MS,
+      })
+      if (hibernatedKeys.length === 0) return
+      const disposedByKey = new Map<string, TerminalInfo>()
+      for (const key of hibernatedKeys) {
+        const tab = currentTabs.find((candidate) => candidate.key === key)
+        if (tab?.session) disposedByKey.set(key, tab.session.info)
+      }
+      const applyHibernation = (list: Tab[]) =>
+        list.map((tab) => {
+          const info = disposedByKey.get(tab.key)
+          if (!info || tab.session?.info.id !== info.id) return tab
+          return {
+            ...tab,
+            session: undefined,
+            hibernatedInfo: info,
+            hibernated: true,
+          }
+        })
+      tabsRef.current = applyHibernation(currentTabs)
+      setTabs(applyHibernation)
+    }, HIBERNATION_CHECK_INTERVAL_MS)
+    return () => window.clearInterval(timer)
+  }, [])
+
   function focusTab(key: string): boolean {
     if (editor && !canCloseEditor()) return false
     clearEditor()
+    wakeAndTouchTabs([key])
     const placed = placeTab(slots, focusedSlot, key)
     setSlots(placed.slots)
     setFocusedSlot(placed.focusedSlot)
@@ -560,6 +686,7 @@ export function Workbench({
       tabs.map((tab) => tab.key),
       focusedKey,
     )
+    wakeAndTouchTabs(resized.filter((key): key is string => Boolean(key)))
     setSlots(resized)
     setFocusedSlot(Math.max(0, resized.indexOf(focusedKey)))
     setSizes([])
@@ -648,8 +775,8 @@ export function Workbench({
     // so opening a second shell doesn't spawn duplicate +1 shifted listeners.
     const siblingSessionIDs = new Set(
       tabsRef.current
-        .filter((tab) => tab.key !== tabKey && tab.host.id === host.id && tab.session)
-        .map((tab) => tab.session!.info.id),
+        .filter((tab) => tab.key !== tabKey && tab.host.id === host.id && tabTerminalInfo(tab))
+        .map((tab) => tabTerminalInfo(tab)!.id),
     )
     let toRestore = saved
     if (siblingSessionIDs.size > 0) {
@@ -694,7 +821,7 @@ export function Workbench({
   }
 
   function rememberForward(terminalID: string, remotePort: number) {
-    const tab = tabsRef.current.find((item) => item.session?.info.id === terminalID)
+    const tab = tabsRef.current.find((item) => tabTerminalInfo(item)?.id === terminalID)
     if (!tab || isLocalHost(tab.host) || !isPersistableForwardHost(tab.host.id)) return
     const next = recordSavedForward(savedForwardsRef.current, tab.host.id, remotePort)
     savedForwardsRef.current = next
@@ -705,7 +832,7 @@ export function Workbench({
   }
 
   function forgetForward(terminalID: string, remotePort: number) {
-    const tab = tabsRef.current.find((item) => item.session?.info.id === terminalID)
+    const tab = tabsRef.current.find((item) => tabTerminalInfo(item)?.id === terminalID)
     if (!tab || isLocalHost(tab.host) || !isPersistableForwardHost(tab.host.id)) return
     const next = removeSavedForward(savedForwardsRef.current, tab.host.id, remotePort)
     if (next.length === savedForwardsRef.current.length) return
@@ -720,15 +847,28 @@ export function Workbench({
     if (!result.terminal) return
     const key = replaceKey ?? crypto.randomUUID()
     const session = sessionFor(result.terminal, host, key)
-    const previous = tabsRef.current.find((tab) => tab.key === replaceKey)?.session
-    if (previous) {
-      previous.controller.dispose()
-      void api.closeTerminal(previous.info.id).catch(() => undefined)
+    const previousTab = tabsRef.current.find((tab) => tab.key === replaceKey)
+    if (previousTab) {
+      previousTab.session?.controller.dispose()
+      const previousInfo = tabTerminalInfo(previousTab)
+      if (previousInfo) void api.closeTerminal(previousInfo.id).catch(() => undefined)
     }
+    const now = Date.now()
     setTabs((current) =>
       replaceKey && current.some((tab) => tab.key === replaceKey)
-        ? current.map((tab) => (tab.key === replaceKey ? { ...tab, host, session } : tab))
-        : [...current, { key, host, session }],
+        ? current.map((tab) =>
+            tab.key === replaceKey
+              ? {
+                  ...tab,
+                  host,
+                  session,
+                  hibernatedInfo: undefined,
+                  hibernated: false,
+                  lastActiveAt: now,
+                }
+              : tab,
+          )
+        : [...current, { key, host, session, lastActiveAt: now }],
     )
     if (!editor) {
       const placed = placeTab(slotsRef.current, focusedSlot, key)
@@ -854,23 +994,26 @@ export function Workbench({
   async function closeTab(key: string) {
     const tab = tabs.find((candidate) => candidate.key === key)
     if (!tab) return
-    if (tab.session && transfers.pending(tab.session.info.id)) {
+    const info = tabTerminalInfo(tab)
+    if (info && transfers.pending(info.id)) {
       notice('此会话仍有上传任务，请等待完成或在任务抽屉中取消后关闭。')
       return
     }
-    if (tab.session && editor?.terminalID === tab.session.info.id && !canCloseEditor()) return
-    if (tab.session) {
+    if (info && editor?.terminalID === info.id && !canCloseEditor()) return
+    if (info) {
       try {
-        await api.closeTerminal(tab.session.info.id)
+        await api.closeTerminal(info.id)
       } catch (problem) {
         notice(messageOf(problem))
       }
-      tab.session.controller.dispose()
-      if (editor?.terminalID === tab.session.info.id) clearEditor()
+      tab.session?.controller.dispose()
+      if (editor?.terminalID === info.id) clearEditor()
     }
     const order = tabs.map((candidate) => candidate.key)
+    const nextSlots = removeTab(slots, key, order)
+    wakeAndTouchTabs(nextSlots.filter((candidate): candidate is string => Boolean(candidate)))
     setTabs((current) => current.filter((candidate) => candidate.key !== key))
-    setSlots(removeTab(slots, key, order))
+    setSlots(nextSlots)
     setZoomedSlot(null)
   }
 
@@ -1009,11 +1152,12 @@ export function Workbench({
   }, [])
 
   function resumeOldSessions() {
-    const existing = new Set(tabs.map((tab) => tab.session?.info.id))
+    const existing = new Set(tabs.map((tab) => tabTerminalInfo(tab)?.id))
     const targets = (retained.data ?? []).filter(
       (session) => !existing.has(session.id) && !session.attached && session.status !== 'closed',
     )
     if (targets.length === 0) return
+    const now = Date.now()
     const appended: Tab[] = targets.map((info) => {
       const host: HostProfile =
         hostByID.get(info.hostId) ??
@@ -1034,7 +1178,7 @@ export function Workbench({
               updatedAt: info.createdAt,
             })
       const key = crypto.randomUUID()
-      return { key, host, session: sessionFor(info, host, key, true) }
+      return { key, host, session: sessionFor(info, host, key, true), lastActiveAt: now }
     })
     setTabs((current) => [...current, ...appended])
     const placed = placeTab(slotsRef.current, focusedSlot, appended[0].key)
@@ -1043,7 +1187,7 @@ export function Workbench({
   }
 
   async function closeRetained() {
-    const live = new Set(tabs.map((tab) => tab.session?.info.id))
+    const live = new Set(tabs.map((tab) => tabTerminalInfo(tab)?.id))
     await Promise.all(
       (retained.data ?? [])
         .filter((session) => !live.has(session.id))
@@ -1051,7 +1195,7 @@ export function Workbench({
     )
     await queries.invalidateQueries({ queryKey: ['retained'] })
   }
-  const live = new Set(tabs.map((tab) => tab.session?.info.id))
+  const live = new Set(tabs.map((tab) => tabTerminalInfo(tab)?.id))
   const oldSessions = (retained.data ?? []).filter(
     (session) => !live.has(session.id) && !session.attached && session.status !== 'closed',
   )
@@ -1059,7 +1203,7 @@ export function Workbench({
     ['queued', 'uploading'].includes(transfer.status),
   ).length
   const connectedHosts = useMemo(
-    () => new Set(tabs.filter((tab) => tab.session).map((tab) => tab.host.id)),
+    () => new Set(tabs.filter((tab) => Boolean(tabTerminalInfo(tab))).map((tab) => tab.host.id)),
     [tabs],
   )
   const allKnownHosts = useMemo(() => [...sshProfiles, ...hosts], [sshProfiles, hosts])
@@ -1103,7 +1247,14 @@ export function Workbench({
     reconnect: (tab) => void startDirectConnect(tab.host, { replaceKey: tab.key }),
   }
 
-  const handlePaneFocus = useCallback((slot: number) => setFocusedSlot(slot), [])
+  const handlePaneFocus = useCallback(
+    (slot: number) => {
+      setFocusedSlot(slot)
+      const key = slotsRef.current[slot]
+      if (key) wakeAndTouchTabs([key])
+    },
+    [wakeAndTouchTabs],
+  )
   const handlePaneToggleZoom = useCallback(
     (slot: number) => paneActionsRef.current.toggleZoom(slot),
     [],
@@ -1136,7 +1287,19 @@ export function Workbench({
           <span>点击上方标签放入此处，或从左侧连接主机。</span>
         </div>
       )
-    if (!tab.session)
+    if (!tab.session) {
+      if (tab.hibernated && tab.hibernatedInfo) {
+        return (
+          <div
+            className={`pane-empty placeholder ${focused ? 'focused' : ''}`}
+            onMouseDown={() => setFocusedSlot(slot)}
+          >
+            {isLocalHost(tab.host) ? <Terminal size={22} /> : <Server size={22} />}
+            <p>{tab.host.name} · 正在恢复会话…</p>
+            <span>正在从后台 VT 快照恢复终端画面。</span>
+          </div>
+        )
+      }
       return (
         <div
           className={`pane-empty placeholder ${focused ? 'focused' : ''}`}
@@ -1154,6 +1317,7 @@ export function Workbench({
           </button>
         </div>
       )
+    }
     const session = tab.session
     const localTab = isLocalHost(tab.host)
     return (
@@ -1167,6 +1331,7 @@ export function Workbench({
         protocol={localTab ? 'LOCAL' : 'SSH'}
         production={!!tab.host.production}
         focused={focused && !editor}
+        suspended={!!editor}
         canZoom={split !== 'single'}
         zoomed={zoomedSlot === slot}
         allowDrop={!localTab}
@@ -1252,20 +1417,24 @@ export function Workbench({
 
   function openHostProject(host: HostProfile, path: string) {
     const existingTab = tabsRef.current.find((tab) => tab.host.id === host.id)
-    if (existingTab?.session) {
-      const termID = existingTab.session.info.id
+    const existingInfo = existingTab ? tabTerminalInfo(existingTab) : undefined
+    if (existingTab && existingInfo) {
       if (!focusTab(existingTab.key)) return
-      setDirectories((previous) => ({ ...previous, [termID]: path }))
-      setFileReveal((prev) => ({ terminalID: termID, path, serial: (prev?.serial ?? 0) + 1 }))
-      setProjects((previous) => recordProjectVisit(previous, host.id, path))
-      if (filesDock === 'left') {
-        setSidebar(true)
-        chooseSidebarView('files')
-      } else {
-        setFilesVisible(true)
+      const targetSession = tabsRef.current.find((tab) => tab.key === existingTab.key)?.session
+      if (targetSession) {
+        const termID = existingInfo.id
+        setDirectories((previous) => ({ ...previous, [termID]: path }))
+        setFileReveal((prev) => ({ terminalID: termID, path, serial: (prev?.serial ?? 0) + 1 }))
+        setProjects((previous) => recordProjectVisit(previous, host.id, path))
+        if (filesDock === 'left') {
+          setSidebar(true)
+          chooseSidebarView('files')
+        } else {
+          setFilesVisible(true)
+        }
+        scheduleAutoCd(targetSession, path)
+        return
       }
-      scheduleAutoCd(existingTab.session, path)
-      return
     }
     pendingProjectRef.current = { hostId: host.id, path }
     void startDirectConnect(host, { replaceKey: existingTab?.key })
@@ -1317,7 +1486,13 @@ export function Workbench({
       subtitle: isLocalHost(tab.host)
         ? '本地终端 (Shell)'
         : `${tab.host.username}@${tab.host.hostname}:${tab.host.port}`,
-      badge: tab.session ? (tab.key === focusedKey ? '当前' : '活跃') : '未连接',
+      badge: tab.session
+        ? tab.key === focusedKey
+          ? '当前'
+          : '活跃'
+        : tab.hibernatedInfo
+          ? '休眠'
+          : '未连接',
       run: () => focusTab(tab.key),
     })),
     ...projects
@@ -1703,7 +1878,7 @@ export function Workbench({
                   title: tab.host.name,
                   color: tab.host.color,
                   production: !!tab.host.production,
-                  connected: !!tab.session,
+                  connected: Boolean(tabTerminalInfo(tab)),
                   visible: slots.includes(tab.key),
                   focused: tab.key === focusedKey,
                 }))}
@@ -2018,7 +2193,9 @@ export function Workbench({
           active={activeTarget}
           targets={commandTargets}
           onModeChange={setCommands}
+          onBroadcastTargetsChange={handleBroadcastTargetsChange}
           onClose={() => {
+            broadcastTargetsRef.current = new Set()
             setCommands(null)
             activeSession?.controller.focus()
           }}
@@ -2037,7 +2214,7 @@ export function Workbench({
           onNavigate={setPeekTarget}
           onOpenInFiles={(directory) => {
             const targetTab = tabsRef.current.find(
-              (item) => item.session?.info.id === peekTarget.terminalID,
+              (item) => tabTerminalInfo(item)?.id === peekTarget.terminalID,
             )
             if (targetTab && !focusTab(targetTab.key)) return
             setDirectories((previous) => ({ ...previous, [peekTarget.terminalID]: directory }))
@@ -2056,19 +2233,19 @@ export function Workbench({
           onInsertPath={(path) => insertPathIntoTerminal(peekTarget.terminalID, path, true)}
           onOpenInVSCode={(directory) => {
             const targetTab = tabsRef.current.find(
-              (item) => item.session?.info.id === peekTarget.terminalID,
+              (item) => tabTerminalInfo(item)?.id === peekTarget.terminalID,
             )
             if (targetTab) openInVSCode(targetTab.host, directory, notice)
           }}
           isPathPinned={(path) => {
             const targetTab = tabsRef.current.find(
-              (item) => item.session?.info.id === peekTarget.terminalID,
+              (item) => tabTerminalInfo(item)?.id === peekTarget.terminalID,
             )
             return targetTab ? isProjectPinned(projects, targetTab.host.id, path) : false
           }}
           onTogglePinProject={(path) => {
             const targetTab = tabsRef.current.find(
-              (item) => item.session?.info.id === peekTarget.terminalID,
+              (item) => tabTerminalInfo(item)?.id === peekTarget.terminalID,
             )
             if (!targetTab) return
             togglePinForHost(targetTab.host.id, path)

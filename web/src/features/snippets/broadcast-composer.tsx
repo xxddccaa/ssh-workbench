@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
+import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { Check, CircleAlert, CircleMinus, Eye, PencilLine, Send, TriangleAlert } from 'lucide-react'
 import type { Snippet } from '../../shared/api/types'
 import {
@@ -41,11 +41,13 @@ export function BroadcastComposer({
   targets,
   snippets,
   prefill,
+  onSelectedChange,
   onClose,
 }: {
   targets: readonly Sendable[]
   snippets: readonly Snippet[]
   prefill?: Prefill
+  onSelectedChange?: (selected: ReadonlySet<string>) => void
   onClose: () => void
 }) {
   const [command, setCommand] = useState(prefill?.command ?? '')
@@ -58,6 +60,12 @@ export function BroadcastComposer({
   const sent = useRef(new WeakSet<BroadcastPlan>())
   const counterID = useId()
   const targetsHeadingID = useId()
+
+  useEffect(() => {
+    onSelectedChange?.(selected)
+  }, [selected, onSelectedChange])
+
+  useEffect(() => () => onSelectedChange?.(new Set()), [onSelectedChange])
 
   // "用于广播" from the snippet tab replaces the draft and returns to editing; it never sends.
   if (prefill && prefill.serial !== appliedPrefill) {

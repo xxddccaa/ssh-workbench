@@ -22,6 +22,7 @@ export const TerminalPane = memo(function TerminalPane({
   protocol = 'SSH',
   production,
   focused,
+  suspended = false,
   canZoom = false,
   zoomed = false,
   allowDrop = false,
@@ -40,6 +41,7 @@ export const TerminalPane = memo(function TerminalPane({
   protocol?: string
   production: boolean
   focused: boolean
+  suspended?: boolean
   canZoom?: boolean
   zoomed?: boolean
   allowDrop?: boolean
@@ -57,17 +59,25 @@ export const TerminalPane = memo(function TerminalPane({
   const notice = useNotice()
   const status = useSyncExternalStore(controller.subscribe, controller.snapshot)
   const exit = controller.exitState()
+  const suspendedRef = useRef(suspended)
+  suspendedRef.current = suspended
   useEffect(() => {
     if (!container.current) return
+    if (suspendedRef.current) controller.suspendRendering()
     controller.mount(container.current)
     return () => controller.unmount()
   }, [controller])
   useEffect(() => {
-    if (focused) {
+    if (suspended) controller.suspendRendering()
+    else controller.resumeRendering()
+  }, [suspended, controller])
+  useEffect(() => {
+    if (focused && !suspended) {
+      controller.touchWebgl()
       controller.resize()
       controller.focus()
     }
-  }, [focused, controller])
+  }, [focused, suspended, controller])
   useEffect(() => {
     if (searchRequest > 0 && focused) setFind(true)
   }, [searchRequest, focused])

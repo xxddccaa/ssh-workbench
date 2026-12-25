@@ -37,12 +37,14 @@ export function SnippetPanel({
   active,
   targets,
   onModeChange,
+  onBroadcastTargetsChange,
   onClose,
 }: {
   mode: Mode
   active?: CommandTarget
   targets: CommandTarget[]
   onModeChange: (mode: Mode) => void
+  onBroadcastTargetsChange?: (selected: ReadonlySet<string>) => void
   onClose: () => void
 }) {
   const snippets = useQuery({ queryKey: ['snippets'], queryFn: api.snippets })
@@ -139,6 +141,7 @@ export function SnippetPanel({
           targets={targets}
           snippets={snippets.data ?? []}
           prefill={prefill}
+          onSelectedChange={onBroadcastTargetsChange}
           onClose={close}
         />
       </div>
