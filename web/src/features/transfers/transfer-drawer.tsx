@@ -106,7 +106,7 @@ export function TransferDrawer({
                 >
                   <X size={15} />
                 </button>
-              ) : transfer.status !== 'done' ? (
+              ) : transfer.status === 'error' ? (
                 <button
                   className="icon-button"
                   aria-label={`重试上传 ${transfer.name}`}
