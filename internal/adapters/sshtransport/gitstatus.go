@@ -19,8 +19,11 @@ func (connector *Connector) ProbeGitStatus(ctx context.Context, target connectio
 	if target.Local {
 		return connector.probeLocalGitStatus(ctx, directory)
 	}
-	if strings.ContainsAny(directory, "\r\n") {
+	if strings.ContainsAny(directory, "\x00\r\n") {
 		return files.GitProbeResult{IsRepo: false}, nil
+	}
+	if directory == "" {
+		directory = "."
 	}
 	shared, ok := target.Shared.(*lease)
 	if !ok || !shared.Alive() {
@@ -43,10 +46,20 @@ func (connector *Connector) ProbeGitStatus(ctx context.Context, target connectio
 	if err != nil {
 		return files.GitProbeResult{IsRepo: false}, nil
 	}
-	if err := session.Start(files.BuildGitStatusCommand(directory)); err != nil {
+	stdin, err := session.StdinPipe()
+	if err != nil {
+		return files.GitProbeResult{IsRepo: false}, nil
+	}
+	if err := session.Start(files.BuildGitStatusCommand()); err != nil {
+		_ = stdin.Close()
 		// Remote servers may disallow exec (e.g. SFTP-only): degrade gracefully.
 		return files.GitProbeResult{IsRepo: false}, nil
 	}
+	if _, err := io.WriteString(stdin, directory+"\n"); err != nil {
+		_ = stdin.Close()
+		return files.GitProbeResult{IsRepo: false}, nil
+	}
+	_ = stdin.Close()
 	raw, _ := io.ReadAll(io.LimitReader(stdout, files.GitStatusOutputLimit+1))
 	truncated := false
 	if len(raw) > files.GitStatusOutputLimit {
