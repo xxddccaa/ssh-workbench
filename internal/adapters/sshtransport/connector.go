@@ -224,6 +224,10 @@ func (connector *Connector) dial(ctx context.Context, target connections.Target)
 				connection, err = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext(ctx, "tcp", hop.Host.Address())
 			}
 		} else {
+			if strings.TrimSpace(hop.Host.ProxyCommand) != "" {
+				transport.Close()
+				return nil, describe(role, fault.New(400, "proxy_command_unsupported_on_hop", "多跳连接中非首跳不支持本地 ProxyCommand，请移除该跳的 ProxyCommand 配置。"))
+			}
 			connection, err = previous.DialContext(ctx, "tcp", hop.Host.Address())
 		}
 		if err != nil {
@@ -542,11 +546,11 @@ func (connector *Connector) authMethods(ctx context.Context, role string, hop co
 		}
 		return []ssh.AuthMethod{ssh.Password(password), ssh.KeyboardInteractive(answerPasswordPrompt)}, false, nil
 	case hosts.AuthKey:
-		signer, err := connector.signer(hop)
+		signers, err := connector.signers(hop)
 		if err != nil {
 			return nil, false, err
 		}
-		return []ssh.AuthMethod{ssh.PublicKeys(signer)}, false, nil
+		return []ssh.AuthMethod{ssh.PublicKeys(signers...)}, false, nil
 	case hosts.AuthAgent:
 		if !connector.options.AllowAgent {
 			return nil, false, fault.New(403, "agent_disabled", "远程模式下默认禁止使用服务端 SSH agent。")
@@ -702,22 +706,70 @@ func parsePrivateKey(material []byte, passphrase string) (ssh.Signer, error) {
 	return signer, nil
 }
 
-func (connector *Connector) signer(hop connections.Hop) (ssh.Signer, error) {
-	material := []byte(hop.Credentials.PrivateKey)
-	if len(material) == 0 && hop.Host.IdentityFile != "" {
-		if !connector.options.LocalFiles {
-			return nil, fault.New(403, "identity_file_disabled", "远程模式不读取服务端本机私钥文件，请在连接时选择私钥。")
+func (connector *Connector) signers(hop connections.Hop) ([]ssh.Signer, error) {
+	var signers []ssh.Signer
+	seenKeys := map[string]bool{}
+	addSigner := func(signer ssh.Signer) {
+		if signer == nil {
+			return
 		}
-		var err error
-		material, err = readIdentityFile(hop.Host.IdentityFile)
+		keyBytes := string(signer.PublicKey().Marshal())
+		if seenKeys[keyBytes] {
+			return
+		}
+		seenKeys[keyBytes] = true
+		signers = append(signers, signer)
+	}
+	hasInline := len(hop.Credentials.PrivateKey) > 0
+	if hasInline {
+		signer, err := parsePrivateKey([]byte(hop.Credentials.PrivateKey), hop.Credentials.Passphrase)
 		if err != nil {
 			return nil, err
 		}
+		addSigner(signer)
 	}
-	if len(material) == 0 {
+	configuredPaths := collectIdentityPaths(hop.Host)
+	if !hasInline && len(configuredPaths) == 0 {
 		return nil, fault.New(400, "private_key_required", "请选择私钥文件。")
 	}
-	return parsePrivateKey(material, hop.Credentials.Passphrase)
+	if len(configuredPaths) > 0 && !connector.options.LocalFiles {
+		if hasInline {
+			return signers, nil
+		}
+		return nil, fault.New(403, "identity_file_disabled", "远程模式不读取服务端本机私钥文件，请在连接时选择私钥。")
+	}
+	var firstErr error
+	var passphraseErr error
+	for _, path := range configuredPaths {
+		material, err := readIdentityFile(path)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		signer, err := parsePrivateKey(material, hop.Credentials.Passphrase)
+		if err != nil {
+			if fault.As(err).Code == "passphrase_required" && passphraseErr == nil {
+				passphraseErr = err
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		addSigner(signer)
+	}
+	if len(signers) > 0 {
+		return signers, nil
+	}
+	if passphraseErr != nil {
+		return nil, passphraseErr
+	}
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return nil, fault.New(400, "private_key_required", "请选择私钥文件。")
 }
 
 // plainPasswordPrompt accepts "Password:" and "user@host's password:" but not
