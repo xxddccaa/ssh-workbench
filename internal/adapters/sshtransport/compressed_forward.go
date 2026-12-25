@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"sshworkbench/internal/connections"
+	"sshworkbench/internal/fault"
 	"sshworkbench/internal/hosts"
 	"sshworkbench/internal/tunnels"
 )
@@ -259,7 +260,18 @@ func (f *compressedForwarder) markClosed() {
 	})
 }
 
-func (f *compressedForwarder) DialContext(ctx context.Context, _, _ string) (net.Conn, error) {
+func (f *compressedForwarder) DialContext(ctx context.Context, _, address string) (net.Conn, error) {
+	if address != "" {
+		if host, _, err := net.SplitHostPort(address); err == nil {
+			trimmed := strings.Trim(strings.TrimSpace(host), "[]")
+			if zone := strings.IndexByte(trimmed, '%'); zone >= 0 {
+				trimmed = trimmed[:zone]
+			}
+			if ip := net.ParseIP(trimmed); ip != nil && ip.To4() == nil {
+				return nil, fault.New(502, "tunnel_target_refused", "compressed IPv4 forwarder does not target IPv6")
+			}
+		}
+	}
 	return f.dialer.DialContext(ctx, "tcp", f.relayAddr)
 }
 

@@ -10,12 +10,27 @@ import (
 
 // ListeningPort describes a TCP listening socket discovered on a remote host.
 type ListeningPort struct {
-	Port      int    `json:"port"`
-	BindAddr  string `json:"bindAddr"`
-	Process   string `json:"process,omitempty"`
-	LocalOnly bool   `json:"localOnly"`
-	ForwardID string `json:"forwardId,omitempty"`
-	LocalPort int    `json:"localPort,omitempty"`
+	Port      int      `json:"port"`
+	BindAddr  string   `json:"bindAddr"`
+	Process   string   `json:"process,omitempty"`
+	LocalOnly bool     `json:"localOnly"`
+	ForwardID string   `json:"forwardId,omitempty"`
+	LocalPort int      `json:"localPort,omitempty"`
+	bindAddrs []string
+}
+
+func (p ListeningPort) observedBindAddrs() []string {
+	if len(p.bindAddrs) > 0 {
+		out := make([]string, 0, len(p.bindAddrs))
+		for _, addr := range p.bindAddrs {
+			out = appendUniqueBindAddr(out, addr)
+		}
+		return out
+	}
+	if normalized := normalizeBindAddr(p.BindAddr); normalized != "" {
+		return []string{normalized}
+	}
+	return nil
 }
 
 var processNamePattern = regexp.MustCompile(`\(\("([^"]+)"`)
@@ -196,12 +211,80 @@ func splitListenEndpoint(raw string) (string, int, bool) {
 	return host, int(portValue), true
 }
 
+func normalizeBindAddr(bindAddr string) string {
+	trimmed := strings.Trim(strings.TrimSpace(bindAddr), "[]")
+	if zone := strings.IndexByte(trimmed, '%'); zone >= 0 {
+		trimmed = trimmed[:zone]
+	}
+	return trimmed
+}
+
+func appendUniqueBindAddr(addrs []string, addr string) []string {
+	normalized := normalizeBindAddr(addr)
+	if normalized == "" {
+		return addrs
+	}
+	for _, existing := range addrs {
+		if existing == normalized {
+			return addrs
+		}
+	}
+	return append(addrs, normalized)
+}
+
+func isIPv6BindAddr(bindAddr string) bool {
+	ip := net.ParseIP(normalizeBindAddr(bindAddr))
+	return ip != nil && ip.To4() == nil
+}
+
+func isExplicitIPv4BindAddr(bindAddr string) bool {
+	switch normalizeBindAddr(bindAddr) {
+	case "127.0.0.1", "0.0.0.0":
+		return true
+	default:
+		return false
+	}
+}
+
 func isLoopbackBind(host string) bool {
-	if host == "localhost" {
+	normalized := normalizeBindAddr(host)
+	if normalized == "localhost" {
 		return true
 	}
-	ip := net.ParseIP(host)
+	ip := net.ParseIP(normalized)
 	return ip != nil && ip.IsLoopback()
+}
+
+func bindAddrPriority(addr string) (scopeRank int, familyRank int, value string) {
+	normalized := normalizeBindAddr(addr)
+	if normalized == "" {
+		return 2, 0, ""
+	}
+	if isLoopbackBind(normalized) {
+		scopeRank = 1
+	}
+	ip := net.ParseIP(normalized)
+	switch {
+	case ip != nil && ip.To4() != nil:
+		familyRank = 0
+	case ip == nil:
+		familyRank = 1
+	default:
+		familyRank = 2
+	}
+	return scopeRank, familyRank, normalized
+}
+
+func preferBindAddr(candidate, current string) bool {
+	cs, cf, cv := bindAddrPriority(candidate)
+	os, of, ov := bindAddrPriority(current)
+	if cs != os {
+		return cs < os
+	}
+	if cf != of {
+		return cf < of
+	}
+	return cv < ov
 }
 
 func normalizePorts(raw []ListeningPort) []ListeningPort {
@@ -210,22 +293,40 @@ func normalizePorts(raw []ListeningPort) []ListeningPort {
 		if entry.Port < 1 || entry.Port > 65535 {
 			continue
 		}
+		entry.BindAddr = normalizeBindAddr(entry.BindAddr)
+		addrs := entry.observedBindAddrs()
 		existing, exists := byPort[entry.Port]
 		if !exists {
+			entry.bindAddrs = addrs
 			byPort[entry.Port] = entry
 			continue
 		}
 		if existing.Process == "" && entry.Process != "" {
 			existing.Process = entry.Process
 		}
-		if !entry.LocalOnly {
-			existing.LocalOnly = false
+		for _, addr := range addrs {
+			existing.bindAddrs = appendUniqueBindAddr(existing.bindAddrs, addr)
+		}
+		existing.LocalOnly = existing.LocalOnly && entry.LocalOnly
+		if preferBindAddr(entry.BindAddr, existing.BindAddr) {
 			existing.BindAddr = entry.BindAddr
 		}
 		byPort[entry.Port] = existing
 	}
 	ports := make([]ListeningPort, 0, len(byPort))
 	for _, entry := range byPort {
+		if len(entry.bindAddrs) > 1 {
+			sort.Strings(entry.bindAddrs)
+		}
+		if len(entry.bindAddrs) > 0 {
+			best := entry.bindAddrs[0]
+			for _, addr := range entry.bindAddrs[1:] {
+				if preferBindAddr(addr, best) {
+					best = addr
+				}
+			}
+			entry.BindAddr = best
+		}
 		ports = append(ports, entry)
 	}
 	sort.Slice(ports, func(i, j int) bool { return ports[i].Port < ports[j].Port })

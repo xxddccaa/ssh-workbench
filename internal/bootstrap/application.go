@@ -301,13 +301,16 @@ func Compose(ctx context.Context, store *sqlite.Store, options Options) (httpapi
 	hostService.AddReferences(tunnelService)
 	secrets := vault.New(store, keyring)
 	credentialService := credentials.New(secrets, store, hostService)
-	importService := imports.New(hostService, allowAgent)
+	importService := imports.New(hostService, allowAgent, localFiles)
 	var sshConfigResolver launch.SSHConfigResolver
 	if localFiles {
 		sshConfigResolver = importService
 	}
 	fileService := files.NewWithGitProber(connector, connector, terminalService)
 	terminalService.OnSessionClose(fileService.EvictTerminal)
+	terminalService.OnSessionClose(func(sessionID string) {
+		sessionForwards.EvictTerminal("", sessionID)
+	})
 	services := httpapi.Services{
 		Hosts:           hostService,
 		Trust:           verifier,

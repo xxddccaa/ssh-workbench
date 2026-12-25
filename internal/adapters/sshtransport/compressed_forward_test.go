@@ -1,11 +1,16 @@
 package sshtransport
 
 import (
+	"context"
+	"net"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"sshworkbench/internal/connections"
+	"sshworkbench/internal/fault"
 	"sshworkbench/internal/hosts"
 )
 
@@ -148,4 +153,59 @@ func TestBuildCompressedSSHArgs(test *testing.T) {
 			test.Fatalf("portDiscoveryScript must be a single-line sh -c script for fish/csh/tcsh compatibility")
 		}
 	})
+}
+
+func TestCompressedForwarderRejectsIPv6Target(test *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		test.Fatal(err)
+	}
+	defer listener.Close()
+
+	var accepted atomic.Int64
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			_ = conn.Close()
+		}
+	}()
+
+	fwd := &compressedForwarder{
+		relayAddr: listener.Addr().String(),
+		dialer:    net.Dialer{Timeout: time.Second},
+		closed:    make(chan struct{}),
+		exited:    make(chan struct{}),
+	}
+
+	for _, addr := range []string{"[::1]:5173", "[::]:8080", "[fe80::1%en0]:3000"} {
+		conn, err := fwd.DialContext(context.Background(), "tcp", addr)
+		if conn != nil {
+			_ = conn.Close()
+			test.Fatalf("expected IPv6 target %q to be rejected", addr)
+		}
+		problem := fault.As(err)
+		if problem == nil || problem.Code != "tunnel_target_refused" {
+			test.Fatalf("expected tunnel_target_refused for %q, got %v", addr, err)
+		}
+	}
+	if got := accepted.Load(); got != 0 {
+		test.Fatalf("expected zero relay connections for IPv6 targets, got %d", got)
+	}
+
+	conn, err := fwd.DialContext(context.Background(), "tcp", "127.0.0.1:5173")
+	if err != nil {
+		test.Fatalf("expected IPv4 target to dial relay, got %v", err)
+	}
+	_ = conn.Close()
+	_ = listener.Close()
+	<-done
+	if got := accepted.Load(); got != 1 {
+		test.Fatalf("expected exactly one relay connection for IPv4 target, got %d", got)
+	}
 }

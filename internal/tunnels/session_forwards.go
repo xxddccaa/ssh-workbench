@@ -120,7 +120,7 @@ type SessionForwards struct {
 	targets    TargetLookup
 	adapter    SessionPortAdapter
 	runtimes   map[string]*sessionForwardRuntime
-	discovered map[sessionKey]map[int]string
+	discovered map[sessionKey]map[int][]string
 	closed     bool
 }
 
@@ -130,39 +130,50 @@ func NewSessionForwards(ctx context.Context, targets TargetLookup, adapter Sessi
 		targets:    targets,
 		adapter:    adapter,
 		runtimes:   make(map[string]*sessionForwardRuntime),
-		discovered: make(map[sessionKey]map[int]string),
+		discovered: make(map[sessionKey]map[int][]string),
 	}
 }
 
-func isIPv6BindAddr(bindAddr string) bool {
-	trimmed := strings.Trim(strings.TrimSpace(bindAddr), "[]")
-	if zone := strings.IndexByte(trimmed, '%'); zone >= 0 {
-		trimmed = trimmed[:zone]
+func classifyPortBinds(binds []string) (allowSessionForwarder bool, preferIPv6 bool) {
+	hasExplicitIPv4 := false
+	hasIPv6 := false
+	for _, bind := range binds {
+		if isExplicitIPv4BindAddr(bind) {
+			hasExplicitIPv4 = true
+		} else if isIPv6BindAddr(bind) {
+			hasIPv6 = true
+		}
 	}
-	ip := net.ParseIP(trimmed)
-	return ip != nil && ip.To4() == nil
+	return hasExplicitIPv4, hasIPv6 && !hasExplicitIPv4
 }
 
 func (sf *SessionForwards) cacheDiscoveredPorts(owner, terminalID string, ports []ListeningPort) {
 	key := sessionKey{owner: owner, terminalID: terminalID}
-	binds := make(map[int]string, len(ports))
+	binds := make(map[int][]string, len(ports))
 	for _, p := range ports {
-		binds[p.Port] = p.BindAddr
+		existing := binds[p.Port]
+		for _, addr := range p.observedBindAddrs() {
+			existing = appendUniqueBindAddr(existing, addr)
+		}
+		if len(existing) > 0 {
+			sort.Strings(existing)
+			binds[p.Port] = existing
+		}
 	}
 	sf.mu.Lock()
 	if !sf.closed {
 		if sf.discovered == nil {
-			sf.discovered = make(map[sessionKey]map[int]string)
+			sf.discovered = make(map[sessionKey]map[int][]string)
 		}
 		sf.discovered[key] = binds
 	}
 	sf.mu.Unlock()
 }
 
-func (sf *SessionForwards) discoveredBindLocked(owner, terminalID string, port int) string {
+func (sf *SessionForwards) discoveredBindsLocked(owner, terminalID string, port int) []string {
 	binds := sf.discovered[sessionKey{owner: owner, terminalID: terminalID}]
 	if binds == nil {
-		return ""
+		return nil
 	}
 	return binds[port]
 }
@@ -273,12 +284,14 @@ func (sf *SessionForwards) Start(ctx context.Context, owner, terminalID string, 
 			return view, nil
 		}
 	}
-	preferIPv6 := isIPv6BindAddr(sf.discoveredBindLocked(owner, terminalID, remotePort))
+	allowSessionForwarder, _ := classifyPortBinds(sf.discoveredBindsLocked(owner, terminalID, remotePort))
 	sf.mu.Unlock()
 
 	var forwarder Forwarder
-	if portAware, ok := sf.adapter.(SessionForwardAdapter); ok && !preferIPv6 {
+	usedSessionForwarder := false
+	if portAware, ok := sf.adapter.(SessionForwardAdapter); ok && allowSessionForwarder {
 		forwarder, err = portAware.OpenSessionForwarder(ctx, target, remotePort)
+		usedSessionForwarder = true
 	} else {
 		forwarder, err = sf.adapter.OpenSharedForwarder(target)
 	}
@@ -328,7 +341,10 @@ func (sf *SessionForwards) Start(ctx context.Context, owner, terminalID string, 
 			return view, nil
 		}
 	}
-	runtime.preferIPv6.Store(isIPv6BindAddr(sf.discoveredBindLocked(owner, terminalID, remotePort)))
+	if !usedSessionForwarder {
+		_, preferIPv6 := classifyPortBinds(sf.discoveredBindsLocked(owner, terminalID, remotePort))
+		runtime.preferIPv6.Store(preferIPv6)
+	}
 	sf.runtimes[runtime.id] = runtime
 	sf.mu.Unlock()
 
@@ -498,6 +514,26 @@ func (sf *SessionForwards) Stop(owner, terminalID, forwardID string) error {
 	sf.mu.Unlock()
 	sf.stopRuntime(r)
 	return nil
+}
+
+// EvictTerminal removes cached port-discovery bindings for a closed terminal.
+// When owner is empty, every entry matching terminalID across owners is removed
+// (terminal IDs are globally unique), matching terminals.Service.OnSessionClose.
+func (sf *SessionForwards) EvictTerminal(owner, terminalID string) {
+	if terminalID == "" {
+		return
+	}
+	sf.mu.Lock()
+	defer sf.mu.Unlock()
+	if owner != "" {
+		delete(sf.discovered, sessionKey{owner: owner, terminalID: terminalID})
+		return
+	}
+	for key := range sf.discovered {
+		if key.terminalID == terminalID {
+			delete(sf.discovered, key)
+		}
+	}
 }
 
 func (sf *SessionForwards) CloseOwner(owner string) {
