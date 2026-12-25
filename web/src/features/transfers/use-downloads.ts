@@ -578,8 +578,22 @@ export async function executeDownload(
           const { done, value } = await reader.read()
           if (done) break
           if (value && value.byteLength > 0) {
-            chunks.push(new Uint8Array(value))
             loadedBytes += value.byteLength
+            if (loadedBytes > streamThresholdBytes) {
+              chunks.length = 0
+              await reader.cancel().catch(() => undefined)
+              if (signal.aborted) {
+                return {
+                  status: 'cancelled',
+                  name: filename,
+                  loadedBytes,
+                  totalBytes: effectiveTotalBytes,
+                  percent: computeDownloadPercent(loadedBytes, effectiveTotalBytes),
+                }
+              }
+              return fallbackToDirectDownload(null, filename, effectiveTotalBytes)
+            }
+            chunks.push(new Uint8Array(value))
             const percent = computeDownloadPercent(loadedBytes, effectiveTotalBytes)
             const currentTime = now()
             if (percent === 100 || lastPublish === 0 || currentTime - lastPublish >= throttleMs) {

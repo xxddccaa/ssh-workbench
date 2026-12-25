@@ -111,7 +111,7 @@ export function QuickPeekModal({
   onOpenInEditor: (path: string) => void
   onInsertPath?: (path: string) => void
   onOpenInVSCode?: (directory: string) => void
-  onDownload?: (path: string, name?: string) => void
+  onDownload?: (path: string, name?: string, size?: number) => void
   isPathPinned?: (path: string) => boolean
   onTogglePinProject?: (path: string) => void
   onClose: () => void
@@ -450,7 +450,7 @@ export function QuickPeekModal({
                 <button
                   type="button"
                   className="button secondary small"
-                  onClick={() => onDownload(data.path, data.name)}
+                  onClick={() => onDownload(data.path, data.name, data.size)}
                 >
                   <Download size={13} />
                   下载
@@ -544,7 +544,7 @@ export function QuickPeekModal({
                   <button
                     type="button"
                     className="button primary small"
-                    onClick={() => onDownload(data.path, data.name)}
+                    onClick={() => onDownload(data.path, data.name, data.size)}
                   >
                     <Download size={14} />
                     下载文件

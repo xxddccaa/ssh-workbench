@@ -699,6 +699,158 @@ describe('executeDownload & createDownloadManager', () => {
     expect(progressUpdates.map((item) => item.percent)).toEqual([0, 40, 100, 100])
   })
 
+  it('falls back to direct download mid-stream when an unknown-size stream exceeds streamThresholdBytes', async () => {
+    const events: string[] = []
+    const chunks = [new Uint8Array(6), new Uint8Array(4), new Uint8Array(1), new Uint8Array(4)]
+    let readCount = 0
+    const readerCancel = vi.fn(async () => {
+      events.push('reader.cancel')
+    })
+    const releaseLock = vi.fn(() => {
+      events.push('reader.releaseLock')
+    })
+    const reader = {
+      read: vi.fn(async () => {
+        const index = readCount
+        readCount += 1
+        events.push(`reader.read:${index + 1}`)
+        if (index < chunks.length) {
+          return { done: false, value: chunks[index] }
+        }
+        return { done: true, value: undefined }
+      }),
+      cancel: readerCancel,
+      releaseLock,
+    }
+    const bodyCancel = vi.fn(async () => {
+      events.push('body.cancel')
+      throw new TypeError('Cannot cancel a locked stream')
+    })
+    const createObjectURL = vi.fn(() => 'blob:should-not-exist')
+    const saveObjectURL = vi.fn()
+    const saveDirectURL = vi.fn(() => {
+      events.push('saveDirectURL')
+    })
+    const showSaveFilePicker = vi.fn()
+
+    const result = await executeDownload(
+      {
+        url: '/api/v1/terminals/t1/archive?path=%2Fopt%2Fbig',
+        fallbackName: 'fallback.zip',
+        signal: new AbortController().signal,
+      },
+      {
+        streamThresholdBytes: 10,
+        throttleMs: 0,
+        fetchImpl: vi.fn(
+          async () =>
+            ({
+              ok: true,
+              status: 200,
+              headers: new Headers({
+                'Content-Type': 'application/zip',
+                'Content-Disposition': 'attachment; filename="folder.zip"',
+              }),
+              body: {
+                getReader: () => reader,
+                cancel: bodyCancel,
+              },
+            }) as unknown as Response,
+        ),
+        showSaveFilePicker,
+        createObjectURL,
+        saveObjectURL,
+        saveDirectURL,
+      },
+    )
+
+    expect(result).toEqual({
+      status: 'done',
+      name: 'folder.zip',
+      loadedBytes: 0,
+      totalBytes: null,
+      percent: null,
+    })
+    expect(readCount).toBe(3)
+    expect(readerCancel).toHaveBeenCalledTimes(1)
+    expect(bodyCancel).not.toHaveBeenCalled()
+    expect(releaseLock).toHaveBeenCalledTimes(1)
+    expect(showSaveFilePicker).not.toHaveBeenCalled()
+    expect(createObjectURL).not.toHaveBeenCalled()
+    expect(saveObjectURL).not.toHaveBeenCalled()
+    expect(saveDirectURL).toHaveBeenCalledWith(
+      '/api/v1/terminals/t1/archive?path=%2Fopt%2Fbig',
+      'folder.zip',
+    )
+    expect(events).toEqual([
+      'reader.read:1',
+      'reader.read:2',
+      'reader.read:3',
+      'reader.cancel',
+      'saveDirectURL',
+      'reader.releaseLock',
+    ])
+  })
+
+  it('returns cancelled instead of falling back when aborted while crossing streamThresholdBytes', async () => {
+    const controller = new AbortController()
+    let readCount = 0
+    const readerCancel = vi.fn(async () => undefined)
+    const releaseLock = vi.fn()
+    const reader = {
+      read: vi.fn(async () => {
+        readCount += 1
+        if (readCount === 1) {
+          controller.abort()
+          return { done: false, value: new Uint8Array(12) }
+        }
+        return { done: true, value: undefined }
+      }),
+      cancel: readerCancel,
+      releaseLock,
+    }
+    const createObjectURL = vi.fn(() => 'blob:should-not-exist')
+    const saveObjectURL = vi.fn()
+    const saveDirectURL = vi.fn()
+
+    const result = await executeDownload(
+      {
+        url: '/api/v1/terminals/t1/archive?path=%2Fopt%2Fbig',
+        fallbackName: 'folder.zip',
+        signal: controller.signal,
+      },
+      {
+        streamThresholdBytes: 10,
+        fetchImpl: vi.fn(
+          async () =>
+            ({
+              ok: true,
+              status: 200,
+              headers: new Headers({ 'Content-Type': 'application/zip' }),
+              body: { getReader: () => reader },
+            }) as unknown as Response,
+        ),
+        createObjectURL,
+        saveObjectURL,
+        saveDirectURL,
+      },
+    )
+
+    expect(result).toEqual({
+      status: 'cancelled',
+      name: 'folder.zip',
+      loadedBytes: 12,
+      totalBytes: null,
+      percent: null,
+    })
+    expect(readCount).toBe(1)
+    expect(readerCancel).toHaveBeenCalled()
+    expect(releaseLock).toHaveBeenCalledTimes(1)
+    expect(saveDirectURL).not.toHaveBeenCalled()
+    expect(createObjectURL).not.toHaveBeenCalled()
+    expect(saveObjectURL).not.toHaveBeenCalled()
+  })
+
   it('intercepts non-2xx JSON and non-JSON errors without calling createObjectURL or save trigger', async () => {
     const createObjectURL = vi.fn(() => 'blob:should-not-happen')
     const revokeObjectURL = vi.fn()

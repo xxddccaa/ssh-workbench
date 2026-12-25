@@ -2000,6 +2000,7 @@ export function Workbench({
             path: entry.path,
             kind: entry.directory ? 'archive' : 'file',
             name: entry.name,
+            size: entry.directory ? undefined : entry.size,
           })
           setDrawer('transfers')
         }}
@@ -2530,13 +2531,14 @@ export function Workbench({
             )
             if (targetTab) openInVSCode(targetTab.host, directory, notice)
           }}
-          onDownload={(path, name) => {
+          onDownload={(path, name, size) => {
             downloads.start({
               terminalID: peekTarget.terminalID,
               host: peekTarget.hostName,
               path,
               kind: 'file',
               name,
+              size,
             })
             setDrawer('transfers')
           }}

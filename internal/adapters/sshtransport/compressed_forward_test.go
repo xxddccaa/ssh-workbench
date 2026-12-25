@@ -163,6 +163,7 @@ func TestCompressedForwarderRejectsIPv6Target(test *testing.T) {
 	defer listener.Close()
 
 	var accepted atomic.Int64
+	acceptedCh := make(chan struct{}, 1)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -172,6 +173,10 @@ func TestCompressedForwarderRejectsIPv6Target(test *testing.T) {
 				return
 			}
 			accepted.Add(1)
+			select {
+			case acceptedCh <- struct{}{}:
+			default:
+			}
 			_ = conn.Close()
 		}
 	}()
@@ -201,6 +206,14 @@ func TestCompressedForwarderRejectsIPv6Target(test *testing.T) {
 	conn, err := fwd.DialContext(context.Background(), "tcp", "127.0.0.1:5173")
 	if err != nil {
 		test.Fatalf("expected IPv4 target to dial relay, got %v", err)
+	}
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-acceptedCh:
+	case <-timer.C:
+		_ = conn.Close()
+		test.Fatal("timed out waiting for relay listener to accept IPv4 connection")
 	}
 	_ = conn.Close()
 	_ = listener.Close()
