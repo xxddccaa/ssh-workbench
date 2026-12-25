@@ -84,6 +84,45 @@ func (store *Store) DeleteCredential(ctx context.Context, identifier string) err
 	return store.deleteRow(ctx, "DELETE FROM credentials WHERE id=?", identifier, fault.New(404, "credential_not_found", "保存的凭据不存在，可能已被删除。"))
 }
 
+// DeleteCredentialAndUnlinkHosts deletes one sealed credential and removes its
+// credentialId reference from all hosts atomically in one transaction.
+func (store *Store) DeleteCredentialAndUnlinkHosts(ctx context.Context, identifier string) error {
+	tx, err := store.database.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, "DELETE FROM credentials WHERE id=?", identifier)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return fault.New(404, "credential_not_found", "保存的凭据不存在，可能已被删除。")
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE hosts SET document = json_remove(document, '$.credentialId') WHERE json_extract(document, '$.credentialId') = ?", identifier); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// MarkHostUsed updates only a host profile's lastUsedAt timestamp atomically
+// so concurrent edits to other profile fields are never overwritten.
+func (store *Store) MarkHostUsed(ctx context.Context, hostID string, usedAt time.Time) error {
+	tx, err := store.database.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "UPDATE hosts SET document = json_set(document, '$.lastUsedAt', ?) WHERE id = ?", usedAt.UTC().Format(time.RFC3339Nano), hostID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (store *Store) DeleteAllCredentials(ctx context.Context) error {
 	_, err := store.database.ExecContext(ctx, "DELETE FROM credentials")
 	return err

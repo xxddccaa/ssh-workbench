@@ -38,6 +38,10 @@ type atomicResetter interface {
 	ResetCredentialsAndUnlinkHosts(context.Context) error
 }
 
+type atomicDeleter interface {
+	DeleteCredentialAndUnlinkHosts(context.Context, string) error
+}
+
 type Vault interface {
 	Seal(context.Context, []byte, []byte) ([]byte, error)
 	Open(context.Context, []byte, []byte) ([]byte, error)
@@ -130,6 +134,9 @@ func (service *Service) Resolve(ctx context.Context, identifier string) (connect
 }
 
 func (service *Service) Delete(ctx context.Context, identifier string) error {
+	if atomicRepo, ok := service.repository.(atomicDeleter); ok {
+		return atomicRepo.DeleteCredentialAndUnlinkHosts(ctx, identifier)
+	}
 	if err := service.repository.DeleteCredential(ctx, identifier); err != nil {
 		return err
 	}

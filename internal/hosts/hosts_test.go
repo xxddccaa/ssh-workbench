@@ -2,7 +2,9 @@ package hosts
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"sshworkbench/internal/fault"
 )
@@ -113,4 +115,132 @@ func TestJumpHostsAllowMultiHopUpToLimitAndPreventCycles(test *testing.T) {
 func withName(profile Profile, name string) Profile {
 	profile.Name = name
 	return profile
+}
+
+type atomicMemoryRepository struct {
+	data      memoryRepository
+	putCalls  int
+	markCalls int
+	markErr   error
+}
+
+func (repository *atomicMemoryRepository) ListHosts(ctx context.Context) ([]Profile, error) {
+	return repository.data.ListHosts(ctx)
+}
+
+func (repository *atomicMemoryRepository) GetHost(ctx context.Context, identifier string) (Profile, error) {
+	return repository.data.GetHost(ctx, identifier)
+}
+
+func (repository *atomicMemoryRepository) PutHost(ctx context.Context, profile Profile) error {
+	repository.putCalls++
+	return repository.data.PutHost(ctx, profile)
+}
+
+func (repository *atomicMemoryRepository) DeleteHost(ctx context.Context, identifier string) error {
+	return repository.data.DeleteHost(ctx, identifier)
+}
+
+func (repository *atomicMemoryRepository) MarkHostUsed(_ context.Context, hostID string, usedAt time.Time) error {
+	repository.markCalls++
+	if repository.markErr != nil {
+		return repository.markErr
+	}
+	profile, ok := repository.data[hostID]
+	if !ok {
+		return nil
+	}
+	ts := usedAt.UTC()
+	profile.LastUsedAt = &ts
+	repository.data[hostID] = profile
+	return nil
+}
+
+func TestMarkUsedUsesAtomicUpdaterWithoutOverwrite(test *testing.T) {
+	ctx := context.Background()
+	repo := &atomicMemoryRepository{data: memoryRepository{}}
+	service := New(repo)
+
+	saved, err := service.Save(ctx, "", Profile{
+		Name:         "v1",
+		Hostname:     "v1.internal",
+		Port:         22,
+		Username:     "ops",
+		AuthMode:     AuthKey,
+		Group:        "g1",
+		Color:        "teal",
+		CredentialID: "cred-1",
+	})
+	if err != nil {
+		test.Fatal(err)
+	}
+	repo.putCalls = 0
+
+	// Simulate another writer modifying profile fields directly before MarkUsed.
+	updated := repo.data[saved.ID]
+	updated.Name = "v2"
+	updated.Hostname = "v2.internal"
+	updated.Port = 2222
+	updated.Group = "g2"
+	updated.Color = "rose"
+	updated.CredentialID = "cred-2"
+	repo.data[saved.ID] = updated
+
+	service.MarkUsed(ctx, saved.ID)
+	if repo.markCalls != 1 || repo.putCalls != 0 {
+		test.Fatalf("expected atomic MarkHostUsed without PutHost: markCalls=%d putCalls=%d", repo.markCalls, repo.putCalls)
+	}
+	refreshed, err := service.Get(ctx, saved.ID)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if refreshed.LastUsedAt == nil {
+		test.Fatal("expected lastUsedAt to be recorded")
+	}
+	if refreshed.Name != "v2" || refreshed.Hostname != "v2.internal" || refreshed.Port != 2222 ||
+		refreshed.Group != "g2" || refreshed.Color != "rose" || refreshed.CredentialID != "cred-2" {
+		test.Fatalf("atomic MarkUsed overwrote concurrent edits: got %+v want %+v", refreshed, updated)
+	}
+
+	// Errors from atomic updater must not surface or fall back to PutHost.
+	repo.markErr = errors.New("db busy")
+	service.MarkUsed(ctx, saved.ID)
+	if repo.markCalls != 2 || repo.putCalls != 0 {
+		test.Fatalf("expected error swallowed without PutHost fallback: markCalls=%d putCalls=%d", repo.markCalls, repo.putCalls)
+	}
+}
+
+func TestMarkUsedFallbackUpdatesMemoryRepository(test *testing.T) {
+	ctx := context.Background()
+	repo := memoryRepository{}
+	service := New(repo)
+
+	saved, err := service.Save(ctx, "", Profile{
+		Name:     "legacy",
+		Hostname: "legacy.internal",
+		Username: "ops",
+		AuthMode: AuthPassword,
+		Group:    "default",
+	})
+	if err != nil {
+		test.Fatal(err)
+	}
+	if saved.LastUsedAt != nil {
+		test.Fatalf("expected nil initial lastUsedAt, got %v", saved.LastUsedAt)
+	}
+	service.MarkUsed(ctx, saved.ID)
+	refreshed, err := service.Get(ctx, saved.ID)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if refreshed.LastUsedAt == nil {
+		test.Fatal("expected fallback MarkUsed to set lastUsedAt")
+	}
+	if refreshed.Name != "legacy" || refreshed.Group != "default" {
+		test.Fatalf("fallback MarkUsed altered other fields: %+v", refreshed)
+	}
+	service.MarkUsed(ctx, "missing-host")
+	if len(repo) != 1 {
+		test.Fatalf("expected missing host MarkUsed to be a no-op, got %d hosts", len(repo))
+	}
 }
