@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -43,7 +44,7 @@ func Open(directory string) (*Store, error) {
 	if err := file.Close(); err != nil {
 		return nil, err
 	}
-	database, err := sql.Open("sqlite", filename)
+	database, err := sql.Open("sqlite", buildDSN(filename))
 	if err != nil {
 		return nil, err
 	}
@@ -54,6 +55,26 @@ func Open(directory string) (*Store, error) {
 		return nil, err
 	}
 	return store, nil
+}
+
+const dsnPragmas = "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)"
+
+// buildDSN encodes the SQLite database path into a URI DSN so connection-level
+// PRAGMAs are reapplied automatically whenever database/sql opens a connection.
+func buildDSN(filename string) string {
+	if filename == ":memory:" {
+		return "file::memory:?" + dsnPragmas
+	}
+	slashed := filepath.ToSlash(filename)
+	if len(slashed) >= 2 && ((slashed[0] >= 'a' && slashed[0] <= 'z') || (slashed[0] >= 'A' && slashed[0] <= 'Z')) && slashed[1] == ':' {
+		slashed = "/" + slashed
+	}
+	uri := url.URL{
+		Scheme:   "file",
+		Path:     slashed,
+		RawQuery: dsnPragmas,
+	}
+	return uri.String()
 }
 
 const schemaVersion = 2
