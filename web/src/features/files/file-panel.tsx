@@ -100,6 +100,7 @@ export function FilePanel({
   onOpenInVSCode,
   onDirectory,
   onUpload,
+  onDownload,
   onEdit,
   onPreview,
   onHide,
@@ -123,6 +124,7 @@ export function FilePanel({
   onOpenInVSCode?: (directory: string) => void
   onDirectory: (path: string) => void
   onUpload: (items: UploadItem[], directory: string) => void
+  onDownload?: (entry: FileEntry) => void
   onEdit: (path: string) => void
   onPreview?: (path: string) => void
   onHide: () => void
@@ -916,6 +918,7 @@ export function FilePanel({
               onPreview,
               onCopyPath: (path) => void copyPath(path),
               onInsertPath,
+              onDownload,
               onChmod: (entry) => void openOperation({ kind: 'chmod', entry }),
               onRename: (entry) => void openOperation({ kind: 'rename', entry }),
               onDelete: (entry) => void openOperation({ kind: 'delete', entry }),
