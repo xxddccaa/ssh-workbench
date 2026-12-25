@@ -351,7 +351,7 @@ func (connector *Connector) handshake(ctx context.Context, role string, connecti
 				if connector.options.LocalFiles {
 					knownHint = systemKnownHosts(hop.Host, remote, publicKey)
 				}
-				autoAccept := !connector.options.StrictHostKeyConfirm && knownHint != "mismatch" && (interaction != nil || knownHint == "match")
+				autoAccept := !connector.options.StrictHostKeyConfirm && (knownHint == "absent" || knownHint == "match") && (interaction != nil || knownHint == "match")
 				if autoAccept {
 					if err := connector.verifier.Accept(ctx, key); err != nil {
 						return err

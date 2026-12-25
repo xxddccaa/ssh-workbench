@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,6 +22,7 @@ import (
 
 	"sshworkbench/internal/adapters/sqlite"
 	"sshworkbench/internal/connections"
+	"sshworkbench/internal/fault"
 	"sshworkbench/internal/hosts"
 )
 
@@ -518,4 +520,368 @@ func TestKeepAliveSparesActiveTransfersAndClosesWhenIdle(test *testing.T) {
 	case <-time.After(3 * time.Second):
 		test.Fatal("keepAlive did not close idle unresponsive transport")
 	}
+}
+
+type recordingHostKeyInteraction struct {
+	called atomic.Int32
+	prompt atomic.Pointer[connections.Prompt]
+	err    error
+}
+
+func (r *recordingHostKeyInteraction) ConfirmHostKey(_ context.Context, prompt connections.Prompt) error {
+	r.called.Add(1)
+	copyPrompt := prompt
+	r.prompt.Store(&copyPrompt)
+	return r.err
+}
+
+func (*recordingHostKeyInteraction) Respond(context.Context, connections.Prompt) ([]string, error) {
+	return nil, errors.New("unexpected")
+}
+
+func setIsolatedTestHome(test *testing.T) string {
+	test.Helper()
+	home := test.TempDir()
+	test.Setenv("HOME", home)
+	test.Setenv("USERPROFILE", home)
+	return home
+}
+
+func writeRawKnownHosts(test *testing.T, home string, content []byte, mode os.FileMode) string {
+	test.Helper()
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0700); err != nil {
+		test.Fatal(err)
+	}
+	path := filepath.Join(sshDir, "known_hosts")
+	if err := os.WriteFile(path, content, mode); err != nil {
+		test.Fatal(err)
+	}
+	return path
+}
+
+func newLocalFilesConnector(test *testing.T, localFiles bool) *Connector {
+	test.Helper()
+	store, err := sqlite.Open(filepath.Join(test.TempDir(), "private"))
+	if err != nil {
+		test.Fatal(err)
+	}
+	test.Cleanup(func() { store.Close() })
+	return New(connections.NewVerifier(store), Options{LocalFiles: localFiles, StrictHostKeyConfirm: false})
+}
+
+func profileForAddress(test *testing.T, address string) hosts.Profile {
+	test.Helper()
+	host, portText, err := net.SplitHostPort(address)
+	if err != nil {
+		test.Fatal(err)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil {
+		test.Fatal(err)
+	}
+	return hosts.Profile{Hostname: host, Port: port, Username: "user", AuthMode: hosts.AuthPassword}
+}
+
+func TestKnownHostsToleratesMalformedLinesAndDetectsHostKeyChange(test *testing.T) {
+	goodSigner := newSigner(test)
+	changedSigner := newSigner(test)
+	revokedSigner := newSigner(test)
+	validKeyLine := knownhosts.Line([]string{"example.invalid"}, goodSigner.PublicKey())
+	validKeyParts := strings.SplitN(validKeyLine, " ", 2)
+	validKeySpec := validKeyParts[1]
+
+	test.Run("plain host entry survives malformed, unsupported, and comment lines", func(test *testing.T) {
+		home := setIsolatedTestHome(test)
+		address := rekeyingServer(test, 0, changedSigner)
+		profile := profileForAddress(test, address)
+		content := strings.Join([]string{
+			"# comment line",
+			"malformed line without key",
+			knownhosts.Normalize(address) + " ssh-unsupported-ext AAAA",
+			"|1|not-base64|!!! " + validKeySpec,
+			knownhosts.Line([]string{knownhosts.Normalize(address)}, goodSigner.PublicKey()),
+			"",
+		}, "\r\n")
+		writeRawKnownHosts(test, home, []byte(content), 0600)
+
+		if got := systemKnownHosts(profile, nil, goodSigner.PublicKey()); got != "match" {
+			test.Fatalf("expected match for valid key, got %q", got)
+		}
+		if got := systemKnownHosts(profile, nil, changedSigner.PublicKey()); got != "mismatch" {
+			test.Fatalf("expected mismatch for changed key, got %q", got)
+		}
+
+		rejected := fault.New(403, "host_key_rejected", "rejected")
+		interaction := &recordingHostKeyInteraction{err: rejected}
+		transport, err := newLocalFilesConnector(test, true).dial(context.Background(), targetFor(address, interaction))
+		if transport != nil {
+			transport.Close()
+		}
+		if !errors.Is(err, rejected) {
+			test.Fatalf("expected prompt rejection error, got %v", err)
+		}
+		if interaction.called.Load() != 1 || interaction.prompt.Load() == nil || interaction.prompt.Load().KnownHosts != "mismatch" {
+			test.Fatalf("expected ConfirmHostKey with knownHosts=mismatch, called=%d prompt=%+v", interaction.called.Load(), interaction.prompt.Load())
+		}
+
+		transport, err = newLocalFilesConnector(test, true).dial(context.Background(), targetFor(address, nil))
+		if transport != nil {
+			transport.Close()
+		}
+		if problem := fault.As(err); problem == nil || problem.Status != 409 || problem.Code != "host_key_unknown" {
+			test.Fatalf("expected 409 host_key_unknown without interaction, got %v", err)
+		}
+	})
+
+	test.Run("hashed host entry survives malformed lines and detects change", func(test *testing.T) {
+		home := setIsolatedTestHome(test)
+		address := rekeyingServer(test, 0, changedSigner)
+		profile := profileForAddress(test, address)
+		hashed := knownhosts.HashHostname(knownhosts.Normalize(address))
+		content := strings.Join([]string{
+			"# hashed host fixture",
+			"broken-entry-only-one-field",
+			hashed + " ssh-unsupported-ext AAAA",
+			"|2|AAAA|BBBB " + validKeySpec,
+			hashed + " " + validKeySpec,
+			"",
+		}, "\n")
+		writeRawKnownHosts(test, home, []byte(content), 0600)
+
+		if got := systemKnownHosts(profile, nil, goodSigner.PublicKey()); got != "match" {
+			test.Fatalf("expected match for hashed valid key, got %q", got)
+		}
+		if got := systemKnownHosts(profile, nil, changedSigner.PublicKey()); got != "mismatch" {
+			test.Fatalf("expected mismatch for hashed changed key, got %q", got)
+		}
+
+		rejected := fault.New(403, "host_key_rejected", "rejected")
+		interaction := &recordingHostKeyInteraction{err: rejected}
+		transport, err := newLocalFilesConnector(test, true).dial(context.Background(), targetFor(address, interaction))
+		if transport != nil {
+			transport.Close()
+		}
+		if !errors.Is(err, rejected) {
+			test.Fatalf("expected prompt rejection error, got %v", err)
+		}
+		if interaction.called.Load() != 1 || interaction.prompt.Load() == nil || interaction.prompt.Load().KnownHosts != "mismatch" {
+			test.Fatalf("expected ConfirmHostKey with knownHosts=mismatch, called=%d prompt=%+v", interaction.called.Load(), interaction.prompt.Load())
+		}
+	})
+
+	test.Run("lines over 64 KiB trigger slow path while preserving valid and revoked entries", func(test *testing.T) {
+		home := setIsolatedTestHome(test)
+		address := rekeyingServer(test, 0, changedSigner)
+		profile := profileForAddress(test, address)
+		content := strings.Join([]string{
+			strings.Repeat("x", 70*1024),
+			"|1|bad!salt|bad!hash " + validKeySpec,
+			"@revoked " + knownhosts.Line([]string{"*"}, revokedSigner.PublicKey()),
+			knownhosts.Line([]string{knownhosts.Normalize(address)}, goodSigner.PublicKey()) + " " + strings.Repeat("c", 70*1024),
+			"",
+		}, "\r\n")
+		writeRawKnownHosts(test, home, []byte(content), 0600)
+
+		if got := systemKnownHosts(profile, nil, goodSigner.PublicKey()); got != "match" {
+			test.Fatalf("expected match across >64 KiB line slow path, got %q", got)
+		}
+		if got := systemKnownHosts(profile, nil, changedSigner.PublicKey()); got != "mismatch" {
+			test.Fatalf("expected mismatch across >64 KiB line slow path, got %q", got)
+		}
+		if got := systemKnownHosts(profile, nil, revokedSigner.PublicKey()); got != "mismatch" {
+			test.Fatalf("expected mismatch for @revoked key across slow path, got %q", got)
+		}
+		if formats := systemKnownHostKeyFormats(profile, nil); !slices.Equal(formats, []string{ssh.KeyAlgoED25519}) {
+			test.Fatalf("expected [%s] preferred format, got %v", ssh.KeyAlgoED25519, formats)
+		}
+
+		rejected := fault.New(403, "host_key_rejected", "rejected")
+		interaction := &recordingHostKeyInteraction{err: rejected}
+		transport, err := newLocalFilesConnector(test, true).dial(context.Background(), targetFor(address, interaction))
+		if transport != nil {
+			transport.Close()
+		}
+		if !errors.Is(err, rejected) {
+			test.Fatalf("expected prompt rejection error, got %v", err)
+		}
+		if interaction.called.Load() != 1 || interaction.prompt.Load() == nil || interaction.prompt.Load().KnownHosts != "mismatch" {
+			test.Fatalf("expected ConfirmHostKey with knownHosts=mismatch, called=%d prompt=%+v", interaction.called.Load(), interaction.prompt.Load())
+		}
+	})
+}
+
+func TestKnownHostsFailClosedOnUnreadableOversizedAndAllInvalid(test *testing.T) {
+	goodSigner := newSigner(test)
+
+	assertUnreadable := func(test *testing.T, address string) {
+		test.Helper()
+		profile := profileForAddress(test, address)
+		if got := systemKnownHosts(profile, nil, goodSigner.PublicKey()); got != "unreadable" {
+			test.Fatalf("expected unreadable, got %q", got)
+		}
+		if formats := systemKnownHostKeyFormats(profile, nil); formats != nil {
+			test.Fatalf("expected nil formats when unreadable, got %v", formats)
+		}
+		rejected := fault.New(403, "host_key_rejected", "rejected")
+		interaction := &recordingHostKeyInteraction{err: rejected}
+		transport, err := newLocalFilesConnector(test, true).dial(context.Background(), targetFor(address, interaction))
+		if transport != nil {
+			transport.Close()
+		}
+		if !errors.Is(err, rejected) {
+			test.Fatalf("expected prompt rejection error, got %v", err)
+		}
+		if interaction.called.Load() != 1 || interaction.prompt.Load() == nil || interaction.prompt.Load().KnownHosts != "unreadable" {
+			test.Fatalf("expected ConfirmHostKey with knownHosts=unreadable, called=%d prompt=%+v", interaction.called.Load(), interaction.prompt.Load())
+		}
+		transport, err = newLocalFilesConnector(test, true).dial(context.Background(), targetFor(address, nil))
+		if transport != nil {
+			transport.Close()
+		}
+		if problem := fault.As(err); problem == nil || problem.Status != 409 || problem.Code != "host_key_unknown" {
+			test.Fatalf("expected 409 host_key_unknown without interaction, got %v", err)
+		}
+	}
+
+	test.Run("exceeds 8 MiB limit", func(test *testing.T) {
+		home := setIsolatedTestHome(test)
+		address := rekeyingServer(test, 0, goodSigner)
+		path := writeRawKnownHosts(test, home, []byte(knownhosts.Line([]string{knownhosts.Normalize(address)}, goodSigner.PublicKey())+"\n"), 0600)
+		file, err := os.OpenFile(path, os.O_WRONLY, 0600)
+		if err != nil {
+			test.Fatal(err)
+		}
+		if err := file.Truncate(knownHostsLimit + 1); err != nil {
+			_ = file.Close()
+			test.Fatal(err)
+		}
+		if err := file.Close(); err != nil {
+			test.Fatal(err)
+		}
+		assertUnreadable(test, address)
+	})
+
+	test.Run("non-regular file directory", func(test *testing.T) {
+		home := setIsolatedTestHome(test)
+		address := rekeyingServer(test, 0, goodSigner)
+		if err := os.MkdirAll(filepath.Join(home, ".ssh", "known_hosts"), 0700); err != nil {
+			test.Fatal(err)
+		}
+		assertUnreadable(test, address)
+	})
+
+	test.Run("unreadable 0000 permissions", func(test *testing.T) {
+		if os.Geteuid() == 0 {
+			test.Skip("root bypasses file permission checks")
+		}
+		home := setIsolatedTestHome(test)
+		address := rekeyingServer(test, 0, goodSigner)
+		path := writeRawKnownHosts(test, home, []byte(knownhosts.Line([]string{knownhosts.Normalize(address)}, goodSigner.PublicKey())+"\n"), 0600)
+		if err := os.Chmod(path, 0000); err != nil {
+			test.Fatal(err)
+		}
+		test.Cleanup(func() { _ = os.Chmod(path, 0600) })
+		assertUnreadable(test, address)
+	})
+
+	test.Run("all non-comment lines invalid", func(test *testing.T) {
+		home := setIsolatedTestHome(test)
+		address := rekeyingServer(test, 0, goodSigner)
+		validKeySpec := strings.SplitN(knownhosts.Line([]string{"example.invalid"}, goodSigner.PublicKey()), " ", 2)[1]
+		content := strings.Join([]string{
+			"# only invalid entries below",
+			"not-even-close",
+			knownhosts.Normalize(address) + " ssh-unsupported-ext AAAA",
+			"|1|not-base64|!!! " + validKeySpec,
+			"",
+		}, "\n")
+		writeRawKnownHosts(test, home, []byte(content), 0600)
+		assertUnreadable(test, address)
+	})
+}
+
+func TestKnownHostsAbsentAndMatchBehavior(test *testing.T) {
+	signer := newSigner(test)
+
+	assertAllowsTOFU := func(test *testing.T, address string) {
+		test.Helper()
+		profile := profileForAddress(test, address)
+		if got := systemKnownHosts(profile, nil, signer.PublicKey()); got != "absent" {
+			test.Fatalf("expected absent, got %q", got)
+		}
+		interaction := &recordingHostKeyInteraction{err: errors.New("unexpected prompt")}
+		transport, err := newLocalFilesConnector(test, true).dial(context.Background(), targetFor(address, interaction))
+		if err != nil {
+			test.Fatalf("expected TOFU auto-trust to succeed, got %v", err)
+		}
+		transport.Close()
+		if interaction.called.Load() != 0 {
+			test.Fatalf("expected no host key prompt on absent known_hosts, got %d", interaction.called.Load())
+		}
+	}
+
+	test.Run("missing ssh directory allows TOFU", func(test *testing.T) {
+		setIsolatedTestHome(test)
+		assertAllowsTOFU(test, rekeyingServer(test, 0, signer))
+	})
+
+	test.Run("missing known_hosts file allows TOFU", func(test *testing.T) {
+		home := setIsolatedTestHome(test)
+		if err := os.MkdirAll(filepath.Join(home, ".ssh"), 0700); err != nil {
+			test.Fatal(err)
+		}
+		assertAllowsTOFU(test, rekeyingServer(test, 0, signer))
+	})
+
+	test.Run("comment-only known_hosts allows TOFU", func(test *testing.T) {
+		home := setIsolatedTestHome(test)
+		writeRawKnownHosts(test, home, []byte("# comment only\n   \r\n"), 0600)
+		assertAllowsTOFU(test, rekeyingServer(test, 0, signer))
+	})
+
+	test.Run("valid known_hosts without current host allows TOFU", func(test *testing.T) {
+		home := setIsolatedTestHome(test)
+		writeRawKnownHosts(test, home, []byte(knownhosts.Line([]string{"other.example"}, signer.PublicKey())+"\n"), 0600)
+		assertAllowsTOFU(test, rekeyingServer(test, 0, signer))
+	})
+
+	test.Run("matching known_hosts trusts without interaction", func(test *testing.T) {
+		home := setIsolatedTestHome(test)
+		address := rekeyingServer(test, 0, signer)
+		profile := profileForAddress(test, address)
+		writeRawKnownHosts(test, home, []byte(knownhosts.Line([]string{knownhosts.Normalize(address)}, signer.PublicKey())+"\n"), 0600)
+		if got := systemKnownHosts(profile, nil, signer.PublicKey()); got != "match" {
+			test.Fatalf("expected match, got %q", got)
+		}
+		transport, err := newLocalFilesConnector(test, true).dial(context.Background(), targetFor(address, nil))
+		if err != nil {
+			test.Fatalf("expected matching known_hosts to succeed without interaction, got %v", err)
+		}
+		transport.Close()
+	})
+
+	test.Run("LocalFiles disabled fails closed instead of auto-accepting empty hint", func(test *testing.T) {
+		setIsolatedTestHome(test)
+		address := rekeyingServer(test, 0, signer)
+		rejected := fault.New(403, "host_key_rejected", "rejected")
+		interaction := &recordingHostKeyInteraction{err: rejected}
+		transport, err := newLocalFilesConnector(test, false).dial(context.Background(), targetFor(address, interaction))
+		if transport != nil {
+			transport.Close()
+		}
+		if !errors.Is(err, rejected) {
+			test.Fatalf("expected prompt rejection error, got %v", err)
+		}
+		if interaction.called.Load() != 1 || interaction.prompt.Load() == nil || interaction.prompt.Load().KnownHosts != "" {
+			test.Fatalf("expected ConfirmHostKey with empty knownHosts, called=%d prompt=%+v", interaction.called.Load(), interaction.prompt.Load())
+		}
+		transport, err = newLocalFilesConnector(test, false).dial(context.Background(), targetFor(address, nil))
+		if transport != nil {
+			transport.Close()
+		}
+		if problem := fault.As(err); problem == nil || problem.Status != 409 || problem.Code != "host_key_unknown" {
+			test.Fatalf("expected 409 host_key_unknown without interaction, got %v", err)
+		}
+	})
 }
