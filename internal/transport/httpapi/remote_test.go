@@ -3,6 +3,7 @@ package httpapi_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -63,7 +64,36 @@ func TestRemoteTLSRequiresLoginAndDisablesLocalCapabilities(test *testing.T) {
 	fixture.csrf = string(bytes.Split(bytes.Split(body, []byte(`"csrfToken":"`))[1], []byte(`"`))[0])
 	fixture.call(http.MethodGet, "/api/v1/hosts", nil, 200)
 	fixture.call("POST", "/api/v1/hosts", hostRequest("key", "127.0.0.1:22", "u", "key", map[string]any{"identityFile": "~/.ssh/id_ed25519"}), 403)
+	proxyBody, _ := fixture.call("POST", "/api/v1/hosts", hostRequest("proxy", "127.0.0.1:22", "u", "password", map[string]any{"proxyCommand": "ssh -W %h:%p bastion"}), 403)
+	var proxyErr struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(proxyBody, &proxyErr); err != nil || proxyErr.Error.Code != "proxy_command_disabled" {
+		test.Fatalf("expected proxy_command_disabled on POST, got %s err=%v", proxyBody, err)
+	}
+	createdBody, _ := fixture.call("POST", "/api/v1/hosts", hostRequest("blank-proxy", "127.0.0.1:22", "u", "password", map[string]any{"proxyCommand": "   "}), 201)
+	var created struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(createdBody, &created); err != nil || created.ID == "" {
+		test.Fatalf("expected created host id, got %s err=%v", createdBody, err)
+	}
+	fixture.call("POST", "/api/v1/hosts", hostRequest("no-proxy", "127.0.0.1:22", "u", "password", nil), 201)
+	putProxyBody, _ := fixture.call("PUT", "/api/v1/hosts/"+created.ID, hostRequest("blank-proxy", "127.0.0.1:22", "u", "password", map[string]any{"proxyCommand": "nc %h %p"}), 403)
+	proxyErr.Error.Code = ""
+	if err := json.Unmarshal(putProxyBody, &proxyErr); err != nil || proxyErr.Error.Code != "proxy_command_disabled" {
+		test.Fatalf("expected proxy_command_disabled on PUT, got %s err=%v", putProxyBody, err)
+	}
+	fixture.call("PUT", "/api/v1/hosts/"+created.ID, hostRequest("blank-proxy", "127.0.0.1:22", "u", "password", map[string]any{"proxyCommand": ""}), 200)
 	fixture.call("POST", "/api/v1/imports/ssh-config/preview", map[string]string{"source": "local"}, 403)
 	fixture.call("GET", "/api/v1/local-documents/anything", nil, 403)
 	fixture.call("POST", "/api/v1/attempts", map[string]any{"purpose": "terminal", "hostId": "local:shell", "rows": 24, "cols": 80, "credentials": map[string]string{}}, 403)
+}
+
+func TestLocalModeAllowsSavingProxyCommand(test *testing.T) {
+	fixture := newHarness(test)
+	fixture.authorize()
+	fixture.call("POST", "/api/v1/hosts", hostRequest("proxy", "127.0.0.1:22", "u", "password", map[string]any{"proxyCommand": "ssh -W %h:%p bastion"}), 201)
 }

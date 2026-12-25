@@ -3,11 +3,19 @@ package auth
 import (
 	"context"
 	"crypto/sha256"
+	"net/netip"
 	"sync"
 	"time"
 
 	"sshworkbench/internal/fault"
 	"sshworkbench/internal/ident"
+)
+
+const (
+	loginWindow        = time.Minute
+	perIPLimit         = 6
+	maxAttemptEntries  = 1024
+	globalFailureLimit = 30
 )
 
 type Session struct {
@@ -36,6 +44,7 @@ type Service struct {
 	openSession      Session
 	hasOpenSession   bool
 	attempts         map[string]attempt
+	globalFailures   []time.Time
 	passwordWorkers  chan struct{}
 	onRevoke         func(string)
 	closed           bool
@@ -144,21 +153,44 @@ func (service *Service) consumeLocked(token string) error {
 	return nil
 }
 
+func isLoopbackAddress(address string) bool {
+	addr, err := netip.ParseAddr(address)
+	return err == nil && addr.Unmap().IsLoopback()
+}
+
+func (service *Service) pruneGlobalFailuresLocked(now time.Time) {
+	cutoff := now.Add(-loginWindow)
+	kept := service.globalFailures[:0]
+	for _, failedAt := range service.globalFailures {
+		if failedAt.After(cutoff) {
+			kept = append(kept, failedAt)
+		}
+	}
+	clear(service.globalFailures[len(kept):])
+	service.globalFailures = kept
+}
+
 func (service *Service) Login(address, password string) (string, Session, error) {
 	if !service.remote {
 		return "", Session{}, fault.New(403, "local_bootstrap_required", "本机模式请使用启动时提供的授权链接。")
 	}
 	service.mu.Lock()
+	now := time.Now()
 	for client, history := range service.attempts {
-		if time.Since(history.start) > time.Minute {
+		if now.Sub(history.start) > loginWindow {
 			delete(service.attempts, client)
 		}
 	}
+	service.pruneGlobalFailuresLocked(now)
+	if !isLoopbackAddress(address) && len(service.globalFailures) >= globalFailureLimit {
+		service.mu.Unlock()
+		return "", Session{}, fault.New(429, "login_rate_limited", "登录尝试过多，请一分钟后重试。")
+	}
 	history, known := service.attempts[address]
-	if !known && len(service.attempts) >= 1024 {
+	if !known && len(service.attempts) >= maxAttemptEntries {
 		// Evict the oldest record rather than refusing everyone: rotating
 		// addresses must not lock the owner out. Throughput stays bounded by
-		// the two password-hashing workers below.
+		// the global failure window and the two password-hashing workers below.
 		var oldest string
 		for client, candidate := range service.attempts {
 			if oldest == "" || candidate.start.Before(service.attempts[oldest].start) {
@@ -168,9 +200,9 @@ func (service *Service) Login(address, password string) (string, Session, error)
 		delete(service.attempts, oldest)
 	}
 	if history.start.IsZero() {
-		history.start = time.Now()
+		history.start = now
 	}
-	if history.count >= 6 {
+	if history.count >= perIPLimit {
 		service.mu.Unlock()
 		return "", Session{}, fault.New(429, "login_rate_limited", "登录尝试过多，请一分钟后重试。")
 	}
@@ -184,6 +216,11 @@ func (service *Service) Login(address, password string) (string, Session, error)
 		return "", Session{}, fault.New(429, "login_busy", "登录服务繁忙，请稍后重试。")
 	}
 	if !VerifyPassword(service.passwordHash, password) {
+		service.mu.Lock()
+		failedAt := time.Now()
+		service.pruneGlobalFailuresLocked(failedAt)
+		service.globalFailures = append(service.globalFailures, failedAt)
+		service.mu.Unlock()
 		return "", Session{}, fault.New(401, "invalid_password", "密码不正确。")
 	}
 	service.mu.Lock()
@@ -230,9 +267,34 @@ func (service *Service) revokeDigest(digest [32]byte) {
 	}
 }
 
-func (service *Service) Close() {
+// ActiveSessionCount returns the number of currently valid (unexpired)
+// sessions, including the shared open-workspace session when active.
+func (service *Service) ActiveSessionCount() int {
 	service.mu.Lock()
-	service.closed = true
+	defer service.mu.Unlock()
+	now := time.Now()
+	count := 0
+	for _, session := range service.sessions {
+		if now.Before(session.ExpiresAt) {
+			count++
+		}
+	}
+	if service.hasOpenSession {
+		count++
+	}
+	return count
+}
+
+// LogoutAll revokes every active session without closing the service,
+// allowing subsequent logins.
+func (service *Service) LogoutAll() {
+	service.mu.Lock()
+	digests, hasOpen, openSession := service.drainSessionsLocked()
+	service.mu.Unlock()
+	service.revokeDrained(digests, hasOpen, openSession)
+}
+
+func (service *Service) drainSessionsLocked() ([][32]byte, bool, Session) {
 	digests := make([][32]byte, 0, len(service.sessions))
 	for digest := range service.sessions {
 		digests = append(digests, digest)
@@ -240,7 +302,10 @@ func (service *Service) Close() {
 	hasOpen := service.hasOpenSession
 	openSession := service.openSession
 	service.hasOpenSession = false
-	service.mu.Unlock()
+	return digests, hasOpen, openSession
+}
+
+func (service *Service) revokeDrained(digests [][32]byte, hasOpen bool, openSession Session) {
 	for _, digest := range digests {
 		service.revokeDigest(digest)
 	}
@@ -250,4 +315,12 @@ func (service *Service) Close() {
 			service.onRevoke(openSession.ID)
 		}
 	}
+}
+
+func (service *Service) Close() {
+	service.mu.Lock()
+	service.closed = true
+	digests, hasOpen, openSession := service.drainSessionsLocked()
+	service.mu.Unlock()
+	service.revokeDrained(digests, hasOpen, openSession)
 }

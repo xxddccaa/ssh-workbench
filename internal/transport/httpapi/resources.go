@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"path"
 	"strconv"
+	"strings"
 	"time"
 
 	"sshworkbench/internal/fault"
@@ -35,6 +36,10 @@ func (server *Server) saveHost(response http.ResponseWriter, request *http.Reque
 	profile := hostInput(input)
 	if profile.IdentityFile != "" && !server.config.LocalFiles {
 		writeError(response, fault.New(403, "identity_file_disabled", "远程模式不读取服务端本机私钥文件。"))
+		return
+	}
+	if strings.TrimSpace(profile.ProxyCommand) != "" && (server.config.Remote || !server.config.LocalFiles) {
+		writeError(response, fault.New(403, "proxy_command_disabled", "远程模式禁止配置 ProxyCommand。"))
 		return
 	}
 	saved, err := server.Hosts.Save(request.Context(), request.PathValue("hostID"), profile)

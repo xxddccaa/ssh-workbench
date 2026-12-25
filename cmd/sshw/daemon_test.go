@@ -153,3 +153,75 @@ func TestDaemonLifecycleReuseAndPortFallback(test *testing.T) {
 		test.Fatalf("expected clean start on %s without fallback:\n%s", expected, freshOut)
 	}
 }
+
+func TestFormatReadyURLForOutput(test *testing.T) {
+	raw := "http://127.0.0.1:8622/#bootstrap=AbC123_-token"
+	redacted := "http://127.0.0.1:8622/#bootstrap=[REDACTED]"
+	cases := []struct {
+		name          string
+		isDaemonChild bool
+		isTerminal    bool
+		want          string
+	}{
+		{name: "daemon child with tty", isDaemonChild: true, isTerminal: true, want: redacted},
+		{name: "daemon child non-tty", isDaemonChild: true, isTerminal: false, want: redacted},
+		{name: "foreground non-tty", isDaemonChild: false, isTerminal: false, want: redacted},
+		{name: "foreground tty", isDaemonChild: false, isTerminal: true, want: raw},
+	}
+	for _, tc := range cases {
+		test.Run(tc.name, func(test *testing.T) {
+			if got := formatReadyURLForOutput(raw, tc.isDaemonChild, tc.isTerminal); got != tc.want {
+				test.Fatalf("formatReadyURLForOutput(%q, %v, %v) = %q, want %q", raw, tc.isDaemonChild, tc.isTerminal, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAuthDaemonRedactsBootstrapTokenInLog(test *testing.T) {
+	binary := buildTestBinary(test)
+	home := shortTempDir(test)
+	dataDir := filepath.Join(shortTempDir(test), "auth")
+	port := freePort(test)
+
+	runCLI := func(args ...string) (string, error) {
+		cmd := exec.Command(binary, args...)
+		cmd.Env = append(filteredEnv(os.Environ(), "HOME", "USERPROFILE", "SSH_AUTH_SOCK", daemonChildEnv), "HOME="+home, "USERPROFILE="+home, "SSH_AUTH_SOCK=")
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	startOut, err := runCLI("--listen", fmt.Sprintf("127.0.0.1:%d", port), "--data-dir", dataDir, "--auth", "--no-browser")
+	if err != nil {
+		test.Fatalf("start auth daemon failed: %v\n%s", err, startOut)
+	}
+	test.Cleanup(func() { _, _ = runCLI("stop", "--data-dir", dataDir) })
+
+	var openURL string
+	for line := range strings.SplitSeq(startOut, "\n") {
+		if after, ok := strings.CutPrefix(line, "Open: "); ok {
+			openURL = strings.TrimSpace(after)
+			break
+		}
+	}
+	_, token, ok := strings.Cut(openURL, "#bootstrap=")
+	if !ok || token == "" || token == "[REDACTED]" {
+		test.Fatalf("expected one-time bootstrap URL in parent output, got %q from:\n%s", openURL, startOut)
+	}
+
+	logBytes, err := os.ReadFile(filepath.Join(dataDir, "sshw.log"))
+	if err != nil {
+		test.Fatalf("read daemon log: %v", err)
+	}
+	logText := string(logBytes)
+	if strings.Contains(logText, token) {
+		test.Fatalf("daemon log leaked plaintext bootstrap token:\n%s", logText)
+	}
+	if !strings.Contains(logText, "#bootstrap=[REDACTED]") {
+		test.Fatalf("expected redacted bootstrap marker in daemon log:\n%s", logText)
+	}
+
+	stopOut, err := runCLI("stop", "--data-dir", dataDir)
+	if err != nil {
+		test.Fatalf("stop auth daemon failed: %v\n%s", err, stopOut)
+	}
+}

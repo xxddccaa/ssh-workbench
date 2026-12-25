@@ -327,15 +327,19 @@ func Compose(ctx context.Context, store *sqlite.Store, options Options) (httpapi
 		services.Documents = localdocs.New()
 	}
 	// Revoking a login ends everything it started: pending prompts,
-	// terminals, tunnels and the unlocked vault key.
+	// terminals, tunnels, and the unlocked vault key once no active sessions remain.
 	requireAuth := options.RequireAuth || options.Remote
-	services.Auth = auth.NewWithMode(options.Remote, requireAuth, options.PasswordHash, func(owner string) {
+	var authService *auth.Service
+	authService = auth.NewWithMode(options.Remote, requireAuth, options.PasswordHash, func(owner string) {
 		attempts.CloseOwner(owner)
 		sessionForwards.CloseOwner(owner)
 		terminalService.CloseOwner(owner)
 		tunnelService.CloseOwner(owner)
-		secrets.Lock()
+		if authService == nil || authService.ActiveSessionCount() == 0 {
+			secrets.Lock()
+		}
 	})
+	services.Auth = authService
 	return services, func() {
 		services.Auth.Close()
 		sessionForwards.Close()
