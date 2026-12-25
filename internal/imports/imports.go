@@ -42,13 +42,16 @@ type Result struct {
 	Skipped []Skip          `json:"skipped"`
 }
 
+const proxyCommandDisabledMessage = "远程模式或禁用本机 SSH 时禁止导入 ProxyCommand。"
+
 type Service struct {
 	hosts      *hosts.Service
 	allowAgent bool
+	localFiles bool
 }
 
-func New(hostService *hosts.Service, allowAgent bool) *Service {
-	return &Service{hosts: hostService, allowAgent: allowAgent}
+func New(hostService *hosts.Service, allowAgent, localFiles bool) *Service {
+	return &Service{hosts: hostService, allowAgent: allowAgent, localFiles: localFiles}
 }
 
 func (service *Service) parse(source Source) (sshconfig.Result, string, error) {
@@ -237,6 +240,15 @@ func (service *Service) Preview(ctx context.Context, source Source) (Preview, er
 		if candidate.Diagnostics == nil {
 			candidate.Diagnostics = []sshconfig.Diagnostic{}
 		}
+		if !service.localFiles && strings.TrimSpace(candidate.ProxyCommand) != "" {
+			candidate.ProxyCommand = ""
+			candidate.Importable = false
+			candidate.Diagnostics = append(candidate.Diagnostics, sshconfig.Diagnostic{
+				Level:     sshconfig.LevelBlocked,
+				Directive: "ProxyCommand",
+				Message:   proxyCommandDisabledMessage,
+			})
+		}
 		preview.Candidates = append(preview.Candidates, Candidate{Candidate: candidate, Existing: duplicate(existing, candidate.Alias, candidate.Hostname, candidate.Port, candidate.User) != ""})
 	}
 	return preview, nil
@@ -321,6 +333,9 @@ func (run *application) importAlias(alias string, asJump bool) string {
 	if !exists {
 		return run.skip(alias, "配置中没有这个主机。")
 	}
+	if !run.service.localFiles && strings.TrimSpace(candidate.ProxyCommand) != "" {
+		return run.skip(alias, proxyCommandDisabledMessage)
+	}
 	if !candidate.Importable {
 		return run.skip(alias, "包含不支持的设置，请查看诊断。")
 	}
@@ -342,7 +357,11 @@ func (run *application) importAlias(alias string, asJump bool) string {
 	if username == "" {
 		return run.skip(alias, "缺少 User，无法确定登录用户名。")
 	}
-	profile := hosts.Profile{Name: truncate(candidate.Alias, 80), Hostname: candidate.Hostname, Port: candidate.Port, Username: username, Group: run.group, Color: "teal", ProxyCommand: candidate.ProxyCommand}
+	proxyCommand := candidate.ProxyCommand
+	if !run.service.localFiles {
+		proxyCommand = ""
+	}
+	profile := hosts.Profile{Name: truncate(candidate.Alias, 80), Hostname: candidate.Hostname, Port: candidate.Port, Username: username, Group: run.group, Color: "teal", ProxyCommand: proxyCommand}
 	profile.AuthMode, profile.IdentityFile = run.authentication(candidate)
 	jumps := candidate.Jumps
 	if len(jumps) == 0 && candidate.Jump != nil {

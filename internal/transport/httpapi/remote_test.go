@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -17,6 +18,170 @@ import (
 	"sshworkbench/internal/bootstrap"
 	"sshworkbench/internal/transport/httpapi"
 )
+
+func closedLoopbackPort(test *testing.T) int {
+	test.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		test.Fatal(err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	_ = listener.Close()
+	return port
+}
+
+func assertImportAndQuickConnectProxyBlocked(test *testing.T, fixture *harness) {
+	test.Helper()
+	cfg := `
+Host proxy-host
+    HostName proxy.internal
+    User ops
+    ProxyCommand ssh -W %h:%p bastion
+
+Host clean-host
+    HostName clean.internal
+    User ops
+
+Host bastion-proxy
+    HostName bastion.internal
+    User jump
+    ProxyCommand nc %h %p
+
+Host jump-via-proxy
+    HostName behind.internal
+    User app
+    ProxyJump bastion-proxy
+`
+	previewBody, _ := fixture.call("POST", "/api/v1/imports/ssh-config/preview", map[string]string{"source": "text", "content": cfg}, 200)
+	var preview struct {
+		Candidates []struct {
+			Alias        string `json:"alias"`
+			ProxyCommand string `json:"proxyCommand"`
+			Importable   bool   `json:"importable"`
+			Diagnostics  []struct {
+				Level     string `json:"level"`
+				Directive string `json:"directive"`
+				Message   string `json:"message"`
+			} `json:"diagnostics"`
+		} `json:"candidates"`
+	}
+	if err := json.Unmarshal(previewBody, &preview); err != nil {
+		test.Fatalf("decode preview: %v (%s)", err, previewBody)
+	}
+	byAlias := make(map[string]int, len(preview.Candidates))
+	for i, c := range preview.Candidates {
+		byAlias[c.Alias] = i
+	}
+	for _, alias := range []string{"proxy-host", "bastion-proxy"} {
+		idx, ok := byAlias[alias]
+		if !ok {
+			test.Fatalf("missing candidate %s in %s", alias, previewBody)
+		}
+		c := preview.Candidates[idx]
+		if c.ProxyCommand != "" || c.Importable {
+			test.Fatalf("expected %s stripped & non-importable, got %+v", alias, c)
+		}
+		hasBlocked := false
+		for _, d := range c.Diagnostics {
+			if d.Level == "blocked" && d.Directive == "ProxyCommand" {
+				hasBlocked = true
+			}
+		}
+		if !hasBlocked {
+			test.Fatalf("expected blocked ProxyCommand diagnostic for %s, got %+v", alias, c.Diagnostics)
+		}
+	}
+	cleanIdx, ok := byAlias["clean-host"]
+	if !ok || !preview.Candidates[cleanIdx].Importable {
+		test.Fatalf("expected clean-host importable in preview: %s", previewBody)
+	}
+
+	applyBody, _ := fixture.call("POST", "/api/v1/imports/ssh-config/apply", map[string]any{
+		"source":  "text",
+		"content": cfg,
+		"aliases": []string{"proxy-host", "bastion-proxy", "jump-via-proxy", "clean-host"},
+	}, 200)
+	var applied struct {
+		Created []struct {
+			Name         string `json:"name"`
+			ProxyCommand string `json:"proxyCommand"`
+		} `json:"created"`
+		Skipped []struct {
+			Alias  string `json:"alias"`
+			Reason string `json:"reason"`
+		} `json:"skipped"`
+	}
+	if err := json.Unmarshal(applyBody, &applied); err != nil {
+		test.Fatalf("decode apply: %v (%s)", err, applyBody)
+	}
+	if len(applied.Created) != 1 || applied.Created[0].Name != "clean-host" || applied.Created[0].ProxyCommand != "" {
+		test.Fatalf("expected only clean-host created, got %+v", applied)
+	}
+	skipped := make(map[string]string, len(applied.Skipped))
+	for _, s := range applied.Skipped {
+		skipped[s.Alias] = s.Reason
+	}
+	for _, alias := range []string{"proxy-host", "bastion-proxy"} {
+		if skipped[alias] != "远程模式或禁用本机 SSH 时禁止导入 ProxyCommand。" {
+			test.Fatalf("expected %s skipped with ProxyCommand reason, got %+v", alias, applied.Skipped)
+		}
+	}
+	if skipped["jump-via-proxy"] == "" {
+		test.Fatalf("expected jump-via-proxy skipped with reason, got %+v", applied.Skipped)
+	}
+	hostsBody, _ := fixture.call("GET", "/api/v1/hosts", nil, 200)
+	if bytes.Contains(hostsBody, []byte(`"proxy-host"`)) || bytes.Contains(hostsBody, []byte(`"bastion-proxy"`)) || bytes.Contains(hostsBody, []byte(`"jump-via-proxy"`)) {
+		test.Fatalf("ProxyCommand host persisted unexpectedly: %s", hostsBody)
+	}
+
+	attemptErrBody, _ := fixture.call("POST", "/api/v1/attempts", map[string]any{
+		"purpose": "terminal",
+		"quickConnect": map[string]any{
+			"hostname":     "127.0.0.1",
+			"port":         22,
+			"username":     "u",
+			"authMode":     "password",
+			"proxyCommand": "ssh -W %h:%p bastion",
+		},
+		"rows":        24,
+		"cols":        80,
+		"credentials": map[string]string{},
+	}, 403)
+	var attemptErr struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(attemptErrBody, &attemptErr); err != nil || attemptErr.Error.Code != "proxy_command_disabled" {
+		test.Fatalf("expected proxy_command_disabled on quickConnect attempt, got %s err=%v", attemptErrBody, err)
+	}
+
+	// Whitespace-only proxyCommand must not be rejected with proxy_command_disabled.
+	closedPort := closedLoopbackPort(test)
+	blankBody, _ := fixture.call("POST", "/api/v1/attempts", map[string]any{
+		"purpose": "terminal",
+		"quickConnect": map[string]any{
+			"hostname":     "127.0.0.1",
+			"port":         closedPort,
+			"username":     "u",
+			"authMode":     "password",
+			"proxyCommand": "   ",
+		},
+		"rows":        24,
+		"cols":        80,
+		"credentials": map[string]string{},
+	}, 202)
+	var started struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(blankBody, &started); err == nil && started.ID != "" {
+		req, _ := http.NewRequest(http.MethodDelete, fixture.server.URL+"/api/v1/attempts/"+started.ID, nil)
+		req.Header.Set("X-CSRF-Token", fixture.csrf)
+		if resp, err := fixture.client.Do(req); err == nil {
+			_ = resp.Body.Close()
+		}
+	}
+}
 
 func TestRemoteTLSRequiresLoginAndDisablesLocalCapabilities(test *testing.T) {
 	home := test.TempDir()
@@ -90,10 +255,80 @@ func TestRemoteTLSRequiresLoginAndDisablesLocalCapabilities(test *testing.T) {
 	fixture.call("POST", "/api/v1/imports/ssh-config/preview", map[string]string{"source": "local"}, 403)
 	fixture.call("GET", "/api/v1/local-documents/anything", nil, 403)
 	fixture.call("POST", "/api/v1/attempts", map[string]any{"purpose": "terminal", "hostId": "local:shell", "rows": 24, "cols": 80, "credentials": map[string]string{}}, 403)
+	assertImportAndQuickConnectProxyBlocked(test, fixture)
+}
+
+func TestDisableLocalSSHBlocksImportAndQuickConnectProxyCommand(test *testing.T) {
+	home := test.TempDir()
+	test.Setenv("HOME", home)
+	test.Setenv("USERPROFILE", home)
+	store, err := sqlite.Open(filepath.Join(test.TempDir(), "private"))
+	if err != nil {
+		test.Fatal(err)
+	}
+	defer store.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	services, closeServices := bootstrap.Compose(ctx, store, bootstrap.Options{
+		RequireAuth:     true,
+		DisableLocalSSH: true,
+		Keyring:         &memoryKeyring{secrets: map[string]string{}},
+	})
+	defer closeServices()
+	server := httptest.NewUnstartedServer(nil)
+	origin := "http://" + server.Listener.Addr().String()
+	handler, err := httpapi.New(httpapi.Config{
+		Origin:        origin,
+		RequireAuth:   true,
+		LocalFiles:    false,
+		Agent:         false,
+		LocalTerminal: false,
+		Version:       "test",
+	}, services, fstest.MapFS{})
+	if err != nil {
+		test.Fatal(err)
+	}
+	server.Config.Handler = handler
+	server.Start()
+	defer server.Close()
+	client := server.Client()
+	client.Jar, _ = cookiejar.New(nil)
+	fixture := &harness{test: test, server: server, client: client, auth: services.Auth, terminals: services.Terminals, services: services}
+	fixture.authorize()
+	assertImportAndQuickConnectProxyBlocked(test, fixture)
 }
 
 func TestLocalModeAllowsSavingProxyCommand(test *testing.T) {
 	fixture := newHarness(test)
 	fixture.authorize()
 	fixture.call("POST", "/api/v1/hosts", hostRequest("proxy", "127.0.0.1:22", "u", "password", map[string]any{"proxyCommand": "ssh -W %h:%p bastion"}), 201)
+	cfg := "Host local-proxy\n    HostName 127.0.0.1\n    User u\n    ProxyCommand ssh -W %h:%p bastion\n"
+	previewBody, _ := fixture.call("POST", "/api/v1/imports/ssh-config/preview", map[string]string{"source": "text", "content": cfg}, 200)
+	if !bytes.Contains(previewBody, []byte(`"proxyCommand":"ssh -W %h:%p bastion"`)) || !bytes.Contains(previewBody, []byte(`"importable":true`)) {
+		test.Fatalf("expected local mode preview to allow ProxyCommand, got %s", previewBody)
+	}
+	closedPort := closedLoopbackPort(test)
+	attemptBody, _ := fixture.call("POST", "/api/v1/attempts", map[string]any{
+		"purpose": "terminal",
+		"quickConnect": map[string]any{
+			"hostname":     "127.0.0.1",
+			"port":         closedPort,
+			"username":     "u",
+			"authMode":     "password",
+			"proxyCommand": "ssh -W %h:%p bastion",
+		},
+		"rows":        24,
+		"cols":        80,
+		"credentials": map[string]string{},
+	}, 202)
+	var started struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(attemptBody, &started); err == nil && started.ID != "" {
+		req, _ := http.NewRequest(http.MethodDelete, fixture.server.URL+"/api/v1/attempts/"+started.ID, nil)
+		req.Header.Set("X-CSRF-Token", fixture.csrf)
+		if resp, err := fixture.client.Do(req); err == nil {
+			_ = resp.Body.Close()
+		}
+	}
 }

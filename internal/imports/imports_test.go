@@ -153,7 +153,7 @@ Host *
     User defaultuser
     Port 2200
 `
-		svc := New(hostSvc, true)
+		svc := New(hostSvc, true, true)
 		preview, err := svc.Preview(ctx, Source{Local: false, Content: []byte(cfg)})
 		if err != nil {
 			t.Fatalf("preview failed: %v", err)
@@ -217,7 +217,7 @@ Host *
 
 	t.Run("oversized and long-line configs return invalid_ssh_config", func(t *testing.T) {
 		t.Parallel()
-		svc := New(hosts.New(newMemoryHostRepo()), true)
+		svc := New(hosts.New(newMemoryHostRepo()), true, true)
 		tooBig := make([]byte, sshconfig.MaxConfigSize+1)
 		if _, err := svc.Preview(ctx, Source{Content: tooBig}); faultCode(err) != "invalid_ssh_config" {
 			t.Fatalf("expected invalid_ssh_config for oversized text, got %v", err)
@@ -233,7 +233,7 @@ Host *
 		sentinel := errors.New("db down")
 		repo := newMemoryHostRepo()
 		repo.listErr = sentinel
-		svc := New(hosts.New(repo), true)
+		svc := New(hosts.New(repo), true, true)
 		if _, err := svc.Preview(ctx, Source{Content: []byte("Host a\n    HostName a.test\n")}); !errors.Is(err, sentinel) {
 			t.Fatalf("expected %v, got %v", sentinel, err)
 		}
@@ -243,7 +243,7 @@ Host *
 func TestApplyValidationAndSelection(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	svc := New(hosts.New(newMemoryHostRepo()), true)
+	svc := New(hosts.New(newMemoryHostRepo()), true, true)
 
 	tooMany := make([]string, 501)
 	for i := range tooMany {
@@ -336,7 +336,7 @@ Host %s
     HostName long.internal
     User ops
 `, longAlias)
-		svc := New(hostSvc, true)
+		svc := New(hostSvc, true, true)
 		res, err := svc.Apply(ctx, Source{Content: []byte(cfg)}, []string{"web", "web", "missing", "dup-host", "no-user", "bad-port", "too-deep", longAlias}, "   ")
 		if err != nil {
 			t.Fatalf("apply failed: %v", err)
@@ -397,7 +397,7 @@ Host target-existing-jump
     User app
     ProxyJump preexisting-bastion
 `
-		svc := New(hostSvc, true)
+		svc := New(hostSvc, true, true)
 		res, err := svc.Apply(ctx, Source{Content: []byte(cfg)}, []string{"target-new-jump", "target-existing-jump"}, "prod")
 		if err != nil {
 			t.Fatalf("apply failed: %v", err)
@@ -433,7 +433,7 @@ Host leaf2
 			t.Run(fmt.Sprintf("allowAgent=%v", allowAgent), func(t *testing.T) {
 				t.Parallel()
 				hostSvc := hosts.New(newMemoryHostRepo())
-				res, err := New(hostSvc, allowAgent).Apply(ctx, Source{Content: []byte(cfg)}, []string{"leaf", "leaf2"}, "net")
+				res, err := New(hostSvc, allowAgent, true).Apply(ctx, Source{Content: []byte(cfg)}, []string{"leaf", "leaf2"}, "net")
 				if err != nil {
 					t.Fatalf("apply failed: %v", err)
 				}
@@ -499,7 +499,7 @@ Host key-or-agent
 			},
 		} {
 			hostSvc := hosts.New(newMemoryHostRepo())
-			res, err := New(hostSvc, tc.allowAgent).Apply(ctx, Source{Content: []byte(cfg)}, []string{"agent-host", "key-only-host", "key-or-agent"}, "auth")
+			res, err := New(hostSvc, tc.allowAgent, true).Apply(ctx, Source{Content: []byte(cfg)}, []string{"agent-host", "key-only-host", "key-or-agent"}, "auth")
 			if err != nil {
 				t.Fatalf("apply failed: %v", err)
 			}
@@ -517,14 +517,14 @@ Host key-or-agent
 
 		listErrRepo := newMemoryHostRepo()
 		listErrRepo.listErr = errors.New("list failed")
-		res, err := New(hosts.New(listErrRepo), true).Apply(ctx, Source{Content: []byte(cfg)}, []string{"app"}, "g")
+		res, err := New(hosts.New(listErrRepo), true, true).Apply(ctx, Source{Content: []byte(cfg)}, []string{"app"}, "g")
 		if err != nil || len(res.Skipped) != 1 || res.Skipped[0].Reason != "无法读取已有主机。" {
 			t.Fatalf("expected skip on list error, got res=%+v err=%v", res, err)
 		}
 
 		putErrRepo := newMemoryHostRepo()
 		putErrRepo.putErr = fault.New(500, "save_failed", "保存失败")
-		res, err = New(hosts.New(putErrRepo), true).Apply(ctx, Source{Content: []byte(cfg)}, []string{"app"}, "g")
+		res, err = New(hosts.New(putErrRepo), true, true).Apply(ctx, Source{Content: []byte(cfg)}, []string{"app"}, "g")
 		if err != nil || len(res.Skipped) != 1 || res.Skipped[0].Reason != "保存失败" {
 			t.Fatalf("expected skip on put error, got res=%+v err=%v", res, err)
 		}
@@ -537,7 +537,7 @@ func TestLocalSSHConfigListResolveAndApply(t *testing.T) {
 
 	t.Run("missing local config returns empty list", func(t *testing.T) {
 		t.Setenv("HOME", t.TempDir())
-		svc := New(hosts.New(newMemoryHostRepo()), true)
+		svc := New(hosts.New(newMemoryHostRepo()), true, true)
 		list, err := svc.ListHosts()
 		if err != nil {
 			t.Fatalf("list failed: %v", err)
@@ -553,7 +553,7 @@ func TestLocalSSHConfigListResolveAndApply(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Setenv("HOME", home)
-		svc := New(hosts.New(newMemoryHostRepo()), true)
+		svc := New(hosts.New(newMemoryHostRepo()), true, true)
 		if _, err := svc.ListHosts(); faultCode(err) != "invalid_ssh_config" {
 			t.Fatalf("expected invalid_ssh_config, got %v", err)
 		}
@@ -587,7 +587,7 @@ Host no-user-local
 		writeLocalSSHConfig(t, cfg)
 
 		hostSvc := hosts.New(newMemoryHostRepo())
-		svc := New(hostSvc, false)
+		svc := New(hostSvc, false, true)
 
 		list, err := svc.ListHosts()
 		if err != nil {
@@ -662,6 +662,157 @@ Host no-user-local
 		}
 		if created["no-user-local"].Username == "" || created["no-user-local"].AuthMode != hosts.AuthAuto {
 			t.Fatalf("expected local username fallback and AuthAuto, got %+v", created["no-user-local"])
+		}
+	})
+}
+
+func TestImportRemoteDisablesProxyCommand(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cfg := `
+Host proxy-direct
+    HostName proxy.internal
+    User ops
+    ProxyCommand ssh -W %h:%p gateway
+
+Host bastion-proxy
+    HostName bastion.internal
+    User jump
+    ProxyCommand nc %h %p
+
+Host via-proxy-jump
+    HostName target.internal
+    User app
+    ProxyJump bastion-proxy
+
+Host clean
+    HostName clean.internal
+    User ops
+`
+	t.Run("localFiles false blocks ProxyCommand in preview and apply including jump aliases", func(t *testing.T) {
+		t.Parallel()
+		hostSvc := hosts.New(newMemoryHostRepo())
+		svc := New(hostSvc, false, false)
+
+		preview, err := svc.Preview(ctx, Source{Local: false, Content: []byte(cfg)})
+		if err != nil {
+			t.Fatalf("preview failed: %v", err)
+		}
+		for _, alias := range []string{"proxy-direct", "bastion-proxy"} {
+			c := candidateByAlias(t, preview, alias)
+			if c.ProxyCommand != "" {
+				t.Fatalf("expected ProxyCommand stripped for %s, got %q", alias, c.ProxyCommand)
+			}
+			if c.Importable {
+				t.Fatalf("expected %s not importable when localFiles=false: %+v", alias, c)
+			}
+			found := false
+			for _, d := range c.Diagnostics {
+				if d.Level == sshconfig.LevelBlocked && d.Directive == "ProxyCommand" && d.Message == proxyCommandDisabledMessage {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("expected blocked ProxyCommand diagnostic on %s, got %+v", alias, c.Diagnostics)
+			}
+		}
+		clean := candidateByAlias(t, preview, "clean")
+		if !clean.Importable || clean.ProxyCommand != "" {
+			t.Fatalf("expected clean candidate unaffected: %+v", clean)
+		}
+
+		res, err := svc.Apply(ctx, Source{Local: false, Content: []byte(cfg)}, []string{"proxy-direct", "bastion-proxy", "via-proxy-jump", "clean"}, "remote")
+		if err != nil {
+			t.Fatalf("apply failed: %v", err)
+		}
+		if len(res.Created) != 1 || res.Created[0].Name != "clean" || res.Created[0].ProxyCommand != "" {
+			t.Fatalf("expected only clean host created, got %+v", res.Created)
+		}
+		skipped := make(map[string]string, len(res.Skipped))
+		for _, s := range res.Skipped {
+			skipped[s.Alias] = s.Reason
+		}
+		if skipped["proxy-direct"] != proxyCommandDisabledMessage {
+			t.Fatalf("expected proxy-direct skip reason %q, got %+v", proxyCommandDisabledMessage, skipped)
+		}
+		if skipped["bastion-proxy"] != proxyCommandDisabledMessage {
+			t.Fatalf("expected bastion-proxy skip reason %q, got %+v", proxyCommandDisabledMessage, skipped)
+		}
+		if _, ok := skipped["via-proxy-jump"]; !ok {
+			t.Fatalf("expected via-proxy-jump skipped when jump uses ProxyCommand, got %+v", skipped)
+		}
+		stored, err := hostSvc.List(ctx)
+		if err != nil {
+			t.Fatalf("list hosts failed: %v", err)
+		}
+		if len(stored) != 1 || stored[0].Name != "clean" {
+			t.Fatalf("expected only clean host persisted, got %+v", stored)
+		}
+
+		// Also verify recursive asJump=true import refuses ProxyCommand candidates
+		// even if sshconfig passed the parent through.
+		run := &application{
+			service: svc,
+			ctx:     ctx,
+			group:   "remote",
+			candidates: map[string]sshconfig.Candidate{
+				"jump-with-proxy": {
+					Alias:        "jump-with-proxy",
+					Hostname:     "jump.internal",
+					Port:         22,
+					User:         "jump",
+					ProxyCommand: "nc %h %p",
+					Importable:   true,
+				},
+			},
+			created: map[string]string{},
+			result:  Result{Created: []hosts.Profile{}, Skipped: []Skip{}},
+		}
+		if gotID := run.importAlias("jump-with-proxy", true); gotID != "" {
+			t.Fatalf("expected asJump=true ProxyCommand candidate rejected, got id %q", gotID)
+		}
+		if len(run.result.Created) != 0 || len(run.result.Skipped) != 1 || run.result.Skipped[0].Reason != proxyCommandDisabledMessage {
+			t.Fatalf("unexpected asJump=true result: %+v", run.result)
+		}
+	})
+
+	t.Run("localFiles true retains ProxyCommand import", func(t *testing.T) {
+		t.Parallel()
+		hostSvc := hosts.New(newMemoryHostRepo())
+		svc := New(hostSvc, true, true)
+
+		preview, err := svc.Preview(ctx, Source{Local: false, Content: []byte(cfg)})
+		if err != nil {
+			t.Fatalf("preview failed: %v", err)
+		}
+		direct := candidateByAlias(t, preview, "proxy-direct")
+		if !direct.Importable || direct.ProxyCommand != "ssh -W %h:%p gateway" {
+			t.Fatalf("expected localFiles=true to retain ProxyCommand, got %+v", direct)
+		}
+		res, err := svc.Apply(ctx, Source{Local: false, Content: []byte(cfg)}, []string{"proxy-direct"}, "local")
+		if err != nil {
+			t.Fatalf("apply failed: %v", err)
+		}
+		if len(res.Skipped) != 0 || len(res.Created) != 1 || res.Created[0].ProxyCommand != "ssh -W %h:%p gateway" {
+			t.Fatalf("expected proxy-direct imported intact, got %+v", res)
+		}
+	})
+
+	t.Run("localFiles false defense in depth strips non-empty ProxyCommand on direct save", func(t *testing.T) {
+		t.Parallel()
+		hostSvc := hosts.New(newMemoryHostRepo())
+		svc := New(hostSvc, false, false)
+		// Whitespace-only ProxyCommand is not treated as an executable proxy command
+		// and must still never be persisted as non-empty when localFiles=false.
+		whitespaceCfg := "Host blank\n    HostName blank.internal\n    User ops\n    ProxyCommand \"   \"\n"
+		res, err := svc.Apply(ctx, Source{Local: false, Content: []byte(whitespaceCfg)}, []string{"blank"}, "remote")
+		if err != nil {
+			t.Fatalf("apply failed: %v", err)
+		}
+		for _, created := range res.Created {
+			if created.ProxyCommand != "" {
+				t.Fatalf("expected empty ProxyCommand persisted when localFiles=false, got %q", created.ProxyCommand)
+			}
 		}
 	})
 }

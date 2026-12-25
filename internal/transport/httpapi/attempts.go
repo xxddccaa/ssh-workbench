@@ -3,6 +3,7 @@ package httpapi
 import (
 	"net/http"
 	"strconv"
+	"strings"
 
 	"sshworkbench/internal/connections"
 	"sshworkbench/internal/fault"
@@ -17,6 +18,11 @@ func (server *Server) startAttempt(response http.ResponseWriter, request *http.R
 	}
 	launchRequest := launch.Request{HostID: valueOf(input.HostId), Rows: valueOf(input.Rows), Cols: valueOf(input.Cols), Credentials: credentialInput(input.Credentials), UseSaved: valueOf(input.UseSaved), RememberLabel: valueOf(input.RememberLabel)}
 	if input.QuickConnect != nil {
+		proxyCommand := valueOf(input.QuickConnect.ProxyCommand)
+		if strings.TrimSpace(proxyCommand) != "" && (server.config.Remote || !server.config.LocalFiles) {
+			writeError(response, fault.New(403, "proxy_command_disabled", "远程模式禁止配置 ProxyCommand。"))
+			return
+		}
 		launchRequest.QuickConnect = &launch.QuickConnect{
 			Name:         valueOf(input.QuickConnect.Name),
 			Hostname:     input.QuickConnect.Hostname,
@@ -24,7 +30,7 @@ func (server *Server) startAttempt(response http.ResponseWriter, request *http.R
 			Username:     valueOf(input.QuickConnect.Username),
 			AuthMode:     string(valueOf(input.QuickConnect.AuthMode)),
 			IdentityFile: valueOf(input.QuickConnect.IdentityFile),
-			ProxyCommand: valueOf(input.QuickConnect.ProxyCommand),
+			ProxyCommand: proxyCommand,
 		}
 	}
 	if input.JumpCredentials != nil {
