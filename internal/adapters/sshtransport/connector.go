@@ -25,8 +25,8 @@ import (
 
 const (
 	handshakeTimeout  = 20 * time.Second
-	keepAliveInterval = 30 * time.Second
-	keepAliveTimeout  = 3 * time.Minute
+	keepAliveInterval = 15 * time.Second
+	keepAliveTimeout  = 45 * time.Second
 )
 
 type Options struct {

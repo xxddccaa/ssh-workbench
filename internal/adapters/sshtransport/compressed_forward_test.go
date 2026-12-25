@@ -71,6 +71,18 @@ func TestBuildCompressedSSHArgs(test *testing.T) {
 			{Host: hosts.Profile{ID: "h1", Hostname: "1.2.3.4", Port: 22, AuthMode: hosts.AuthPassword}},
 			{Host: hosts.Profile{ID: "h2", Hostname: "1.2.3.4", Port: 22, AuthMode: hosts.AuthKeyboardInteractive}},
 			{
+				Host:        hosts.Profile{ID: "sshcfg:pw-alias", Hostname: "1.2.3.4", Port: 22, AuthMode: hosts.AuthAuto},
+				Credentials: connections.Credentials{Password: "secret"},
+			},
+			{
+				Host:        hosts.Profile{ID: "saved-pw-auto", Hostname: "1.2.3.4", Port: 22, Username: "root", AuthMode: hosts.AuthAuto},
+				Credentials: connections.Credentials{Password: "secret"},
+			},
+			{
+				Host:        hosts.Profile{ID: "saved-pw-key", Hostname: "1.2.3.4", Port: 22, Username: "root", AuthMode: hosts.AuthKey},
+				Credentials: connections.Credentials{Password: "secret"},
+			},
+			{
 				Host: hosts.Profile{ID: "h3", Hostname: "1.2.3.4", Port: 22, AuthMode: hosts.AuthKey},
 				Jump: &connections.Hop{Host: hosts.Profile{ID: "jump", Hostname: "5.6.7.8", Port: 22}},
 			},
