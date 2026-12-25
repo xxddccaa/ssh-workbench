@@ -142,11 +142,6 @@ function collectWebgl2Contexts(canvases: Iterable<CanvasLike>): WebglContextLike
   return contexts
 }
 
-function looksPermanentlyUnsupported(error: unknown): boolean {
-  if (!(error instanceof Error)) return false
-  return /webgl2.*not supported|safari 16|unsupported/i.test(error.message)
-}
-
 function createTabId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID()
@@ -318,10 +313,8 @@ export class WebglPool {
     let addon: WebglAddonLike
     try {
       addon = client.attachAddon()
-    } catch (error) {
-      if (this.totalAttached === 0 && (looksPermanentlyUnsupported(error) || !this.isWebgl2Supported())) {
-        this.permanentlyUnsupported = true
-      } else if (this.totalAttached === 0) {
+    } catch {
+      if (this.totalAttached === 0) {
         // First-ever WebGL creation failed even with an empty pool; treat as unsupported
         // hardware/browser environment rather than retrying indefinitely.
         this.permanentlyUnsupported = true

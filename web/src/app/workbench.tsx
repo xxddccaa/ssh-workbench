@@ -343,9 +343,6 @@ export function Workbench({
   const uploadRef = useRef(upload)
   uploadRef.current = upload
   const broadcastTargetsRef = useRef<ReadonlySet<string>>(new Set())
-  const handleBroadcastTargetsChange = useCallback((selected: ReadonlySet<string>) => {
-    broadcastTargetsRef.current = selected
-  }, [])
 
   const terminalOptions = useMemo(
     () => ({
@@ -603,6 +600,35 @@ export function Workbench({
     return wokenByKey
   }, [])
 
+  const handleBroadcastTargetsChange = useCallback(
+    (selected: ReadonlySet<string>) => {
+      broadcastTargetsRef.current = selected
+      if (selected.size === 0) return
+      const keysToWake: string[] = []
+      for (const tab of tabsRef.current) {
+        if (
+          tab.hibernated &&
+          tab.hibernatedInfo &&
+          !tab.session &&
+          selected.has(tab.hibernatedInfo.id)
+        ) {
+          keysToWake.push(tab.key)
+        }
+      }
+      if (keysToWake.length > 0) {
+        wakeAndTouchTabs(keysToWake)
+      }
+      // Open WebSockets for selected background broadcast targets (woken or
+      // unmounted) so they become ready without requiring a visible pane mount.
+      for (const tab of tabsRef.current) {
+        if (tab.session && selected.has(tab.session.info.id)) {
+          tab.session.controller.ensureConnected()
+        }
+      }
+    },
+    [wakeAndTouchTabs],
+  )
+
   useEffect(() => {
     if (!commands) broadcastTargetsRef.current = new Set()
   }, [commands])
@@ -742,6 +768,7 @@ export function Workbench({
         focused: () => {
           const slot = slotsRef.current.indexOf(key)
           if (slot >= 0) setFocusedSlot(slot)
+          wakeAndTouchTabs([key])
         },
         openPath: (target) => {
           const base =
@@ -1090,9 +1117,13 @@ export function Workbench({
         case 'tab.close':
           if (focusedKey) void closeTab(focusedKey)
           break
-        case 'pane.next':
-          setFocusedSlot((current) => nextIndex(slots.length, current, 1))
+        case 'pane.next': {
+          const nextSlot = nextIndex(slots.length, focusedSlot, 1)
+          setFocusedSlot(nextSlot)
+          const nextKey = nextSlot >= 0 ? slots[nextSlot] : null
+          if (nextKey) wakeAndTouchTabs([nextKey])
           break
+        }
         case 'layout.single':
         case 'layout.columns':
         case 'layout.rows':
@@ -1211,22 +1242,33 @@ export function Workbench({
     () => new Map(allKnownHosts.map((host) => [host.id, host])),
     [allKnownHosts],
   )
-  const commandTargets: CommandTarget[] = tabs.flatMap((tab) =>
-    tab.session
-      ? [
-          {
-            id: tab.session.info.id,
-            name: tab.host.name,
-            address: isLocalHost(tab.host)
-              ? 'localhost (本机)'
-              : `${tab.host.username}@${tab.host.hostname}:${tab.host.port}`,
-            production: !!tab.host.production,
-            ready: () => tab.session?.controller.ready() ?? false,
-            send: (text: string) => tab.session?.controller.sendText(text) ?? false,
-          },
-        ]
-      : [],
-  )
+  const commandTargets: CommandTarget[] = tabs.flatMap((tab) => {
+    const info = tabTerminalInfo(tab)
+    if (!info) return []
+    const terminalId = info.id
+    return [
+      {
+        id: terminalId,
+        name: tab.host.name,
+        address: isLocalHost(tab.host)
+          ? 'localhost (本机)'
+          : `${tab.host.username}@${tab.host.hostname}:${tab.host.port}`,
+        production: !!tab.host.production,
+        ready: () => {
+          const current = tabsRef.current.find(
+            (candidate) => tabTerminalInfo(candidate)?.id === terminalId,
+          )
+          return current?.session?.controller.ready() ?? false
+        },
+        send: (text: string) => {
+          const current = tabsRef.current.find(
+            (candidate) => tabTerminalInfo(candidate)?.id === terminalId,
+          )
+          return current?.session?.controller.sendText(text) ?? false
+        },
+      },
+    ]
+  })
   const activeTarget = commandTargets.find((target) => target.id === activeSession?.info.id)
 
   const paneActionsRef = useRef<{

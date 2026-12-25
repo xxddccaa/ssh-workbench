@@ -173,4 +173,60 @@ describe('background tab hibernation', () => {
     expect(restoredTab.session?.controller.resumed).toBe(true)
     expect(restoredTab.lastActiveAt).toBe(now + 5_000)
   })
+
+  it('keeps hibernated tabs discoverable for broadcast and wakes only selected targets', () => {
+    const now = 600_000
+    const tabs = [
+      makeTab(1, now - 1_000),
+      makeTab(2, now - 120_000, { hibernated: true }),
+      makeTab(3, now - 180_000, { hibernated: true }),
+    ]
+
+    // All three tabs still expose terminal info so none vanish from broadcast targets.
+    const targetIds = tabs.map((tab) => tabTerminalInfo(tab)?.id)
+    expect(targetIds).toEqual(['term-1', 'term-2', 'term-3'])
+
+    // Selecting only term-2 wakes tab-2 with resume=true while leaving tab-3 hibernated.
+    const selectedBroadcastIds = new Set(['term-2'])
+    const keysToWake = tabs
+      .filter((tab) => tab.hibernated && tab.hibernatedInfo && selectedBroadcastIds.has(tab.hibernatedInfo.id))
+      .map((tab) => tab.key)
+
+    const createSession = vi.fn((info: MockInfo, _host: MockHost, _key: string, resume: true) => ({
+      info,
+      controller: {
+        dispose: vi.fn<() => void>(),
+        isRemoteEnded: () => false,
+        resumed: resume,
+      },
+    }))
+
+    const woken = wakeHibernatedTabs(tabs, keysToWake, now, createSession)
+    expect(woken.wokenKeys).toEqual(['tab-2'])
+    expect(woken.tabs[1].hibernated).toBe(false)
+    expect(woken.tabs[1].session?.controller.resumed).toBe(true)
+    expect(woken.tabs[2].hibernated).toBe(true)
+    expect(woken.tabs[2].session).toBeUndefined()
+  })
+
+  it('keeps a recently focused split tab in the hot window after exiting split view', () => {
+    const now = 700_000
+    // tab-2 had an old timestamp before receiving keyboard pane focus, which refreshed its lastActiveAt.
+    const tabs = [
+      { key: 'tab-1', terminalId: 'term-1', hasController: true, hibernated: false, lastActiveAt: now - 5_000, remoteEnded: false },
+      { key: 'tab-2', terminalId: 'term-2', hasController: true, hibernated: false, lastActiveAt: now - 2_000, remoteEnded: false },
+      { key: 'tab-3', terminalId: 'term-3', hasController: true, hibernated: false, lastActiveAt: now - 90_000, remoteEnded: false },
+    ]
+
+    const candidates = selectHibernationCandidates(tabs, {
+      now,
+      visibleKeys: new Set(['tab-1']),
+      uploadingTerminalIds: new Set(),
+      broadcastTargetIds: new Set(),
+      hotLimit: 2,
+      idleMs: HIBERNATION_IDLE_MS,
+    })
+
+    expect(candidates).toEqual(['tab-3'])
+  })
 })

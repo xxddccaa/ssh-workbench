@@ -92,6 +92,7 @@ export class TerminalController {
   private readonly webglClient: WebglPoolClient
   private mounted = false
   private renderingSuspended = false
+  private pendingForceRefresh = false
   private lastDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
   private dprMediaQuery?: MediaQueryList
   private fontsListenerAttached = false
@@ -403,14 +404,25 @@ export class TerminalController {
   resumeRendering() {
     if (this.disposed || !this.renderingSuspended) return
     this.renderingSuspended = false
+    this.pendingForceRefresh = true
     if (this.opened && this.mounted) {
       this.attachWebgl(true)
       this.refreshRenderMetrics(true)
     }
   }
 
+  /**
+   * Starts the WebSocket connection without requiring a visible DOM mount so
+   * background broadcast targets woken from hibernation become ready to receive input.
+   */
+  ensureConnected() {
+    if (this.disposed || this.generation > 0) return
+    this.connect()
+  }
+
   private onDprChange = () => {
     if (this.disposed) return
+    this.pendingForceRefresh = true
     this.watchDpr()
     this.refreshRenderMetrics(true)
   }
@@ -441,7 +453,8 @@ export class TerminalController {
   }
 
   private onFontsLoaded = () => {
-    if (this.disposed || !this.opened || !this.mounted || this.renderingSuspended) return
+    if (this.disposed) return
+    this.pendingForceRefresh = true
     this.refreshRenderMetrics(true)
   }
 
@@ -449,9 +462,9 @@ export class TerminalController {
     const fonts = typeof document !== 'undefined' ? document.fonts : undefined
     if (!fonts) return
     void fonts.ready.then(() => {
-      if (!this.disposed && this.opened && this.mounted && !this.renderingSuspended) {
-        this.refreshRenderMetrics(true)
-      }
+      if (this.disposed) return
+      this.pendingForceRefresh = true
+      this.refreshRenderMetrics(true)
     })
     if (!this.fontsListenerAttached && typeof fonts.addEventListener === 'function') {
       fonts.addEventListener('loadingdone', this.onFontsLoaded)
@@ -469,7 +482,7 @@ export class TerminalController {
       this.terminal.textarea?.addEventListener('focus', this.trackFocus)
       this.watchDpr()
       this.watchFonts()
-      this.connect()
+      this.ensureConnected()
     } else {
       this.watchDpr()
     }
@@ -522,10 +535,11 @@ export class TerminalController {
   }
 
   private refreshRenderMetrics(forceClearAtlas = false) {
+    if (forceClearAtlas) this.pendingForceRefresh = true
     if (this.disposed || !this.opened || !this.mounted || this.renderingSuspended) return
     clearTimeout(this.resizeTimer)
     cancelAnimationFrame(this.resizeFrame)
-    this.resizeFrame = requestAnimationFrame(() => this.fitNow(forceClearAtlas))
+    this.resizeFrame = requestAnimationFrame(() => this.fitNow(false))
   }
 
   private alignCanvasPixels() {
@@ -559,14 +573,18 @@ export class TerminalController {
     } catch {
       // Fall through to public atlas/refresh APIs.
     }
-    this.terminal.clearTextureAtlas()
-    this.webglPool.clearTextureAtlas(this.id)
+    if (this.webglPool.isActive(this.id)) {
+      this.webglPool.clearTextureAtlas(this.id)
+    } else {
+      this.terminal.clearTextureAtlas()
+    }
     if (this.terminal.rows > 0) {
       this.terminal.refresh(0, this.terminal.rows - 1)
     }
   }
 
   private fitNow(forceRefresh = false) {
+    if (forceRefresh) this.pendingForceRefresh = true
     if (
       this.disposed ||
       this.restoring ||
@@ -577,19 +595,23 @@ export class TerminalController {
     )
       return
     const currentDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
-    const dprChanged = currentDpr !== this.lastDpr
-    if (dprChanged) {
+    if (currentDpr !== this.lastDpr) {
       this.lastDpr = currentDpr
       this.watchDpr()
+      this.pendingForceRefresh = true
     }
     const prevCols = this.terminal.cols
     const prevRows = this.terminal.rows
-    if (forceRefresh || dprChanged) {
+    const shouldForceRefresh = this.pendingForceRefresh
+    if (shouldForceRefresh) {
+      // Clear only after passing all early-return guards so concurrent resize(),
+      // snapshot restoration, or suspension cannot drop a pending refresh.
+      this.pendingForceRefresh = false
       this.forceRendererRefresh()
     }
     this.fit.fit()
     if (
-      (forceRefresh || dprChanged) &&
+      shouldForceRefresh &&
       this.terminal.cols === prevCols &&
       this.terminal.rows === prevRows &&
       this.terminal.rows > 0
@@ -1058,6 +1080,7 @@ export class TerminalController {
     }
     this.unwatchDpr()
     this.mounted = false
+    this.pendingForceRefresh = false
     this.resizeObserver?.disconnect()
     this.terminal.textarea?.removeEventListener('focus', this.trackFocus)
     this.socket?.close(1000, 'view closed')
