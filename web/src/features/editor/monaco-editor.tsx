@@ -1,12 +1,19 @@
 import { useEffect, useRef } from 'react'
 import * as monaco from 'monaco-editor/editor/editor.api.js'
 import EditorWorker from 'monaco-editor/editor/editor.worker.js?worker'
-import 'monaco-editor/languages/definitions/go/register.js'
-import 'monaco-editor/languages/definitions/shell/register.js'
-import 'monaco-editor/languages/definitions/yaml/register.js'
-import 'monaco-editor/languages/definitions/markdown/register.js'
-import 'monaco-editor/languages/definitions/javascript/register.js'
-import 'monaco-editor/languages/definitions/python/register.js'
+import 'monaco-editor/editor/browser/coreCommands.js'
+import 'monaco-editor/editor/contrib/bracketMatching/browser/bracketMatching.js'
+import 'monaco-editor/editor/contrib/clipboard/browser/clipboard.js'
+import 'monaco-editor/editor/contrib/comment/browser/comment.js'
+import 'monaco-editor/editor/contrib/contextmenu/browser/contextmenu.js'
+import 'monaco-editor/editor/contrib/find/browser/findController.js'
+import 'monaco-editor/editor/contrib/folding/browser/folding.js'
+import 'monaco-editor/editor/contrib/indentation/browser/indentation.js'
+import 'monaco-editor/editor/contrib/lineSelection/browser/lineSelection.js'
+import 'monaco-editor/editor/contrib/linesOperations/browser/linesOperations.js'
+import 'monaco-editor/editor/contrib/multicursor/browser/multicursor.js'
+import 'monaco-editor/editor/contrib/wordOperations/browser/wordOperations.js'
+import 'monaco-editor/features/codicon/register.js'
 
 self.MonacoEnvironment = { getWorker: () => new EditorWorker() }
 
@@ -36,7 +43,13 @@ function ensureJsonLanguage() {
   })
 }
 
-const lazyLanguageLoaders: Record<string, () => Promise<unknown>> = {
+export const lazyLanguageLoaders: Record<string, () => Promise<unknown>> = {
+  go: () => import('monaco-editor/languages/definitions/go/register.js'),
+  shell: () => import('monaco-editor/languages/definitions/shell/register.js'),
+  yaml: () => import('monaco-editor/languages/definitions/yaml/register.js'),
+  markdown: () => import('monaco-editor/languages/definitions/markdown/register.js'),
+  javascript: () => import('monaco-editor/languages/definitions/javascript/register.js'),
+  python: () => import('monaco-editor/languages/definitions/python/register.js'),
   typescript: () => import('monaco-editor/languages/definitions/typescript/register.js'),
   dockerfile: () => import('monaco-editor/languages/definitions/dockerfile/register.js'),
   ini: () => import('monaco-editor/languages/definitions/ini/register.js'),
@@ -60,15 +73,27 @@ const lazyLanguageLoaders: Record<string, () => Promise<unknown>> = {
   graphql: () => import('monaco-editor/languages/definitions/graphql/register.js'),
 }
 
-const loadedLanguages = new Set<string>([
-  'plaintext',
-  'go',
-  'shell',
-  'yaml',
-  'markdown',
-  'javascript',
-  'python',
-])
+export const loadedLanguages = new Set<string>(['plaintext'])
+
+const pendingLanguageLoads = new Map<string, Promise<void>>()
+
+function ensureLanguageLoaded(languageId: string): Promise<void> {
+  if (loadedLanguages.has(languageId)) return Promise.resolve()
+  const loader = lazyLanguageLoaders[languageId]
+  if (!loader) return Promise.resolve()
+  const pending = pendingLanguageLoads.get(languageId)
+  if (pending) return pending
+  const task = loader()
+    .then(() => {
+      loadedLanguages.add(languageId)
+    })
+    .catch(() => undefined)
+    .finally(() => {
+      pendingLanguageLoads.delete(languageId)
+    })
+  pendingLanguageLoads.set(languageId, task)
+  return task
+}
 
 const basenameLanguages: Record<string, string> = {
   dockerfile: 'dockerfile',
@@ -215,13 +240,12 @@ export default function MonacoEditor({
     editor.current = instance
     let cancelled = false
     if (initialLanguage === 'plaintext' && targetLanguage in lazyLanguageLoaders) {
-      void lazyLanguageLoaders[targetLanguage]()
-        .then(() => {
-          loadedLanguages.add(targetLanguage)
-          const model = instance.getModel()
-          if (!cancelled && model) monaco.editor.setModelLanguage(model, targetLanguage)
-        })
-        .catch(() => undefined)
+      void ensureLanguageLoaded(targetLanguage).then(() => {
+        const model = instance.getModel()
+        if (!cancelled && model && loadedLanguages.has(targetLanguage)) {
+          monaco.editor.setModelLanguage(model, targetLanguage)
+        }
+      })
     }
     const subscription = instance.onDidChangeModelContent(() =>
       callbacks.current.onChange(instance.getValue()),

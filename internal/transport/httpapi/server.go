@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -11,7 +12,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"sshworkbench/internal/auth"
@@ -330,6 +334,125 @@ func (server *Server) logout(response http.ResponseWriter, request *http.Request
 	response.WriteHeader(http.StatusNoContent)
 }
 
+var staticGzipPool = sync.Pool{
+	New: func() any {
+		writer, _ := gzip.NewWriterLevel(io.Discard, gzip.DefaultCompression)
+		return writer
+	},
+}
+
+func isCompressibleStaticAsset(filename string) bool {
+	switch strings.ToLower(path.Ext(filename)) {
+	case ".js", ".mjs", ".css", ".svg", ".json", ".html", ".htm", ".webmanifest", ".txt", ".xml", ".map":
+		return true
+	default:
+		return false
+	}
+}
+
+func addVary(header http.Header, value string) {
+	for _, existing := range header.Values("Vary") {
+		for _, token := range strings.Split(existing, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), value) {
+				return
+			}
+		}
+	}
+	header.Add("Vary", value)
+}
+
+func acceptsGzip(header http.Header) bool {
+	for _, raw := range header.Values("Accept-Encoding") {
+		for _, part := range strings.Split(raw, ",") {
+			segments := strings.Split(strings.TrimSpace(part), ";")
+			if !strings.EqualFold(strings.TrimSpace(segments[0]), "gzip") {
+				continue
+			}
+			quality := 1.0
+			valid := true
+			for _, param := range segments[1:] {
+				key, val, ok := strings.Cut(param, "=")
+				if !ok || !strings.EqualFold(strings.TrimSpace(key), "q") {
+					continue
+				}
+				parsed, err := strconv.ParseFloat(strings.TrimSpace(val), 64)
+				if err != nil || parsed < 0 || parsed > 1 {
+					valid = false
+					break
+				}
+				quality = parsed
+			}
+			if valid && quality > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// gzipResponseWriter wraps an http.ResponseWriter by composition (not embedding)
+// so io.Copy / http.ServeContent cannot bypass gzip encoding via ReadFrom.
+type gzipResponseWriter struct {
+	rw          http.ResponseWriter
+	isHead      bool
+	wroteHeader bool
+	compress    bool
+	gz          *gzip.Writer
+}
+
+func (w *gzipResponseWriter) Header() http.Header {
+	return w.rw.Header()
+}
+
+func (w *gzipResponseWriter) WriteHeader(status int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	if status == http.StatusOK && w.rw.Header().Get("Content-Encoding") == "" {
+		w.rw.Header().Del("Content-Length")
+		w.rw.Header().Set("Content-Encoding", "gzip")
+		w.compress = true
+	}
+	w.rw.WriteHeader(status)
+}
+
+func (w *gzipResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if !w.compress {
+		return w.rw.Write(p)
+	}
+	if w.isHead {
+		return len(p), nil
+	}
+	if w.gz == nil {
+		w.gz = staticGzipPool.Get().(*gzip.Writer)
+		w.gz.Reset(w.rw)
+	}
+	return w.gz.Write(p)
+}
+
+func (w *gzipResponseWriter) Unwrap() http.ResponseWriter {
+	return w.rw
+}
+
+func (w *gzipResponseWriter) Close() error {
+	if !w.compress || w.isHead {
+		return nil
+	}
+	if w.gz == nil {
+		w.gz = staticGzipPool.Get().(*gzip.Writer)
+		w.gz.Reset(w.rw)
+	}
+	err := w.gz.Close()
+	w.gz.Reset(io.Discard)
+	staticGzipPool.Put(w.gz)
+	w.gz = nil
+	return err
+}
+
 func (server *Server) static(response http.ResponseWriter, request *http.Request) {
 	filename := strings.TrimPrefix(request.URL.Path, "/")
 	if filename == "" || filename == "editor" || filename == "local-editor" {
@@ -358,7 +481,19 @@ func (server *Server) static(response http.ResponseWriter, request *http.Request
 	if strings.HasSuffix(filename, ".webmanifest") {
 		response.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
 	}
-	http.FileServerFS(server.assets).ServeHTTP(response, clone)
+	target := response
+	if isCompressibleStaticAsset(filename) {
+		addVary(response.Header(), "Accept-Encoding")
+		if request.Header.Get("Range") == "" && acceptsGzip(request.Header) {
+			gw := &gzipResponseWriter{
+				rw:     response,
+				isHead: request.Method == http.MethodHead,
+			}
+			defer gw.Close()
+			target = gw
+		}
+	}
+	http.FileServerFS(server.assets).ServeHTTP(target, clone)
 }
 
 func decode(response http.ResponseWriter, request *http.Request, destination any, maximum int64) bool {
