@@ -843,6 +843,28 @@ svg {
   border-color: color-mix(in srgb, var(--accent), transparent 45%);
   background: var(--accent-dark);
 }
+.passthrough-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid #d4a65a88;
+  background: #3a2e19aa;
+  color: #f4d38a;
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+:root[data-theme='light'] .passthrough-chip {
+  border-color: #b7791f66;
+  background: #fef3c7;
+  color: #92400e;
+}
+.passthrough-chip:hover {
+  filter: brightness(1.08);
+}
 .tool-badge-btn {
   position: relative;
 }
@@ -2717,7 +2739,25 @@ svg {
   .topbar-chip span {
     display: none;
   }
-  .split-switcher {
+  .passthrough-chip {
+    max-width: 132px;
+    min-height: 32px;
+    height: 32px;
+    padding: 0 8px;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+  .passthrough-chip span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .overview-tab {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+  .topbar-tools .split-switcher {
     gap: 2px;
     padding: 0 2px;
     flex-shrink: 0;

@@ -74,8 +74,8 @@ export function CommandPalette({
     inputRef.current?.focus()
   }
 
-  function resetGroup() {
-    setActiveGroup('all')
+  function selectGroup(group: PaletteGroupFilter) {
+    setActiveGroup(group)
     inputRef.current?.focus()
   }
 
@@ -165,7 +165,7 @@ export function CommandPalette({
               role="tab"
               aria-selected={effectiveGroup === 'all'}
               className={`palette-filter-chip ${effectiveGroup === 'all' ? 'active' : ''}`}
-              onClick={() => setActiveGroup('all')}
+              onClick={() => selectGroup('all')}
             >
               <span>全部</span>
               <span className="palette-filter-count">{queryMatched.length}</span>
@@ -180,7 +180,7 @@ export function CommandPalette({
                   role="tab"
                   aria-selected={selected}
                   className={`palette-filter-chip ${selected ? 'active' : ''} ${count === 0 ? 'empty' : ''}`}
-                  onClick={() => setActiveGroup(group)}
+                  onClick={() => selectGroup(group)}
                 >
                   <span>{group}</span>
                   <span className="palette-filter-count">{count}</span>
@@ -210,7 +210,11 @@ export function CommandPalette({
                     </button>
                   )}
                   {effectiveGroup !== 'all' && (
-                    <button type="button" className="palette-reset-btn" onClick={resetGroup}>
+                    <button
+                      type="button"
+                      className="palette-reset-btn"
+                      onClick={() => selectGroup('all')}
+                    >
                       重置分组
                     </button>
                   )}
