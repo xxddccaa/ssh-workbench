@@ -434,6 +434,15 @@ func TestActivityConnTracksReadsAndPreservesCloseWrite(test *testing.T) {
 }
 
 func TestKeepAliveSparesActiveTransfersAndClosesWhenIdle(test *testing.T) {
+	if keepAliveTimeout != 45*time.Second {
+		test.Fatalf("expected keepAliveTimeout 45s, got %v", keepAliveTimeout)
+	}
+	if keepAliveInterval <= 0 || keepAliveInterval >= keepAliveTimeout {
+		test.Fatalf("expected 0 < keepAliveInterval (%v) < keepAliveTimeout (%v)", keepAliveInterval, keepAliveTimeout)
+	}
+	if keepAliveInterval != 15*time.Second {
+		test.Fatalf("expected keepAliveInterval 15s, got %v", keepAliveInterval)
+	}
 	signer := newSigner(test)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

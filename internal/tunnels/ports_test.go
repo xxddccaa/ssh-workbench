@@ -5,6 +5,9 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -308,4 +311,388 @@ func TestListenLocalWithFallbackStrategy(test *testing.T) {
 	if maxPort < 1 || maxPort > 65535 {
 		test.Fatalf("unexpected port for 65535 fallback: %d", maxPort)
 	}
+}
+
+type recordingForwarder struct {
+	mu    sync.Mutex
+	addrs []string
+	done  chan struct{}
+	dial  func(ctx context.Context, network, address string) (net.Conn, error)
+}
+
+func (f *recordingForwarder) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	f.mu.Lock()
+	f.addrs = append(f.addrs, address)
+	f.mu.Unlock()
+	return f.dial(ctx, network, address)
+}
+
+func (f *recordingForwarder) dialed() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.addrs...)
+}
+
+func (f *recordingForwarder) Done() <-chan struct{} { return f.done }
+func (f *recordingForwarder) Close() error          { return nil }
+
+type recordingAdapter struct {
+	ports     []ListeningPort
+	forwarder Forwarder
+}
+
+func (a *recordingAdapter) DiscoverPorts(context.Context, connections.Target) ([]ListeningPort, bool, error) {
+	return append([]ListeningPort(nil), a.ports...), true, nil
+}
+
+func (a *recordingAdapter) OpenSharedForwarder(connections.Target) (Forwarder, error) {
+	return a.forwarder, nil
+}
+
+type sessionForwardRecordingAdapter struct {
+	ports            []ListeningPort
+	sharedForwarder  Forwarder
+	sessionForwarder Forwarder
+	sharedCalls      atomic.Int64
+	sessionCalls     atomic.Int64
+}
+
+func (a *sessionForwardRecordingAdapter) DiscoverPorts(context.Context, connections.Target) ([]ListeningPort, bool, error) {
+	return append([]ListeningPort(nil), a.ports...), true, nil
+}
+
+func (a *sessionForwardRecordingAdapter) OpenSharedForwarder(connections.Target) (Forwarder, error) {
+	a.sharedCalls.Add(1)
+	return a.sharedForwarder, nil
+}
+
+func (a *sessionForwardRecordingAdapter) OpenSessionForwarder(context.Context, connections.Target, int) (Forwarder, error) {
+	a.sessionCalls.Add(1)
+	return a.sessionForwarder, nil
+}
+
+func pipeEchoConn(payloadPrefix string) (net.Conn, error) {
+	client, server := net.Pipe()
+	go func() {
+		defer server.Close()
+		buf := make([]byte, 128)
+		n, err := server.Read(buf)
+		if err != nil {
+			return
+		}
+		_, _ = server.Write([]byte(payloadPrefix + string(buf[:n])))
+	}()
+	return client, nil
+}
+
+func TestSessionForwardsFallbackToIPv6Loopback(test *testing.T) {
+	cases := []struct {
+		name       string
+		refusedErr error
+	}{
+		{name: "fault tunnel_target_refused", refusedErr: fault.New(502, "tunnel_target_refused", "refused")},
+		{name: "raw syscall ECONNREFUSED", refusedErr: syscall.ECONNREFUSED},
+	}
+	for _, tc := range cases {
+		test.Run(tc.name, func(test *testing.T) {
+			const remotePort = 5173
+			ipv4Addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(remotePort))
+			ipv6Addr := net.JoinHostPort("::1", strconv.Itoa(remotePort))
+			fwd := &recordingForwarder{
+				done: make(chan struct{}),
+				dial: func(_ context.Context, _, address string) (net.Conn, error) {
+					if address == ipv4Addr {
+						return nil, tc.refusedErr
+					}
+					return pipeEchoConn("v6:")
+				},
+			}
+			sf := NewSessionForwards(context.Background(), stubTargets{
+				target: connections.Target{Host: hosts.Profile{ID: "h1"}, Shared: stubTransport{}},
+			}, &recordingAdapter{forwarder: fwd})
+			defer sf.Close()
+
+			started, err := sf.Start(context.Background(), "owner", "t1", remotePort, 0)
+			if err != nil {
+				test.Fatal(err)
+			}
+			localAddr := net.JoinHostPort(started.ListenHost, strconv.Itoa(started.ListenPort))
+			if got := roundTrip(test, localAddr, "vite"); got != "v6:vite" {
+				test.Fatalf("expected v6:vite, got %q", got)
+			}
+			gotDials := fwd.dialed()
+			if len(gotDials) != 2 || gotDials[0] != ipv4Addr || gotDials[1] != ipv6Addr {
+				test.Fatalf("expected [%s %s], got %v", ipv4Addr, ipv6Addr, gotDials)
+			}
+			waitForCondition(test, 2*time.Second, "byte counters incremented", func() bool {
+				list := sf.ListOwner("owner")
+				return len(list) == 1 && list[0].BytesSent > 0 && list[0].BytesReceived > 0
+			})
+			// Subsequent connections should reuse the learned IPv6 preference directly.
+			if got := roundTrip(test, localAddr, "hmr"); got != "v6:hmr" {
+				test.Fatalf("expected v6:hmr, got %q", got)
+			}
+			gotDials = fwd.dialed()
+			if len(gotDials) != 3 || gotDials[2] != ipv6Addr {
+				test.Fatalf("expected third dial straight to %s, got %v", ipv6Addr, gotDials)
+			}
+		})
+	}
+}
+
+func TestSessionForwardsPrefersDiscoveredIPv6BindAddr(test *testing.T) {
+	const remotePort = 5174
+	ipv4Addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(remotePort))
+	ipv6Addr := net.JoinHostPort("::1", strconv.Itoa(remotePort))
+
+	test.Run("dials discovered ::1 first", func(test *testing.T) {
+		fwd := &recordingForwarder{
+			done: make(chan struct{}),
+			dial: func(_ context.Context, _, address string) (net.Conn, error) {
+				if address != ipv6Addr {
+					return nil, fault.New(502, "tunnel_target_refused", "unexpected ipv4")
+				}
+				return pipeEchoConn("ok:")
+			},
+		}
+		sf := NewSessionForwards(context.Background(), stubTargets{
+			target: connections.Target{Host: hosts.Profile{ID: "h1"}, Shared: stubTransport{}},
+		}, &recordingAdapter{
+			ports:     []ListeningPort{{Port: remotePort, BindAddr: "::1", Process: "node", LocalOnly: true}},
+			forwarder: fwd,
+		})
+		defer sf.Close()
+
+		if _, err := sf.Discover(context.Background(), "owner", "t1"); err != nil {
+			test.Fatal(err)
+		}
+		started, err := sf.Start(context.Background(), "owner", "t1", remotePort, 0)
+		if err != nil {
+			test.Fatal(err)
+		}
+		localAddr := net.JoinHostPort(started.ListenHost, strconv.Itoa(started.ListenPort))
+		if got := roundTrip(test, localAddr, "next"); got != "ok:next" {
+			test.Fatalf("expected ok:next, got %q", got)
+		}
+		gotDials := fwd.dialed()
+		if len(gotDials) != 1 || gotDials[0] != ipv6Addr {
+			test.Fatalf("expected single dial to %s, got %v", ipv6Addr, gotDials)
+		}
+		sf.CloseOwner("owner")
+		sf.mu.Lock()
+		remaining := len(sf.discovered)
+		sf.mu.Unlock()
+		if remaining != 0 {
+			test.Fatalf("expected CloseOwner to clear discovered cache, got %d entries", remaining)
+		}
+	})
+
+	test.Run("falls back from discovered ::1 to 127.0.0.1 when refused", func(test *testing.T) {
+		fwd := &recordingForwarder{
+			done: make(chan struct{}),
+			dial: func(_ context.Context, _, address string) (net.Conn, error) {
+				if address == ipv6Addr {
+					return nil, fault.New(502, "tunnel_target_refused", "refused")
+				}
+				return pipeEchoConn("v4:")
+			},
+		}
+		sf := NewSessionForwards(context.Background(), stubTargets{
+			target: connections.Target{Host: hosts.Profile{ID: "h1"}, Shared: stubTransport{}},
+		}, &recordingAdapter{
+			ports:     []ListeningPort{{Port: remotePort, BindAddr: "::1", Process: "node", LocalOnly: true}},
+			forwarder: fwd,
+		})
+		defer sf.Close()
+
+		if _, err := sf.Discover(context.Background(), "owner", "t1"); err != nil {
+			test.Fatal(err)
+		}
+		started, err := sf.Start(context.Background(), "owner", "t1", remotePort, 0)
+		if err != nil {
+			test.Fatal(err)
+		}
+		localAddr := net.JoinHostPort(started.ListenHost, strconv.Itoa(started.ListenPort))
+		if got := roundTrip(test, localAddr, "api"); got != "v4:api" {
+			test.Fatalf("expected v4:api, got %q", got)
+		}
+		gotDials := fwd.dialed()
+		if len(gotDials) != 2 || gotDials[0] != ipv6Addr || gotDials[1] != ipv4Addr {
+			test.Fatalf("expected [%s %s], got %v", ipv6Addr, ipv4Addr, gotDials)
+		}
+	})
+}
+
+func TestSessionForwardsNoFallbackOnTransportClosedOrContextCancel(test *testing.T) {
+	test.Run("terminal_transport_closed does not retry", func(test *testing.T) {
+		fwd := &recordingForwarder{
+			done: make(chan struct{}),
+			dial: func(context.Context, string, string) (net.Conn, error) {
+				return nil, fault.New(409, "terminal_transport_closed", "closed")
+			},
+		}
+		r := &sessionForwardRuntime{remotePort: 3000, forwarder: fwd}
+		conn, err := dialSessionRemote(context.Background(), r)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if fault.As(err).Code != "terminal_transport_closed" {
+			test.Fatalf("expected terminal_transport_closed, got %v", err)
+		}
+		if got := fwd.dialed(); len(got) != 1 {
+			test.Fatalf("expected 1 dial attempt, got %v", got)
+		}
+	})
+
+	test.Run("closed forwarder Done channel does not retry", func(test *testing.T) {
+		done := make(chan struct{})
+		fwd := &recordingForwarder{
+			done: done,
+			dial: func(context.Context, string, string) (net.Conn, error) {
+				close(done)
+				return nil, fault.New(502, "tunnel_target_refused", "refused")
+			},
+		}
+		r := &sessionForwardRuntime{remotePort: 3000, forwarder: fwd}
+		conn, err := dialSessionRemote(context.Background(), r)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if err == nil {
+			test.Fatal("expected dial error")
+		}
+		if got := fwd.dialed(); len(got) != 1 {
+			test.Fatalf("expected 1 dial attempt when forwarder done is closed, got %v", got)
+		}
+	})
+
+	test.Run("cancelled context does not retry", func(test *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		fwd := &recordingForwarder{
+			done: make(chan struct{}),
+			dial: func(context.Context, string, string) (net.Conn, error) {
+				cancel()
+				return nil, fault.New(502, "tunnel_target_refused", "refused")
+			},
+		}
+		r := &sessionForwardRuntime{remotePort: 3000, forwarder: fwd}
+		conn, err := dialSessionRemote(ctx, r)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if err == nil {
+			test.Fatal("expected dial error")
+		}
+		if got := fwd.dialed(); len(got) != 1 {
+			test.Fatalf("expected 1 dial attempt when context canceled, got %v", got)
+		}
+	})
+}
+
+func TestSessionForwardsSessionForwardAdapterIPv6Preference(test *testing.T) {
+	test.Run("skips OpenSessionForwarder for discovered ::1", func(test *testing.T) {
+		const remotePort = 5175
+		ipv6Addr := net.JoinHostPort("::1", strconv.Itoa(remotePort))
+		sharedFwd := &recordingForwarder{
+			done: make(chan struct{}),
+			dial: func(_ context.Context, _, address string) (net.Conn, error) {
+				if address != ipv6Addr {
+					return nil, fault.New(502, "tunnel_target_refused", "unexpected address")
+				}
+				return pipeEchoConn("shared-v6:")
+			},
+		}
+		sessionFwd := &recordingForwarder{
+			done: make(chan struct{}),
+			dial: func(context.Context, string, string) (net.Conn, error) {
+				return pipeEchoConn("session-v4:")
+			},
+		}
+		adapter := &sessionForwardRecordingAdapter{
+			ports:            []ListeningPort{{Port: remotePort, BindAddr: "::1", Process: "node", LocalOnly: true}},
+			sharedForwarder:  sharedFwd,
+			sessionForwarder: sessionFwd,
+		}
+		sf := NewSessionForwards(context.Background(), stubTargets{
+			target: connections.Target{Host: hosts.Profile{ID: "h1"}, Shared: stubTransport{}},
+		}, adapter)
+		defer sf.Close()
+
+		if _, err := sf.Discover(context.Background(), "owner", "t1"); err != nil {
+			test.Fatal(err)
+		}
+		started, err := sf.Start(context.Background(), "owner", "t1", remotePort, 0)
+		if err != nil {
+			test.Fatal(err)
+		}
+		if got := adapter.sessionCalls.Load(); got != 0 {
+			test.Fatalf("expected OpenSessionForwarder to be skipped for ::1, got %d calls", got)
+		}
+		if got := adapter.sharedCalls.Load(); got != 1 {
+			test.Fatalf("expected OpenSharedForwarder to be called once for ::1, got %d calls", got)
+		}
+		localAddr := net.JoinHostPort(started.ListenHost, strconv.Itoa(started.ListenPort))
+		if got := roundTrip(test, localAddr, "vite"); got != "shared-v6:vite" {
+			test.Fatalf("expected shared-v6:vite, got %q", got)
+		}
+		if gotDials := sharedFwd.dialed(); len(gotDials) != 1 || gotDials[0] != ipv6Addr {
+			test.Fatalf("expected single shared dial to %s, got %v", ipv6Addr, gotDials)
+		}
+		if gotDials := sessionFwd.dialed(); len(gotDials) != 0 {
+			test.Fatalf("expected no session forwarder dials, got %v", gotDials)
+		}
+	})
+
+	test.Run("uses OpenSessionForwarder for discovered 127.0.0.1", func(test *testing.T) {
+		const remotePort = 5176
+		ipv4Addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(remotePort))
+		sharedFwd := &recordingForwarder{
+			done: make(chan struct{}),
+			dial: func(context.Context, string, string) (net.Conn, error) {
+				return pipeEchoConn("shared:")
+			},
+		}
+		sessionFwd := &recordingForwarder{
+			done: make(chan struct{}),
+			dial: func(_ context.Context, _, address string) (net.Conn, error) {
+				if address != ipv4Addr {
+					return nil, fault.New(502, "tunnel_target_refused", "unexpected address")
+				}
+				return pipeEchoConn("session-v4:")
+			},
+		}
+		adapter := &sessionForwardRecordingAdapter{
+			ports:            []ListeningPort{{Port: remotePort, BindAddr: "127.0.0.1", Process: "node", LocalOnly: true}},
+			sharedForwarder:  sharedFwd,
+			sessionForwarder: sessionFwd,
+		}
+		sf := NewSessionForwards(context.Background(), stubTargets{
+			target: connections.Target{Host: hosts.Profile{ID: "h1"}, Shared: stubTransport{}},
+		}, adapter)
+		defer sf.Close()
+
+		if _, err := sf.Discover(context.Background(), "owner", "t1"); err != nil {
+			test.Fatal(err)
+		}
+		started, err := sf.Start(context.Background(), "owner", "t1", remotePort, 0)
+		if err != nil {
+			test.Fatal(err)
+		}
+		if got := adapter.sessionCalls.Load(); got != 1 {
+			test.Fatalf("expected OpenSessionForwarder to be called once for 127.0.0.1, got %d calls", got)
+		}
+		if got := adapter.sharedCalls.Load(); got != 0 {
+			test.Fatalf("expected OpenSharedForwarder not to be called for 127.0.0.1, got %d calls", got)
+		}
+		localAddr := net.JoinHostPort(started.ListenHost, strconv.Itoa(started.ListenPort))
+		if got := roundTrip(test, localAddr, "api"); got != "session-v4:api" {
+			test.Fatalf("expected session-v4:api, got %q", got)
+		}
+		if gotDials := sessionFwd.dialed(); len(gotDials) != 1 || gotDials[0] != ipv4Addr {
+			test.Fatalf("expected single session dial to %s, got %v", ipv4Addr, gotDials)
+		}
+		if gotDials := sharedFwd.dialed(); len(gotDials) != 0 {
+			test.Fatalf("expected no shared forwarder dials, got %v", gotDials)
+		}
+	})
 }
