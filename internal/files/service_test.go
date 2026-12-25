@@ -1307,3 +1307,295 @@ func TestBulkheadSlotReleaseOnErrorAndDoubleRelease(test *testing.T) {
 		})
 	}
 }
+
+func TestMutateTouchCreatesEmptyFileAndRejectsInvalidPaths(test *testing.T) {
+	test.Run("creates empty file atomically via hidden temp file", func(test *testing.T) {
+		remote := newUploadMockRemote("/workspace")
+		service := newUploadTestService(remote)
+		defer service.Close()
+
+		err := service.Mutate(context.Background(), "owner", "term-1", Mutation{
+			Operation: "touch",
+			Path:      "/workspace",
+			Name:      "new-file.conf",
+		})
+		if err != nil {
+			test.Fatalf("touch failed: %v", err)
+		}
+		if len(remote.created) != 1 {
+			test.Fatalf("expected 1 temp file created, got %v", remote.created)
+		}
+		tempPath := remote.created[0]
+		if !strings.HasPrefix(path.Base(tempPath), ".sshwb-touch-") {
+			test.Fatalf("unexpected temp filename: %q", tempPath)
+		}
+		if remote.writers[0].closeCnt != 1 {
+			test.Fatalf("expected single writer.Close, got %d", remote.writers[0].closeCnt)
+		}
+		target := "/workspace/new-file.conf"
+		if len(remote.renames) != 1 || remote.renames[0] != [2]string{tempPath, target} {
+			test.Fatalf("unexpected renames: %v", remote.renames)
+		}
+		data, exists := remote.files[target]
+		if !exists || len(data) != 0 {
+			test.Fatalf("expected empty target file, exists=%v len=%d", exists, len(data))
+		}
+		if _, leaked := remote.files[tempPath]; leaked {
+			test.Fatalf("temp file leaked: %q", tempPath)
+		}
+	})
+
+	test.Run("rejects invalid filenames", func(test *testing.T) {
+		remote := newUploadMockRemote("/workspace")
+		service := newUploadTestService(remote)
+		defer service.Close()
+
+		for _, bad := range []string{"", ".", "..", "a/b", `a\b`, "a\x00b"} {
+			err := service.Mutate(context.Background(), "owner", "term-1", Mutation{
+				Operation: "touch",
+				Path:      "/workspace",
+				Name:      bad,
+			})
+			assertFault(test, err, 400, "invalid_filename")
+		}
+		if len(remote.created) != 0 {
+			test.Fatalf("invalid touch must not create files: %v", remote.created)
+		}
+	})
+
+	test.Run("rejects symlink non-dir and missing parent directory", func(test *testing.T) {
+		remote := newUploadMockRemote("/workspace")
+		remote.entries["/symlink-dir"] = fakeFileInfo{name: "symlink-dir", mode: fs.ModeDir | fs.ModeSymlink | 0777}
+		remote.files["/regular"] = []byte("hello")
+		service := newUploadTestService(remote)
+		defer service.Close()
+
+		for _, parent := range []string{"/symlink-dir", "/regular", "/missing"} {
+			err := service.Mutate(context.Background(), "owner", "term-1", Mutation{
+				Operation: "touch",
+				Path:      parent,
+				Name:      "note.txt",
+			})
+			assertFault(test, err, 409, "path_conflict")
+		}
+		if len(remote.created) != 0 {
+			test.Fatalf("bad parent touch must not create files: %v", remote.created)
+		}
+	})
+}
+
+func TestMutateTouchRejectsExistingTargetAndConcurrentRace(test *testing.T) {
+	test.Run("existing file is never truncated or overwritten", func(test *testing.T) {
+		remote := newUploadMockRemote("/workspace")
+		remote.files["/workspace/keep.txt"] = []byte("preserve")
+		service := newUploadTestService(remote)
+		defer service.Close()
+
+		err := service.Mutate(context.Background(), "owner", "term-1", Mutation{
+			Operation: "touch",
+			Path:      "/workspace",
+			Name:      "keep.txt",
+		})
+		assertFault(test, err, 409, "file_exists")
+		if len(remote.created) != 0 || len(remote.renames) != 0 {
+			test.Fatalf("unexpected mutation calls: created=%v renames=%v", remote.created, remote.renames)
+		}
+		if string(remote.files["/workspace/keep.txt"]) != "preserve" {
+			test.Fatalf("existing file modified: %q", remote.files["/workspace/keep.txt"])
+		}
+	})
+
+	test.Run("appears before pre-rename recheck", func(test *testing.T) {
+		remote := newUploadMockRemote("/workspace")
+		remote.onClose = func(m *uploadMockRemote) {
+			m.mu.Lock()
+			m.files["/workspace/race.txt"] = []byte("winner")
+			m.mu.Unlock()
+		}
+		service := newUploadTestService(remote)
+		defer service.Close()
+
+		err := service.Mutate(context.Background(), "owner", "term-1", Mutation{
+			Operation: "touch",
+			Path:      "/workspace",
+			Name:      "race.txt",
+		})
+		assertFault(test, err, 409, "file_exists")
+		if len(remote.renames) != 0 || len(remote.removed) != 1 || remote.removed[0] != remote.created[0] {
+			test.Fatalf("temp file not cleaned cleanly: renames=%v created=%v removed=%v", remote.renames, remote.created, remote.removed)
+		}
+		if string(remote.files["/workspace/race.txt"]) != "winner" {
+			test.Fatalf("winner overwritten: %q", remote.files["/workspace/race.txt"])
+		}
+	})
+
+	test.Run("appears during rename with generic failure", func(test *testing.T) {
+		remote := newUploadMockRemote("/workspace")
+		remote.onRename = func(m *uploadMockRemote, _, dst string) error {
+			m.mu.Lock()
+			m.files[dst] = []byte("winner")
+			m.mu.Unlock()
+			return errors.New("SSH_FX_FAILURE")
+		}
+		service := newUploadTestService(remote)
+		defer service.Close()
+
+		err := service.Mutate(context.Background(), "owner", "term-1", Mutation{
+			Operation: "touch",
+			Path:      "/workspace",
+			Name:      "race.txt",
+		})
+		assertFault(test, err, 409, "file_exists")
+		if len(remote.removed) != 1 || remote.removed[0] != remote.created[0] {
+			test.Fatalf("temp file not cleaned: created=%v removed=%v", remote.created, remote.removed)
+		}
+	})
+
+	test.Run("parent replaced by symlink before rename", func(test *testing.T) {
+		remote := newUploadMockRemote("/workspace")
+		remote.onClose = func(m *uploadMockRemote) {
+			m.mu.Lock()
+			m.entries["/workspace"] = fakeFileInfo{name: "workspace", mode: fs.ModeDir | fs.ModeSymlink | 0777}
+			m.mu.Unlock()
+		}
+		service := newUploadTestService(remote)
+		defer service.Close()
+
+		err := service.Mutate(context.Background(), "owner", "term-1", Mutation{
+			Operation: "touch",
+			Path:      "/workspace",
+			Name:      "note.txt",
+		})
+		assertFault(test, err, 409, "path_conflict")
+		if len(remote.renames) != 0 || len(remote.removed) != 1 {
+			test.Fatalf("unexpected state: renames=%v removed=%v", remote.renames, remote.removed)
+		}
+	})
+
+	test.Run("close error cleans temp file without renaming", func(test *testing.T) {
+		remote := newUploadMockRemote("/workspace")
+		remote.closeErr = errors.New("disk full")
+		service := newUploadTestService(remote)
+		defer service.Close()
+
+		err := service.Mutate(context.Background(), "owner", "term-1", Mutation{
+			Operation: "touch",
+			Path:      "/workspace",
+			Name:      "note.txt",
+		})
+		assertFault(test, err, 502, "sftp_operation_failed")
+		if len(remote.renames) != 0 || len(remote.removed) != 1 {
+			test.Fatalf("unexpected state: renames=%v removed=%v", remote.renames, remote.removed)
+		}
+	})
+
+	test.Run("concurrent goroutines allow exactly one winner", func(test *testing.T) {
+		remote := newUploadMockRemote("/workspace")
+		service := newUploadTestService(remote)
+		defer service.Close()
+
+		const workers = 8
+		errs := make(chan error, workers)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				errs <- service.Mutate(context.Background(), "owner", "term-1", Mutation{
+					Operation: "touch",
+					Path:      "/workspace",
+					Name:      "shared.txt",
+				})
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+
+		successes := 0
+		conflicts := 0
+		for err := range errs {
+			if err == nil {
+				successes++
+				continue
+			}
+			assertFault(test, err, 409, "file_exists")
+			conflicts++
+		}
+		if successes != 1 || conflicts != workers-1 {
+			test.Fatalf("expected 1 success and %d conflicts, got %d / %d", workers-1, successes, conflicts)
+		}
+		if len(remote.files) != 1 {
+			test.Fatalf("expected only target file to remain, got %v", remote.files)
+		}
+		if _, ok := remote.files["/workspace/shared.txt"]; !ok {
+			test.Fatalf("missing target file in %v", remote.files)
+		}
+	})
+}
+
+type documentMockRemote struct {
+	*uploadMockRemote
+}
+
+func (m *documentMockRemote) Replace(src, dst string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	data, ok := m.files[src]
+	if !ok {
+		return fs.ErrNotExist
+	}
+	delete(m.files, src)
+	m.files[dst] = data
+	return nil
+}
+
+func (m *documentMockRemote) RemoveDirectory(dir string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.entries, dir)
+	return nil
+}
+
+func TestSaveDocumentMixedLineEndingsRequireExplicitLF(test *testing.T) {
+	base := newUploadMockRemote("/workspace")
+	original := []byte("\ufeffalpha\r\nbeta\ngamma\rdelta")
+	base.files["/workspace/mixed.txt"] = append([]byte(nil), original...)
+	remote := &documentMockRemote{uploadMockRemote: base}
+	service := newUploadTestService(remote)
+	defer service.Close()
+
+	loaded, err := service.ReadDocument(context.Background(), "owner", "term-1", "/workspace/mixed.txt")
+	if err != nil {
+		test.Fatalf("ReadDocument failed: %v", err)
+	}
+	if loaded.LineEnding != "mixed" || !loaded.BOM {
+		test.Fatalf("unexpected document metadata: %+v", loaded)
+	}
+
+	for _, ending := range []string{"mixed", "", "crlf"} {
+		attempt := loaded
+		attempt.LineEnding = ending
+		_, err := service.SaveDocument(context.Background(), "owner", "term-1", attempt)
+		assertFault(test, err, 409, "mixed_line_endings")
+	}
+	if !bytes.Equal(remote.files["/workspace/mixed.txt"], original) {
+		test.Fatalf("rejected save modified remote file: %q", remote.files["/workspace/mixed.txt"])
+	}
+
+	convert := loaded
+	convert.LineEnding = "lf"
+	saved, err := service.SaveDocument(context.Background(), "owner", "term-1", convert)
+	if err != nil {
+		test.Fatalf("SaveDocument explicit lf conversion failed: %v", err)
+	}
+	if saved.LineEnding != "lf" || !saved.BOM {
+		test.Fatalf("unexpected saved metadata: %+v", saved)
+	}
+	want := "\ufeffalpha\nbeta\ngamma\ndelta"
+	if got := string(remote.files["/workspace/mixed.txt"]); got != want {
+		test.Fatalf("unexpected saved bytes: got %q, want %q", got, want)
+	}
+}

@@ -409,7 +409,7 @@ func (service *Service) Mutate(ctx context.Context, owner, terminalID string, mu
 	if err := ValidatePath(mutation.Path); err != nil {
 		return err
 	}
-	if mutation.Operation == "mkdir" || mutation.Operation == "rename" {
+	if mutation.Operation == "mkdir" || mutation.Operation == "touch" || mutation.Operation == "rename" {
 		if err := ValidateName(mutation.Name); err != nil {
 			return err
 		}
@@ -427,6 +427,55 @@ func (service *Service) Mutate(ctx context.Context, owner, terminalID string, mu
 		switch mutation.Operation {
 		case "mkdir":
 			err = remote.Mkdir(path.Join(mutation.Path, mutation.Name))
+		case "touch":
+			if !realDirectory(remote, mutation.Path) {
+				return fault.New(409, "path_conflict", "目标父目录不是普通目录，无法创建文件。")
+			}
+			target := path.Join(mutation.Path, mutation.Name)
+			if _, statError := remote.Lstat(target); statError == nil {
+				return fault.New(409, "file_exists", "同名目标已经存在，不会覆盖。")
+			} else if !errors.Is(statError, fs.ErrNotExist) {
+				return FileError(statError)
+			}
+			tempPath := path.Join(mutation.Path, ".sshwb-touch-"+ident.New())
+			writer, createErr := remote.Create(tempPath)
+			if createErr != nil {
+				return FileError(createErr)
+			}
+			closed := false
+			committed := false
+			defer func() {
+				if !closed {
+					closed = true
+					_ = writer.Close()
+				}
+				if !committed {
+					_ = remote.Remove(tempPath)
+				}
+			}()
+			closed = true
+			if closeErr := writer.Close(); closeErr != nil {
+				return FileError(closeErr)
+			}
+			if !realDirectory(remote, mutation.Path) {
+				return fault.New(409, "path_conflict", "目标父目录在创建过程中发生变化，已停止。")
+			}
+			if _, statError := remote.Lstat(target); statError == nil {
+				return fault.New(409, "file_exists", "同名目标已经存在，不会覆盖。")
+			} else if !errors.Is(statError, fs.ErrNotExist) {
+				return FileError(statError)
+			}
+			if renameErr := remote.Rename(tempPath, target); renameErr != nil {
+				if errors.Is(renameErr, fs.ErrExist) {
+					return fault.New(409, "file_exists", "同名目标已经存在，不会覆盖。")
+				}
+				if _, statError := remote.Lstat(target); statError == nil {
+					return fault.New(409, "file_exists", "同名目标已经存在，不会覆盖。")
+				}
+				return FileError(renameErr)
+			}
+			committed = true
+			return nil
 		case "rename":
 			target := path.Join(path.Dir(mutation.Path), mutation.Name)
 			if _, statError := remote.Lstat(target); statError == nil {
@@ -644,7 +693,7 @@ func (service *Service) SaveDocument(ctx context.Context, owner, terminalID stri
 		if document.Version != current.Version {
 			return textdoc.Conflict()
 		}
-		content, err := textdoc.Encode(current, document.Content)
+		content, err := textdoc.EncodeWithLineEnding(current, document.Content, document.LineEnding)
 		if err != nil {
 			return err
 		}

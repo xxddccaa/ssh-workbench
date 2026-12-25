@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest'
 import type { FileEntry, GitStatusResponse } from '../../shared/api/types'
+import { matchesFileSearch, splitSearchHighlight } from './file-tree'
 import {
   bubbleDirectoryStatuses,
   filterEntriesByGitChanges,
+  findMatchingRepoRoot,
+  forgetRepoRoot,
   formatGitBranchLabel,
   getGitStatusMeta,
   gitStatusPriority,
   higherGitStatus,
+  rememberRepoRoot,
   resolveEntryGitDecoration,
   toRepoRelativePath,
 } from './git-status'
@@ -250,5 +254,72 @@ describe('filterEntriesByGitChanges and branch label', () => {
   it('formats detached and normal branch labels', () => {
     expect(formatGitBranchLabel({ branch: 'feature/ui', detached: false })).toBe('feature/ui')
     expect(formatGitBranchLabel({ branch: 'HEAD', detached: true })).toBe('HEAD (游离)')
+  })
+})
+
+describe('repoRoot cache matching and nested repository precedence', () => {
+  it('matches repo root and subdirectories while rejecting sibling prefix collisions', () => {
+    const roots = ['/workspace/app']
+    expect(findMatchingRepoRoot('/workspace/app', roots)).toBe('/workspace/app')
+    expect(findMatchingRepoRoot('/workspace/app/src/components', roots)).toBe('/workspace/app')
+    expect(findMatchingRepoRoot('/workspace/app/', roots)).toBe('/workspace/app')
+    expect(findMatchingRepoRoot('/workspace/app-other', roots)).toBeNull()
+    expect(findMatchingRepoRoot('/workspace/app-other/src', roots)).toBeNull()
+    expect(findMatchingRepoRoot('/etc/hosts', roots)).toBeNull()
+    expect(findMatchingRepoRoot('src/app', roots)).toBeNull()
+  })
+
+  it('prefers the longest matching root for nested repositories regardless of order', () => {
+    const roots = rememberRepoRoot(
+      rememberRepoRoot(['/'], '/workspace/monorepo'),
+      '/workspace/monorepo/packages/web',
+    )
+    expect(roots).toEqual(['/workspace/monorepo/packages/web', '/workspace/monorepo', '/'])
+    expect(findMatchingRepoRoot('/workspace/monorepo/packages/web/src', roots)).toBe(
+      '/workspace/monorepo/packages/web',
+    )
+    expect(findMatchingRepoRoot('/workspace/monorepo/packages/api', roots)).toBe(
+      '/workspace/monorepo',
+    )
+    expect(findMatchingRepoRoot('/var/log', roots)).toBe('/')
+
+    // Re-adding an existing normalized root returns the exact same reference.
+    expect(rememberRepoRoot(roots, '/workspace/monorepo/')).toBe(roots)
+    expect(forgetRepoRoot(roots, '/nonexistent')).toBe(roots)
+    expect(forgetRepoRoot(roots, '/workspace/monorepo/packages/web/')).toEqual([
+      '/workspace/monorepo',
+      '/',
+    ])
+  })
+})
+
+describe('subtree search filtering and highlight splitting', () => {
+  it('filters names case-insensitively and ignores whitespace-only queries', () => {
+    expect(matchesFileSearch('AppPanel.tsx', '')).toBe(true)
+    expect(matchesFileSearch('AppPanel.tsx', '   ')).toBe(true)
+    expect(matchesFileSearch('AppPanel.tsx', 'panel')).toBe(true)
+    expect(matchesFileSearch('AppPanel.tsx', 'PANEL')).toBe(true)
+    expect(matchesFileSearch('AppPanel.tsx', 'editor')).toBe(false)
+  })
+
+  it('splits matched fragments while preserving original casing', () => {
+    expect(splitSearchHighlight('AppPanel.tsx', '')).toEqual([
+      { text: 'AppPanel.tsx', match: false },
+    ])
+    expect(splitSearchHighlight('AppPanel.tsx', 'xyz')).toEqual([
+      { text: 'AppPanel.tsx', match: false },
+    ])
+    expect(splitSearchHighlight('AppPanel.tsx', 'p')).toEqual([
+      { text: 'A', match: false },
+      { text: 'p', match: true },
+      { text: 'p', match: true },
+      { text: 'P', match: true },
+      { text: 'anel.tsx', match: false },
+    ])
+    expect(splitSearchHighlight('file-panel.tsx', 'PANEL')).toEqual([
+      { text: 'file-', match: false },
+      { text: 'panel', match: true },
+      { text: '.tsx', match: false },
+    ])
   })
 })

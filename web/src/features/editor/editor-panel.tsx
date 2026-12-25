@@ -1,9 +1,25 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
-import { ExternalLink, Eye, FileCode2, LoaderCircle, Pencil, RotateCcw, Save, X } from 'lucide-react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  Columns2,
+  ExternalLink,
+  Eye,
+  FileCode2,
+  LoaderCircle,
+  Maximize2,
+  Pencil,
+  RotateCcw,
+  Save,
+  X,
+} from 'lucide-react'
 import { api, messageOf } from '../../shared/api/client'
 import type { RemoteDocument } from '../../shared/api/types'
 import { MarkdownView } from '../peek/markdown-view'
 import { isHtmlPath, isMarkdownPath, isRenderablePath } from '../peek/preview-kind'
+import {
+  convertMixedToLF,
+  isEditorContentDirty,
+  normalizeLineEndingsForCompare,
+} from './editor-utils'
 import '../peek/quick-peek.css'
 
 const MonacoEditor = lazy(() => import('./monaco-editor'))
@@ -27,6 +43,8 @@ export function EditorPanel({
   source,
   theme,
   standalone = false,
+  layoutMode = 'split',
+  onToggleLayout,
   onClose,
   onDirtyChange,
   onSaved,
@@ -34,18 +52,20 @@ export function EditorPanel({
   source: DocumentSource
   theme: 'dark' | 'light'
   standalone?: boolean
+  layoutMode?: 'split' | 'full'
+  onToggleLayout?: () => void
   onClose?: () => void
   onDirtyChange?: (dirty: boolean) => void
   onSaved?: (document: RemoteDocument) => void
 }) {
   const [document, setDocument] = useState<RemoteDocument | null>(null)
   const [content, setContent] = useState('')
+  const [convertedToLF, setConvertedToLF] = useState(false)
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
   const [loading, setLoading] = useState(true)
   const [saved, setSaved] = useState(false)
   const [previewing, setPreviewing] = useState(false)
-  const normalized = (value: string) => value.replace(/\r\n/g, '\n')
   const sourceKind = source.kind
   const remoteTerminalID = source.kind === 'remote' ? source.terminalID : ''
   const remotePath = source.kind === 'remote' ? source.path : ''
@@ -56,9 +76,17 @@ export function EditorPanel({
   const markdown = isMarkdownPath(path)
   const htmlFile = isHtmlPath(path)
   const renderable = isRenderablePath(path)
-  const dirty = document !== null && normalized(content) !== normalized(document.content)
+  const baselineContent = useMemo(
+    () => (document ? normalizeLineEndingsForCompare(document.content) : ''),
+    [document],
+  )
+  const isMixedLocked = document?.lineEnding === 'mixed' && !convertedToLF
+  const effectiveLineEnding = convertedToLF ? 'lf' : document?.lineEnding
+  const dirty =
+    document !== null && isEditorContentDirty(content, baselineContent, convertedToLF)
   useEffect(() => {
     setPreviewing(false)
+    setConvertedToLF(false)
   }, [sourceKey])
   useEffect(() => {
     onDirtyChange?.(dirty)
@@ -75,6 +103,7 @@ export function EditorPanel({
         const loaded = await loadFrom(target, signal)
         setDocument(loaded)
         setContent(loaded.content)
+        setConvertedToLF(false)
         setSaved(false)
       } catch (problem) {
         if (!signal?.aborted) setError(messageOf(problem))
@@ -99,15 +128,26 @@ export function EditorPanel({
     window.addEventListener('beforeunload', preventLoss)
     return () => window.removeEventListener('beforeunload', preventLoss)
   }, [dirty])
+  function convertToLF() {
+    if (!document || document.lineEnding !== 'mixed' || convertedToLF) return
+    setContent((current) => convertMixedToLF(current))
+    setConvertedToLF(true)
+    setSaved(false)
+    setError('')
+  }
   async function save() {
-    if (!document || saving || !dirty) return
+    if (!document || saving || !dirty || isMixedLocked) return
     setSaving(true)
     setError('')
     setSaved(false)
     try {
-      const next = await saveTo(source, { ...document, content })
+      const payload = convertedToLF
+        ? { ...document, content, lineEnding: 'lf' as const }
+        : { ...document, content }
+      const next = await saveTo(source, payload)
       setDocument(next)
       setContent(next.content)
+      setConvertedToLF(false)
       setSaved(true)
       onSaved?.(next)
     } catch (problem) {
@@ -162,6 +202,18 @@ export function EditorPanel({
             </button>
           </>
         )}
+        {!standalone && onToggleLayout && (
+          <button
+            type="button"
+            className="icon-button"
+            title={layoutMode === 'full' ? '切换为同屏分栏' : '切换为全屏编辑'}
+            aria-label={layoutMode === 'full' ? '切换为同屏分栏' : '切换为全屏编辑'}
+            aria-pressed={layoutMode === 'full'}
+            onClick={onToggleLayout}
+          >
+            {layoutMode === 'full' ? <Columns2 size={15} /> : <Maximize2 size={14} />}
+          </button>
+        )}
         <button
           className="icon-button"
           title="重新读取"
@@ -185,7 +237,7 @@ export function EditorPanel({
         )}
         <button
           className="button primary small"
-          disabled={!dirty || saving || document?.lineEnding === 'mixed'}
+          disabled={!dirty || saving || isMixedLocked}
           onClick={() => void save()}
         >
           {saving ? <LoaderCircle size={14} className="spin" /> : <Save size={14} />}保存
@@ -199,6 +251,19 @@ export function EditorPanel({
       {error && (
         <div className="editor-error" role="alert">
           {error}
+        </div>
+      )}
+      {!loading && document && isMixedLocked && (
+        <div className="editor-banner warning" role="status">
+          <span>此文件混用了换行符（LF / CRLF / CR），已启用只读保护以避免静默改写格式。</span>
+          <button type="button" className="button secondary small" onClick={convertToLF}>
+            统一转换为 LF 后编辑
+          </button>
+        </div>
+      )}
+      {!loading && document && convertedToLF && (
+        <div className="editor-banner info" role="status">
+          <span>已将换行符统一为 LF，点击保存后写入文件；重新读取可放弃转换。</span>
         </div>
       )}
       {loading ? (
@@ -227,7 +292,7 @@ export function EditorPanel({
               path={path}
               value={content}
               theme={theme}
-              readOnly={saving || document.lineEnding === 'mixed'}
+              readOnly={saving || isMixedLocked}
               onChange={(value) => {
                 setContent(value)
                 setSaved(false)
@@ -248,12 +313,17 @@ export function EditorPanel({
             ? source.kind === 'local'
               ? '已保存到本机文件'
               : '已保存到远端'
-            : dirty
-              ? '有未保存的修改'
-              : '先检测冲突，再原子替换'}
+            : isMixedLocked
+              ? '混合换行 · 只读保护'
+              : convertedToLF
+                ? '待保存为 LF'
+                : dirty
+                  ? '有未保存的修改'
+                  : '先检测冲突，再原子替换'}
         </span>
         <span>
-          UTF-8{document?.bom ? ' BOM' : ''} · {document?.lineEnding.toUpperCase() ?? '—'} · ≤ 2 MiB
+          UTF-8{document?.bom ? ' BOM' : ''} · {effectiveLineEnding?.toUpperCase() ?? '—'} · ≤ 2
+          MiB
         </span>
       </footer>
     </section>

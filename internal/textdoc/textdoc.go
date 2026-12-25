@@ -62,14 +62,23 @@ func ValidateContent(content string) error {
 // Encode applies the current file's BOM and line ending to edited content.
 // Mixed line endings are refused rather than silently normalized.
 func Encode(current Document, content string) ([]byte, error) {
-	if current.LineEnding == "mixed" {
+	return EncodeWithLineEnding(current, content, current.LineEnding)
+}
+
+// EncodeWithLineEnding encodes content using current's BOM and line-ending
+// metadata, allowing explicit conversion of a mixed-ending file to LF when
+// targetLineEnding is "lf".
+func EncodeWithLineEnding(current Document, content, targetLineEnding string) ([]byte, error) {
+	if current.LineEnding == "mixed" && targetLineEnding != "lf" {
 		return nil, fault.New(409, "mixed_line_endings", "文件混用了换行符，当前版本只读，避免静默改写格式。")
 	}
 	if err := ValidateContent(content); err != nil {
 		return nil, err
 	}
 	content = strings.ReplaceAll(content, "\r\n", "\n")
-	if current.LineEnding == "crlf" {
+	if current.LineEnding == "mixed" {
+		content = strings.ReplaceAll(content, "\r", "\n")
+	} else if current.LineEnding == "crlf" {
 		content = strings.ReplaceAll(content, "\n", "\r\n")
 	}
 	if current.BOM {

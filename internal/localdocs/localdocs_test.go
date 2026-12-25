@@ -88,3 +88,53 @@ func TestLocalDocumentRejectsSpecialAndLargeFiles(test *testing.T) {
 		test.Fatal("binary file decoded")
 	}
 }
+
+func TestLocalDocumentMixedLineEndingsRequireExplicitLFConversion(test *testing.T) {
+	directory := test.TempDir()
+	filename := filepath.Join(directory, "mixed.txt")
+	original := []byte("\ufefffirst\r\nsecond\nthird\rfourth")
+	if err := os.WriteFile(filename, original, 0640); err != nil {
+		test.Fatal(err)
+	}
+	service := New()
+	registration, err := service.Register(filename)
+	if err != nil {
+		test.Fatal(err)
+	}
+	document, err := service.Read(registration.ID)
+	if err != nil || !document.BOM || document.LineEnding != "mixed" {
+		test.Fatalf("unexpected mixed doc: %+v %v", document, err)
+	}
+
+	// Default mixed save and empty lineEnding must fail closed.
+	for _, ending := range []string{"mixed", "", "crlf"} {
+		attempt := document
+		attempt.LineEnding = ending
+		if _, err := service.Save(registration.ID, attempt); code(err) != "mixed_line_endings" {
+			test.Fatalf("ending=%q: expected mixed_line_endings, got %v", ending, err)
+		}
+	}
+	if got, _ := os.ReadFile(filename); string(got) != string(original) {
+		test.Fatalf("rejected save modified file: %q", got)
+	}
+
+	// Explicit LF conversion normalizes CRLF and lone CR while keeping BOM and perms.
+	convert := document
+	convert.LineEnding = "lf"
+	saved, err := service.Save(registration.ID, convert)
+	if err != nil {
+		test.Fatalf("explicit lf save failed: %v", err)
+	}
+	if saved.LineEnding != "lf" || !saved.BOM {
+		test.Fatalf("unexpected saved metadata: %+v", saved)
+	}
+	want := "\ufefffirst\nsecond\nthird\nfourth"
+	if got, _ := os.ReadFile(filename); string(got) != want {
+		test.Fatalf("unexpected saved bytes: got %q, want %q", got, want)
+	}
+	if runtime.GOOS != "windows" {
+		if info, _ := os.Stat(filename); info.Mode().Perm() != 0640 {
+			test.Fatalf("permissions changed: %v", info.Mode())
+		}
+	}
+}

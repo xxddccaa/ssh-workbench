@@ -328,6 +328,7 @@ const (
 	Delete MutationOperation = "delete"
 	Mkdir  MutationOperation = "mkdir"
 	Rename MutationOperation = "rename"
+	Touch  MutationOperation = "touch"
 )
 
 // Valid indicates whether the value is a known member of the MutationOperation enum.
@@ -340,6 +341,8 @@ func (e MutationOperation) Valid() bool {
 	case Mkdir:
 		return true
 	case Rename:
+		return true
+	case Touch:
 		return true
 	default:
 		return false

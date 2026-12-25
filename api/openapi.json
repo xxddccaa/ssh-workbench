@@ -2227,6 +2227,7 @@
             "type": "string",
             "enum": [
               "mkdir",
+              "touch",
               "rename",
               "delete",
               "chmod"

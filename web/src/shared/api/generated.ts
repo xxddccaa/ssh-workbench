@@ -931,7 +931,7 @@ export interface components {
             expected?: number;
             mode?: string;
             name?: string;
-            operation: "mkdir" | "rename" | "delete" | "chmod";
+            operation: "mkdir" | "touch" | "rename" | "delete" | "chmod";
             path: string;
             recursive?: boolean;
         };
