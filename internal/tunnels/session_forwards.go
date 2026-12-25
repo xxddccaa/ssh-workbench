@@ -273,10 +273,11 @@ func (sf *SessionForwards) Start(ctx context.Context, owner, terminalID string, 
 			return view, nil
 		}
 	}
+	preferIPv6 := isIPv6BindAddr(sf.discoveredBindLocked(owner, terminalID, remotePort))
 	sf.mu.Unlock()
 
 	var forwarder Forwarder
-	if portAware, ok := sf.adapter.(SessionForwardAdapter); ok {
+	if portAware, ok := sf.adapter.(SessionForwardAdapter); ok && !preferIPv6 {
 		forwarder, err = portAware.OpenSessionForwarder(ctx, target, remotePort)
 	} else {
 		forwarder, err = sf.adapter.OpenSharedForwarder(target)
