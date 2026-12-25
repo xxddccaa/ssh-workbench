@@ -758,3 +758,552 @@ func TestUploadRejectsSymlinkOnConcurrentMkdirRace(test *testing.T) {
 		}
 	})
 }
+
+type blockingReadCloser struct {
+	payload []byte
+	entered chan struct{}
+	release <-chan struct{}
+	once    sync.Once
+	offset  int
+}
+
+func (r *blockingReadCloser) Read(p []byte) (int, error) {
+	r.once.Do(func() {
+		if r.entered != nil {
+			close(r.entered)
+		}
+	})
+	if r.release != nil {
+		<-r.release
+	}
+	if r.offset >= len(r.payload) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.payload[r.offset:])
+	r.offset += n
+	return n, nil
+}
+
+func (r *blockingReadCloser) Close() error { return nil }
+
+type bulkheadRemote struct {
+	mu       sync.Mutex
+	dirItems map[string][]fs.FileInfo
+	files    map[string][]byte
+	blockers map[string]struct {
+		entered chan struct{}
+		release <-chan struct{}
+	}
+}
+
+func (r *bulkheadRemote) ReadDir(_ context.Context, directory string) ([]fs.FileInfo, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	items := r.dirItems[directory]
+	return append([]fs.FileInfo(nil), items...), nil
+}
+
+func (r *bulkheadRemote) RealPath(directory string) (string, error) {
+	if directory == "." {
+		return "/workspace", nil
+	}
+	return directory, nil
+}
+
+func (r *bulkheadRemote) Stat(name string) (fs.FileInfo, error) { return r.Lstat(name) }
+
+func (r *bulkheadRemote) Lstat(name string) (fs.FileInfo, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.dirItems[name]; ok {
+		return fakeFileInfo{name: path.Base(name), mode: fs.ModeDir | 0755}, nil
+	}
+	if data, ok := r.files[name]; ok {
+		return fakeFileInfo{name: path.Base(name), size: int64(len(data)), mode: 0644}, nil
+	}
+	return nil, fs.ErrNotExist
+}
+
+func (r *bulkheadRemote) Open(name string) (io.ReadCloser, error) {
+	r.mu.Lock()
+	data, ok := r.files[name]
+	blocker, hasBlocker := r.blockers[name]
+	r.mu.Unlock()
+	if !ok {
+		return nil, fs.ErrNotExist
+	}
+	if hasBlocker {
+		return &blockingReadCloser{
+			payload: append([]byte(nil), data...),
+			entered: blocker.entered,
+			release: blocker.release,
+		}, nil
+	}
+	return io.NopCloser(bytes.NewReader(append([]byte(nil), data...))), nil
+}
+
+func (r *bulkheadRemote) Create(name string) (io.WriteCloser, error) {
+	return &bulkheadWriter{remote: r, name: name}, nil
+}
+
+type bulkheadWriter struct {
+	remote *bulkheadRemote
+	name   string
+	buf    bytes.Buffer
+}
+
+func (w *bulkheadWriter) Write(p []byte) (int, error) { return w.buf.Write(p) }
+
+func (w *bulkheadWriter) Close() error {
+	w.remote.mu.Lock()
+	w.remote.files[w.name] = append([]byte(nil), w.buf.Bytes()...)
+	w.remote.mu.Unlock()
+	return nil
+}
+
+func (r *bulkheadRemote) Rename(src, dst string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	data, ok := r.files[src]
+	if !ok {
+		return fs.ErrNotExist
+	}
+	delete(r.files, src)
+	r.files[dst] = data
+	return nil
+}
+
+func (r *bulkheadRemote) Replace(string, string) error { return nil }
+func (r *bulkheadRemote) Remove(name string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.files, name)
+	return nil
+}
+func (r *bulkheadRemote) RemoveDirectory(string) error                 { return nil }
+func (r *bulkheadRemote) Mkdir(string) error                           { return nil }
+func (r *bulkheadRemote) Chmod(string, fs.FileMode) error              { return nil }
+func (r *bulkheadRemote) PreserveAttributes(string, fs.FileInfo) error { return nil }
+func (r *bulkheadRemote) Close() error                                 { return nil }
+
+type bulkheadConnector struct {
+	opens  atomic.Int32
+	remote *bulkheadRemote
+	err    error
+}
+
+func (c *bulkheadConnector) OpenFiles(context.Context, connections.Target) (Remote, error) {
+	c.opens.Add(1)
+	if c.err != nil {
+		return nil, c.err
+	}
+	return c.remote, nil
+}
+
+type bulkheadGitProber struct{}
+
+func (bulkheadGitProber) ProbeGitStatus(context.Context, connections.Target, string) (GitProbeResult, error) {
+	return GitProbeResult{
+		IsRepo:    true,
+		RepoRoot:  "/workspace",
+		Porcelain: []byte("## main\x00 M note.txt\x00"),
+	}, nil
+}
+
+type staticTargetSource struct {
+	target connections.Target
+	err    error
+}
+
+func (s staticTargetSource) Target(string, string) (connections.Target, error) {
+	if s.err != nil {
+		return connections.Target{}, s.err
+	}
+	return s.target, nil
+}
+
+func newBulkheadTestRemote() (*bulkheadRemote, []chan struct{}, []chan struct{}) {
+	entered := make([]chan struct{}, transferSlotLimit)
+	releases := make([]chan struct{}, transferSlotLimit)
+	for i := range entered {
+		entered[i] = make(chan struct{})
+		releases[i] = make(chan struct{})
+	}
+	remote := &bulkheadRemote{
+		dirItems: map[string][]fs.FileInfo{
+			"/workspace": {
+				fakeFileInfo{name: "note.txt", size: 5, mode: 0644},
+				fakeFileInfo{name: "dl-0.bin", size: 4, mode: 0644},
+				fakeFileInfo{name: "dl-1.bin", size: 4, mode: 0644},
+			},
+			"/workspace/arc-0": {fakeFileInfo{name: "item.txt", size: 4, mode: 0644}},
+			"/workspace/arc-1": {fakeFileInfo{name: "item.txt", size: 4, mode: 0644}},
+		},
+		files: map[string][]byte{
+			"/workspace/note.txt":       []byte("hello"),
+			"/workspace/dl-0.bin":       []byte("dl-0"),
+			"/workspace/dl-1.bin":       []byte("dl-1"),
+			"/workspace/arc-0/item.txt": []byte("ar-0"),
+			"/workspace/arc-1/item.txt": []byte("ar-1"),
+			"/workspace/extra.bin":      []byte("free"),
+		},
+		blockers: map[string]struct {
+			entered chan struct{}
+			release <-chan struct{}
+		}{
+			"/workspace/dl-0.bin":       {entered: entered[0], release: releases[0]},
+			"/workspace/dl-1.bin":       {entered: entered[1], release: releases[1]},
+			"/workspace/arc-0/item.txt": {entered: entered[2], release: releases[2]},
+			"/workspace/arc-1/item.txt": {entered: entered[3], release: releases[3]},
+		},
+	}
+	return remote, entered, releases
+}
+
+func assertChannelLen(test *testing.T, name string, ch chan struct{}, want int) {
+	test.Helper()
+	if got := len(ch); got != want {
+		test.Fatalf("expected %s len=%d, got %d", name, want, got)
+	}
+}
+
+func waitChannel(test *testing.T, label string, ch <-chan struct{}) {
+	test.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		test.Fatalf("timed out waiting for %s", label)
+	}
+}
+
+func TestBulkheadIsolatesControlFromSaturatedTransfers(test *testing.T) {
+	remote, entered, releases := newBulkheadTestRemote()
+	connector := &bulkheadConnector{remote: remote}
+	targets := &mockTargetSource{}
+	targets.alive.Store(true)
+	service := NewWithGitProber(connector, bulkheadGitProber{}, targets)
+	defer service.Close()
+
+	transferErrs := make([]chan error, transferSlotLimit)
+	archiveBufs := make([]bytes.Buffer, 2)
+	for i := range transferErrs {
+		transferErrs[i] = make(chan error, 1)
+	}
+
+	// Fill all 4 transferSlots with 2 Downloads and 2 Archives.
+	go func() {
+		var buf bytes.Buffer
+		transferErrs[0] <- service.Download(context.Background(), "owner", "term-1", "/workspace/dl-0.bin", &buf)
+	}()
+	go func() {
+		var buf bytes.Buffer
+		transferErrs[1] <- service.Download(context.Background(), "owner", "term-1", "/workspace/dl-1.bin", &buf)
+	}()
+	go func() {
+		transferErrs[2] <- service.Archive(context.Background(), "owner", "term-1", "/workspace/arc-0", func(string) io.Writer {
+			return &archiveBufs[0]
+		})
+	}()
+	go func() {
+		transferErrs[3] <- service.Archive(context.Background(), "owner", "term-1", "/workspace/arc-1", func(string) io.Writer {
+			return &archiveBufs[1]
+		})
+	}()
+
+	for _, ch := range entered {
+		waitChannel(test, "transfer entering read/archive stage", ch)
+	}
+	assertChannelLen(test, "transferSlots", service.transferSlots, transferSlotLimit)
+	opensBeforeControl := connector.opens.Load()
+	if opensBeforeControl != transferSlotLimit {
+		test.Fatalf("expected %d opens for active transfers, got %d", transferSlotLimit, opensBeforeControl)
+	}
+
+	// Control-plane operations must bypass saturated transferSlots and succeed immediately.
+	ctrlCtx, ctrlCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer ctrlCancel()
+	listing, err := service.List(ctrlCtx, "owner", "term-1", "/workspace")
+	if err != nil {
+		test.Fatalf("List blocked while transfers saturated: %v", err)
+	}
+	if len(listing.Entries) != 3 {
+		test.Fatalf("unexpected listing entries: %+v", listing.Entries)
+	}
+	doc, err := service.ReadDocument(ctrlCtx, "owner", "term-1", "/workspace/note.txt")
+	if err != nil {
+		test.Fatalf("ReadDocument blocked while transfers saturated: %v", err)
+	}
+	if doc.Content != "hello" {
+		test.Fatalf("unexpected document content: %q", doc.Content)
+	}
+	status, err := service.GitStatus(ctrlCtx, "owner", "term-1", "/workspace", false)
+	if err != nil {
+		test.Fatalf("GitStatus blocked while transfers saturated: %v", err)
+	}
+	if !status.IsRepo || status.Entries["note.txt"] != GitStatusModified {
+		test.Fatalf("unexpected git status: %+v", status)
+	}
+	opensAfterControl := connector.opens.Load()
+
+	// A 5th Download and 5th Archive must queue behind transferSlots and honor cancellation.
+	dl5Ctx, dl5Cancel := context.WithCancel(context.Background())
+	dl5Done := make(chan error, 1)
+	go func() {
+		var buf bytes.Buffer
+		dl5Done <- service.Download(dl5Ctx, "owner", "term-1", "/workspace/extra.bin", &buf)
+	}()
+	select {
+	case err := <-dl5Done:
+		test.Fatalf("5th Download did not wait for transferSlots: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	dl5Cancel()
+	select {
+	case err := <-dl5Done:
+		if !errors.Is(err, context.Canceled) {
+			test.Fatalf("expected context.Canceled for queued Download, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		test.Fatal("queued Download did not return promptly after cancel")
+	}
+
+	arc5Ctx, arc5Cancel := context.WithCancel(context.Background())
+	arc5Done := make(chan error, 1)
+	go func() {
+		var buf bytes.Buffer
+		arc5Done <- service.Archive(arc5Ctx, "owner", "term-1", "/workspace/arc-0", func(string) io.Writer {
+			return &buf
+		})
+	}()
+	select {
+	case err := <-arc5Done:
+		test.Fatalf("5th Archive did not wait for transferSlots: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	arc5Cancel()
+	select {
+	case err := <-arc5Done:
+		if !errors.Is(err, context.Canceled) {
+			test.Fatalf("expected context.Canceled for queued Archive, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		test.Fatal("queued Archive did not return promptly after cancel")
+	}
+
+	if got := connector.opens.Load(); got != opensAfterControl {
+		test.Fatalf("queued transfers must not dial while waiting for slots: before=%d after=%d", opensAfterControl, got)
+	}
+	assertChannelLen(test, "transferSlots", service.transferSlots, transferSlotLimit)
+
+	// Releasing one transfer frees a slot for a new Download.
+	close(releases[0])
+	select {
+	case err := <-transferErrs[0]:
+		if err != nil {
+			test.Fatalf("first Download failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		test.Fatal("first Download did not finish after release")
+	}
+	var extraBuf bytes.Buffer
+	if err := service.Download(ctrlCtx, "owner", "term-1", "/workspace/extra.bin", &extraBuf); err != nil {
+		test.Fatalf("replacement Download failed after one slot freed: %v", err)
+	}
+	if extraBuf.String() != "free" {
+		test.Fatalf("unexpected replacement download payload: %q", extraBuf.String())
+	}
+
+	// Unblock remaining transfers and verify clean completion and zero leaked slots.
+	for i := 1; i < len(releases); i++ {
+		close(releases[i])
+	}
+	for i := 1; i < len(transferErrs); i++ {
+		select {
+		case err := <-transferErrs[i]:
+			if err != nil {
+				test.Fatalf("transfer %d failed: %v", i, err)
+			}
+		case <-time.After(2 * time.Second):
+			test.Fatalf("transfer %d did not finish after release", i)
+		}
+	}
+	for i := range archiveBufs {
+		zr, err := zip.NewReader(bytes.NewReader(archiveBufs[i].Bytes()), int64(archiveBufs[i].Len()))
+		if err != nil {
+			test.Fatalf("archive %d invalid zip: %v", i, err)
+		}
+		if len(zr.File) != 1 {
+			test.Fatalf("archive %d unexpected entry count: %d", i, len(zr.File))
+		}
+	}
+	assertChannelLen(test, "controlSlots", service.controlSlots, 0)
+	assertChannelLen(test, "transferSlots", service.transferSlots, 0)
+	assertChannelLen(test, "uploadSlots", service.uploadSlots, 0)
+}
+
+func TestUploadIsolatedFromSaturatedTransfersAndBounded(test *testing.T) {
+	remote, entered, releases := newBulkheadTestRemote()
+	connector := &bulkheadConnector{remote: remote}
+	targets := &mockTargetSource{}
+	targets.alive.Store(true)
+	service := NewWithGitProber(connector, bulkheadGitProber{}, targets)
+	defer service.Close()
+
+	transferErrs := make([]chan error, transferSlotLimit)
+	paths := []string{"/workspace/dl-0.bin", "/workspace/dl-1.bin", "/workspace/arc-0/item.txt", "/workspace/arc-1/item.txt"}
+	for i, p := range paths {
+		transferErrs[i] = make(chan error, 1)
+		targetPath := p
+		idx := i
+		go func() {
+			var buf bytes.Buffer
+			transferErrs[idx] <- service.Download(context.Background(), "owner", "term-1", targetPath, &buf)
+		}()
+	}
+	for _, ch := range entered {
+		waitChannel(test, "transfer entering read stage", ch)
+	}
+	assertChannelLen(test, "transferSlots", service.transferSlots, transferSlotLimit)
+
+	// Two concurrent Uploads must proceed even while all transferSlots are saturated,
+	// without consuming controlSlots.
+	upEntered := []chan struct{}{make(chan struct{}), make(chan struct{})}
+	upReleases := []chan struct{}{make(chan struct{}), make(chan struct{})}
+	upErrs := []chan error{make(chan error, 1), make(chan error, 1)}
+	for i := 0; i < uploadSlotLimit; i++ {
+		idx := i
+		name := "up-0.txt"
+		if idx == 1 {
+			name = "up-1.txt"
+		}
+		go func() {
+			upErrs[idx] <- service.Upload(context.Background(), "owner", "term-1", "/workspace", name, &blockingReadCloser{
+				payload: []byte("uploaded"),
+				entered: upEntered[idx],
+				release: upReleases[idx],
+			})
+		}()
+	}
+	for _, ch := range upEntered {
+		waitChannel(test, "upload entering read stage", ch)
+	}
+	assertChannelLen(test, "uploadSlots", service.uploadSlots, uploadSlotLimit)
+	assertChannelLen(test, "controlSlots", service.controlSlots, 0)
+
+	// A 3rd concurrent Upload fails immediately with 429 upload_limit.
+	err := service.Upload(context.Background(), "owner", "term-1", "/workspace", "up-2.txt", bytes.NewReader([]byte("x")))
+	assertFault(test, err, 429, "upload_limit")
+
+	// Control plane remains responsive with both transfers and uploads saturated.
+	ctrlCtx, ctrlCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer ctrlCancel()
+	if _, err := service.List(ctrlCtx, "owner", "term-1", "/workspace"); err != nil {
+		test.Fatalf("List blocked while transfers and uploads saturated: %v", err)
+	}
+
+	for _, ch := range upReleases {
+		close(ch)
+	}
+	for i, ch := range upErrs {
+		select {
+		case err := <-ch:
+			if err != nil {
+				test.Fatalf("upload %d failed: %v", i, err)
+			}
+		case <-time.After(2 * time.Second):
+			test.Fatalf("upload %d did not complete", i)
+		}
+	}
+	remote.mu.Lock()
+	for _, name := range []string{"/workspace/up-0.txt", "/workspace/up-1.txt"} {
+		if got := string(remote.files[name]); got != "uploaded" {
+			remote.mu.Unlock()
+			test.Fatalf("expected %s to contain uploaded bytes, got %q", name, got)
+		}
+	}
+	remote.mu.Unlock()
+	for _, ch := range releases {
+		close(ch)
+	}
+	for i, ch := range transferErrs {
+		select {
+		case err := <-ch:
+			if err != nil {
+				test.Fatalf("transfer %d failed: %v", i, err)
+			}
+		case <-time.After(2 * time.Second):
+			test.Fatalf("transfer %d did not complete", i)
+		}
+	}
+	assertChannelLen(test, "controlSlots", service.controlSlots, 0)
+	assertChannelLen(test, "transferSlots", service.transferSlots, 0)
+	assertChannelLen(test, "uploadSlots", service.uploadSlots, 0)
+}
+
+func TestBulkheadSlotReleaseOnErrorAndDoubleRelease(test *testing.T) {
+	ch := make(chan struct{}, 2)
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := acquireSlot(canceledCtx, ch); !errors.Is(err, context.Canceled) {
+		test.Fatalf("expected context.Canceled, got %v", err)
+	}
+	assertChannelLen(test, "ch", ch, 0)
+
+	// Calling release twice must not drain another holder's slot.
+	rel1, err := acquireSlot(context.Background(), ch)
+	if err != nil {
+		test.Fatal(err)
+	}
+	rel2, ok := tryAcquireSlot(ch)
+	if !ok {
+		test.Fatal("expected second slot acquisition to succeed")
+	}
+	rel1()
+	rel1()
+	assertChannelLen(test, "ch", ch, 1)
+	rel2()
+	rel2()
+	assertChannelLen(test, "ch", ch, 0)
+
+	cases := []struct {
+		name      string
+		targets   TargetSource
+		connector *bulkheadConnector
+	}{
+		{
+			name:      "target error",
+			targets:   staticTargetSource{err: fs.ErrNotExist},
+			connector: &bulkheadConnector{remote: &bulkheadRemote{}},
+		},
+		{
+			name:      "local target",
+			targets:   staticTargetSource{target: connections.Target{Owner: "owner", Local: true}},
+			connector: &bulkheadConnector{remote: &bulkheadRemote{}},
+		},
+		{
+			name:      "dial error",
+			targets:   staticTargetSource{target: connections.Target{Owner: "owner", Host: hosts.Profile{ID: "h1", Name: "h1"}}},
+			connector: &bulkheadConnector{err: errors.New("dial failed")},
+		},
+	}
+
+	for _, tc := range cases {
+		test.Run(tc.name, func(test *testing.T) {
+			service := New(tc.connector, tc.targets)
+			defer service.Close()
+
+			if _, _, _, err := service.openControl(context.Background(), "owner", "term-1", false); err == nil {
+				test.Fatal("expected openControl error")
+			}
+			if _, _, err := service.open(context.Background(), "owner", "term-1"); err == nil {
+				test.Fatal("expected open error")
+			}
+			if err := service.Upload(context.Background(), "owner", "term-1", "/workspace", "a.txt", bytes.NewReader([]byte("a"))); err == nil {
+				test.Fatal("expected Upload error")
+			}
+			assertChannelLen(test, "controlSlots", service.controlSlots, 0)
+			assertChannelLen(test, "transferSlots", service.transferSlots, 0)
+			assertChannelLen(test, "uploadSlots", service.uploadSlots, 0)
+		})
+	}
+}

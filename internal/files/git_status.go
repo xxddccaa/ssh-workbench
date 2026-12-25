@@ -325,8 +325,8 @@ func (service *Service) GitStatus(ctx context.Context, owner, terminalID, direct
 		return EmptyGitStatus(), nil
 	}
 	select {
-	case service.slots <- struct{}{}:
-		defer func() { <-service.slots }()
+	case service.controlSlots <- struct{}{}:
+		defer func() { <-service.controlSlots }()
 	case <-ctx.Done():
 		return GitStatus{}, ctx.Err()
 	}

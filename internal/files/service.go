@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"sshworkbench/internal/connections"
 	"sshworkbench/internal/fault"
 	"sshworkbench/internal/ident"
 	"sshworkbench/internal/textdoc"
@@ -26,6 +27,11 @@ const ArchiveLimit = 4 * 1024 * 1024 * 1024
 const TreeEntryLimit = 10000
 const TreeDepthLimit = 32
 const controlIdleTTL = 60 * time.Second
+const (
+	controlSlotLimit  = 12
+	transferSlotLimit = 4
+	uploadSlotLimit   = 2
+)
 
 type Entry struct {
 	Name       string    `json:"name"`
@@ -72,14 +78,15 @@ type pooledRemote struct {
 }
 
 type Service struct {
-	connector Connector
-	gitProber GitProber
-	targets   TargetSource
-	slots     chan struct{}
-	uploads   chan struct{}
-	poolMu    sync.Mutex
-	idle      map[string]*pooledRemote
-	closed    bool
+	connector     Connector
+	gitProber     GitProber
+	targets       TargetSource
+	controlSlots  chan struct{}
+	transferSlots chan struct{}
+	uploadSlots   chan struct{}
+	poolMu        sync.Mutex
+	idle          map[string]*pooledRemote
+	closed        bool
 }
 
 func New(connector Connector, targets TargetSource) *Service {
@@ -89,12 +96,13 @@ func New(connector Connector, targets TargetSource) *Service {
 
 func NewWithGitProber(connector Connector, prober GitProber, targets TargetSource) *Service {
 	return &Service{
-		connector: connector,
-		gitProber: prober,
-		targets:   targets,
-		slots:     make(chan struct{}, 8),
-		uploads:   make(chan struct{}, 2),
-		idle:      make(map[string]*pooledRemote),
+		connector:     connector,
+		gitProber:     prober,
+		targets:       targets,
+		controlSlots:  make(chan struct{}, controlSlotLimit),
+		transferSlots: make(chan struct{}, transferSlotLimit),
+		uploadSlots:   make(chan struct{}, uploadSlotLimit),
+		idle:          make(map[string]*pooledRemote),
 	}
 }
 
@@ -192,7 +200,7 @@ func isTransportHealthy(err error) bool {
 // withControl borrows a per-terminal idle SFTP client (opening a fresh one on
 // miss) for short metadata/document operations so expanding file trees or
 // clicking Quick Peek does not re-handshake SSH on every call. Bulk transfers
-// (Upload, Download, Archive) continue using dedicated connections via open().
+// (Download, Archive via open; Upload via openDedicated) continue using dedicated connections.
 func (service *Service) withControl(ctx context.Context, owner, terminalID string, retryOnDrop bool, fn func(Remote) error) error {
 	for attempt := 0; attempt < 2; attempt++ {
 		remote, release, reused, err := service.openControl(ctx, owner, terminalID, attempt == 0)
@@ -209,20 +217,86 @@ func (service *Service) withControl(ctx context.Context, owner, terminalID strin
 	return nil
 }
 
-func (service *Service) openControl(ctx context.Context, owner, terminalID string, allowReuse bool) (Remote, func(healthy bool), bool, error) {
-	select {
-	case service.slots <- struct{}{}:
-	case <-ctx.Done():
-		return nil, nil, false, ctx.Err()
+func acquireSlot(ctx context.Context, slots chan struct{}) (func(), error) {
+	// Reject already-canceled contexts before touching the semaphore so callers
+	// never briefly consume a slot when both select cases are ready.
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
+	select {
+	case slots <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-slots
+			})
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func tryAcquireSlot(slots chan struct{}) (func(), bool) {
+	select {
+	case slots <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-slots
+			})
+		}, true
+	default:
+		return nil, false
+	}
+}
+
+func (service *Service) resolveRemoteTarget(owner, terminalID string) (connections.Target, error) {
 	target, err := service.targets.Target(owner, terminalID)
 	if err != nil {
-		<-service.slots
-		return nil, nil, false, err
+		return connections.Target{}, err
 	}
 	if target.Local {
-		<-service.slots
-		return nil, nil, false, fault.New(400, "local_terminal_no_sftp", "本地终端不支持 SFTP 文件面板。")
+		return connections.Target{}, fault.New(400, "local_terminal_no_sftp", "本地终端不支持 SFTP 文件面板。")
+	}
+	return target, nil
+}
+
+func (service *Service) dialRemote(ctx context.Context, target connections.Target) (Remote, error) {
+	dialContext, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	return service.connector.OpenFiles(dialContext, target)
+}
+
+// openDedicated opens a non-pooled SFTP connection bound to ctx cancellation.
+// Callers must already hold their bulkhead slot (transferSlots or uploadSlots).
+func (service *Service) openDedicated(ctx context.Context, owner, terminalID string) (Remote, func(), error) {
+	target, err := service.resolveRemoteTarget(owner, terminalID)
+	if err != nil {
+		return nil, nil, err
+	}
+	remote, err := service.dialRemote(ctx, target)
+	if err != nil {
+		return nil, nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = remote.Close() })
+	var once sync.Once
+	return remote, func() {
+		once.Do(func() {
+			stop()
+			_ = remote.Close()
+		})
+	}, nil
+}
+
+func (service *Service) openControl(ctx context.Context, owner, terminalID string, allowReuse bool) (Remote, func(healthy bool), bool, error) {
+	releaseSlot, err := acquireSlot(ctx, service.controlSlots)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	target, err := service.resolveRemoteTarget(owner, terminalID)
+	if err != nil {
+		releaseSlot()
+		return nil, nil, false, err
 	}
 	reused := false
 	var remote Remote
@@ -233,60 +307,52 @@ func (service *Service) openControl(ctx context.Context, owner, terminalID strin
 		}
 	}
 	if remote == nil {
-		dialContext, cancel := context.WithTimeout(ctx, 20*time.Second)
-		remote, err = service.connector.OpenFiles(dialContext, target)
-		cancel()
+		remote, err = service.dialRemote(ctx, target)
 		if err != nil {
-			<-service.slots
+			releaseSlot()
 			return nil, nil, false, err
 		}
 	}
-	stop := context.AfterFunc(ctx, func() { remote.Close() })
+	stop := context.AfterFunc(ctx, func() { _ = remote.Close() })
+	var once sync.Once
 	return remote, func(healthy bool) {
-		stop()
-		<-service.slots
-		if healthy && ctx.Err() == nil {
-			if _, aliveErr := service.targets.Target(owner, terminalID); aliveErr == nil {
-				service.putIdle(owner, terminalID, remote)
-				// Re-check liveness after insertion to close the TOCTOU window
-				// with a concurrent EvictTerminal during terminal close/logout.
-				if _, stillAliveErr := service.targets.Target(owner, terminalID); stillAliveErr != nil {
-					service.EvictTerminal(terminalID)
+		once.Do(func() {
+			stop()
+			releaseSlot()
+			if healthy && ctx.Err() == nil {
+				if _, aliveErr := service.targets.Target(owner, terminalID); aliveErr == nil {
+					service.putIdle(owner, terminalID, remote)
+					// Re-check liveness after insertion to close the TOCTOU window
+					// with a concurrent EvictTerminal during terminal close/logout.
+					if _, stillAliveErr := service.targets.Target(owner, terminalID); stillAliveErr != nil {
+						service.EvictTerminal(terminalID)
+					}
+					return
 				}
-				return
 			}
-		}
-		_ = remote.Close()
+			_ = remote.Close()
+		})
 	}, reused, nil
 }
 
 func (service *Service) open(ctx context.Context, owner, terminalID string) (Remote, func(), error) {
-	select {
-	case service.slots <- struct{}{}:
-	case <-ctx.Done():
-		return nil, nil, ctx.Err()
-	}
-	target, err := service.targets.Target(owner, terminalID)
+	releaseSlot, err := acquireSlot(ctx, service.transferSlots)
 	if err != nil {
-		<-service.slots
 		return nil, nil, err
 	}
-	if target.Local {
-		<-service.slots
-		return nil, nil, fault.New(400, "local_terminal_no_sftp", "本地终端不支持 SFTP 文件面板。")
-	}
-	dialContext, cancel := context.WithTimeout(ctx, 20*time.Second)
-	remote, err := service.connector.OpenFiles(dialContext, target)
-	cancel()
+	remote, closeRemote, err := service.openDedicated(ctx, owner, terminalID)
 	if err != nil {
-		<-service.slots
+		releaseSlot()
 		return nil, nil, err
 	}
-	stop := context.AfterFunc(ctx, func() { remote.Close() })
+	var once sync.Once
 	return remote, func() {
-		stop()
-		remote.Close()
-		<-service.slots
+		once.Do(func() {
+			// Close the dedicated transport before freeing the slot so queued
+			// transfers cannot pile up extra live SSH/SFTP channels.
+			closeRemote()
+			releaseSlot()
+		})
 	}, nil
 }
 
@@ -653,13 +719,12 @@ func (service *Service) Upload(ctx context.Context, owner, terminalID, directory
 	if err != nil {
 		return err
 	}
-	select {
-	case service.uploads <- struct{}{}:
-		defer func() { <-service.uploads }()
-	default:
+	releaseUpload, ok := tryAcquireSlot(service.uploadSlots)
+	if !ok {
 		return fault.New(429, "upload_limit", "最多同时上传两个文件，请等待已有任务结束。")
 	}
-	remote, release, err := service.open(ctx, owner, terminalID)
+	defer releaseUpload()
+	remote, release, err := service.openDedicated(ctx, owner, terminalID)
 	if err != nil {
 		return err
 	}
