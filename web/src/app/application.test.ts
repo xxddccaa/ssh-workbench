@@ -67,6 +67,7 @@ describe('startAuthPolling', () => {
 
       const stop = startAuthPolling({
         authRequired,
+        authenticated: true,
         fetchAuth,
         onExpired,
         env: { doc, setInterval: setIntervalSpy, clearInterval: clearIntervalSpy },
@@ -89,6 +90,101 @@ describe('startAuthPolling', () => {
     },
   )
 
+  it.each([false, undefined])(
+    'does not register timer or visibility listener when authRequired is true and authenticated is %s',
+    async (authenticated) => {
+      const doc = createFakeDocument('visible')
+      const setIntervalSpy = vi.fn(setInterval)
+      const clearIntervalSpy = vi.fn(clearInterval)
+      const fetchAuth = vi.fn(async () => authState({ authRequired: true, authenticated: false }))
+      const onExpired = vi.fn()
+
+      const stop = startAuthPolling({
+        authRequired: true,
+        authenticated,
+        fetchAuth,
+        onExpired,
+        env: { doc, setInterval: setIntervalSpy, clearInterval: clearIntervalSpy },
+      })
+
+      expect(setIntervalSpy).not.toHaveBeenCalled()
+      expect(doc.addEventListener).not.toHaveBeenCalled()
+      expect(doc.listenerCount()).toBe(0)
+
+      await vi.advanceTimersByTimeAsync(AUTH_POLL_INTERVAL_MS * 3)
+      doc.emitVisibilityChange('hidden')
+      doc.emitVisibilityChange('visible')
+      await flushMicrotasks()
+
+      expect(fetchAuth).not.toHaveBeenCalled()
+      expect(onExpired).not.toHaveBeenCalled()
+
+      stop()
+      expect(clearIntervalSpy).not.toHaveBeenCalled()
+      expect(doc.removeEventListener).not.toHaveBeenCalled()
+    },
+  )
+
+  it('starts polling after login and stops without restarting after logout', async () => {
+    const doc = createFakeDocument('visible')
+    const setIntervalSpy = vi.fn(setInterval)
+    const clearIntervalSpy = vi.fn(clearInterval)
+    const fetchAuth = vi.fn(async () => authState({ authenticated: true, authRequired: true }))
+    const onExpired = vi.fn()
+    const env = { doc, setInterval: setIntervalSpy, clearInterval: clearIntervalSpy }
+
+    const stopBeforeLogin = startAuthPolling({
+      authRequired: true,
+      authenticated: false,
+      fetchAuth,
+      onExpired,
+      env,
+    })
+    expect(setIntervalSpy).not.toHaveBeenCalled()
+    expect(doc.listenerCount()).toBe(0)
+    await vi.advanceTimersByTimeAsync(AUTH_POLL_INTERVAL_MS)
+    await flushMicrotasks()
+    expect(fetchAuth).not.toHaveBeenCalled()
+    stopBeforeLogin()
+
+    const stopWhileAuthenticated = startAuthPolling({
+      authRequired: true,
+      authenticated: true,
+      fetchAuth,
+      onExpired,
+      env,
+    })
+    expect(setIntervalSpy).toHaveBeenCalledTimes(1)
+    expect(doc.listenerCount()).toBe(1)
+    await vi.advanceTimersByTimeAsync(AUTH_POLL_INTERVAL_MS)
+    await flushMicrotasks()
+    expect(fetchAuth).toHaveBeenCalledTimes(1)
+
+    stopWhileAuthenticated()
+    expect(clearIntervalSpy).toHaveBeenCalledTimes(1)
+    expect(doc.listenerCount()).toBe(0)
+
+    const stopAfterLogout = startAuthPolling({
+      authRequired: true,
+      authenticated: false,
+      fetchAuth,
+      onExpired,
+      env,
+    })
+    expect(setIntervalSpy).toHaveBeenCalledTimes(1)
+    expect(doc.listenerCount()).toBe(0)
+
+    await vi.advanceTimersByTimeAsync(AUTH_POLL_INTERVAL_MS * 2)
+    doc.emitVisibilityChange('hidden')
+    doc.emitVisibilityChange('visible')
+    await flushMicrotasks()
+    expect(fetchAuth).toHaveBeenCalledTimes(1)
+    expect(onExpired).not.toHaveBeenCalled()
+
+    stopAfterLogout()
+    expect(clearIntervalSpy).toHaveBeenCalledTimes(1)
+  })
+
   it('polls every 30s while visible and expires when unauthenticated', async () => {
     const doc = createFakeDocument('visible')
     const fetchAuth = vi
@@ -100,6 +196,7 @@ describe('startAuthPolling', () => {
 
     const stop = startAuthPolling({
       authRequired: true,
+      authenticated: true,
       fetchAuth,
       onExpired,
       env: { doc, setInterval, clearInterval },
@@ -130,6 +227,7 @@ describe('startAuthPolling', () => {
 
     const stop = startAuthPolling({
       authRequired: true,
+      authenticated: true,
       fetchAuth,
       onExpired,
       env: { doc, setInterval, clearInterval },
@@ -169,6 +267,7 @@ describe('startAuthPolling', () => {
 
     const stop = startAuthPolling({
       authRequired: true,
+      authenticated: true,
       fetchAuth,
       onExpired,
       env: { doc, setInterval, clearInterval: clearIntervalSpy },

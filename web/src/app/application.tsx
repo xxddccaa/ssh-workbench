@@ -36,23 +36,25 @@ export interface AuthPollingEnvironment {
 }
 
 /**
- * Polls auth status only when auth is required and the page is visible,
- * rechecking immediately when the page becomes visible again.
+ * Polls auth status only when auth is required, the user is authenticated, and
+ * the page is visible, rechecking immediately when the page becomes visible again.
  */
 export function startAuthPolling({
   authRequired,
+  authenticated,
   fetchAuth,
   onExpired,
   intervalMs = AUTH_POLL_INTERVAL_MS,
   env,
 }: {
   authRequired: boolean | undefined
+  authenticated: boolean | undefined
   fetchAuth: () => Promise<AuthState>
   onExpired: () => void
   intervalMs?: number
   env?: AuthPollingEnvironment
 }): () => void {
-  if (authRequired !== true) return () => undefined
+  if (authRequired !== true || authenticated !== true) return () => undefined
   const doc = env?.doc ?? document
   const schedule = env?.setInterval ?? window.setInterval.bind(window)
   const cancel = env?.clearInterval ?? window.clearInterval.bind(window)
@@ -107,6 +109,7 @@ export function Application() {
     setCSRF(authentication.data?.csrfToken ?? '')
   }, [authentication.data])
   const authRequired = authentication.data?.authRequired
+  const authenticated = authentication.data?.authenticated
   const expireSession = useCallback(() => {
     setCSRF('')
     initialAuth = undefined
@@ -122,10 +125,11 @@ export function Application() {
     () =>
       startAuthPolling({
         authRequired,
+        authenticated,
         fetchAuth: api.auth,
         onExpired: expireSession,
       }),
-    [authRequired, expireSession],
+    [authRequired, authenticated, expireSession],
   )
   async function logout() {
     try {
