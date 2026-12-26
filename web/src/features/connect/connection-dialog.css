@@ -1,0 +1,53 @@
+.host-key-changed-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid color-mix(in srgb, var(--danger), transparent 60%);
+  border-radius: 8px;
+  background: var(--danger-bg);
+}
+.host-key-changed-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  color: var(--danger);
+}
+.host-key-changed-header > svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+.host-key-changed-header strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+}
+.host-key-changed-header p {
+  margin: 4px 0 0;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--text);
+}
+.host-key-compare {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+@media (max-width: 540px) {
+  .host-key-compare {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.host-key-compare .fingerprint {
+  padding: 10px 12px;
+}
+.host-key-compare .fingerprint.old code {
+  color: var(--strong);
+}
+.host-key-compare .fingerprint.new code {
+  color: var(--danger);
+}
+.host-key-changed-actions {
+  display: flex;
+  justify-content: flex-start;
+}

@@ -14,6 +14,7 @@ export interface CommandTarget {
   production: boolean
   ready: () => boolean // true when the terminal socket can accept input right now
   send: (text: string) => boolean // writes text to that terminal; returns false if not sent
+  subscribe?: (listener: () => void) => () => void // notifies when terminal readiness may change
 }
 
 type Mode = 'snippets' | 'broadcast'
@@ -37,12 +38,14 @@ export function SnippetPanel({
   active,
   targets,
   onModeChange,
+  onBroadcastTargetsChange,
   onClose,
 }: {
   mode: Mode
   active?: CommandTarget
   targets: CommandTarget[]
   onModeChange: (mode: Mode) => void
+  onBroadcastTargetsChange?: (selected: ReadonlySet<string>) => void
   onClose: () => void
 }) {
   const snippets = useQuery({ queryKey: ['snippets'], queryFn: api.snippets })
@@ -139,6 +142,7 @@ export function SnippetPanel({
           targets={targets}
           snippets={snippets.data ?? []}
           prefill={prefill}
+          onSelectedChange={onBroadcastTargetsChange}
           onClose={close}
         />
       </div>

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -43,7 +44,7 @@ func Open(directory string) (*Store, error) {
 	if err := file.Close(); err != nil {
 		return nil, err
 	}
-	database, err := sql.Open("sqlite", filename)
+	database, err := sql.Open("sqlite", buildDSN(filename))
 	if err != nil {
 		return nil, err
 	}
@@ -54,6 +55,26 @@ func Open(directory string) (*Store, error) {
 		return nil, err
 	}
 	return store, nil
+}
+
+const dsnPragmas = "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)"
+
+// buildDSN encodes the SQLite database path into a URI DSN so connection-level
+// PRAGMAs are reapplied automatically whenever database/sql opens a connection.
+func buildDSN(filename string) string {
+	if filename == ":memory:" {
+		return "file::memory:?" + dsnPragmas
+	}
+	slashed := filepath.ToSlash(filename)
+	if len(slashed) >= 2 && ((slashed[0] >= 'a' && slashed[0] <= 'z') || (slashed[0] >= 'A' && slashed[0] <= 'Z')) && slashed[1] == ':' {
+		slashed = "/" + slashed
+	}
+	uri := url.URL{
+		Scheme:   "file",
+		Path:     slashed,
+		RawQuery: dsnPragmas,
+	}
+	return uri.String()
 }
 
 const schemaVersion = 2
@@ -203,6 +224,40 @@ func (store *Store) AddKnownKey(ctx context.Context, key connections.KnownKey) e
 		return fault.New(409, "host_key_changed", "另一条信任记录已存在，不能覆盖。")
 	}
 	return nil
+}
+
+func (store *Store) ListKnownKeys(ctx context.Context) ([]connections.KnownKey, error) {
+	rows, err := store.database.QueryContext(ctx, "SELECT address,algorithm,fingerprint,public_key,trusted_at FROM known_keys ORDER BY address")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	keys := make([]connections.KnownKey, 0)
+	for rows.Next() {
+		var key connections.KnownKey
+		var trustedAt string
+		if err := rows.Scan(&key.Address, &key.Algorithm, &key.Fingerprint, &key.PublicKey, &trustedAt); err != nil {
+			return nil, err
+		}
+		key.TrustedAt, err = time.Parse(time.RFC3339, trustedAt)
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	return keys, rows.Err()
+}
+
+func (store *Store) DeleteKnownKey(ctx context.Context, address string) error {
+	result, err := store.database.ExecContext(ctx, "DELETE FROM known_keys WHERE address=?", address)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count == 0 {
+		return fault.New(404, "known_key_not_found", "主机信任记录不存在。")
+	}
+	return err
 }
 
 func (store *Store) GetSetting(ctx context.Context, name string) (string, error) {

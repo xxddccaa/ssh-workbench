@@ -1,11 +1,12 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowRight,
   FileKey,
   KeyRound,
   LoaderCircle,
   MessageSquareLock,
+  RotateCcw,
   ShieldAlert,
   ShieldCheck,
   ShieldX,
@@ -22,7 +23,9 @@ import type {
 } from '../../shared/api/types'
 import { Modal } from '../../shared/ui/modal'
 import { useNotice } from '../../shared/ui/notices'
+import { parseHostKeyChanged, type HostKeyChangedInfo } from './host-key-changed'
 import { useAttempt } from './use-attempt'
+import './connection-dialog.css'
 
 export type ConnectionPurpose =
   | { kind: 'terminal'; rows: number; cols: number }
@@ -172,6 +175,7 @@ export function ConnectionDialog({
   quickConnect,
   initialAttempt,
   initialError = '',
+  initialErrorDetail,
   promptMode,
   purpose,
   onClose,
@@ -184,6 +188,7 @@ export function ConnectionDialog({
   quickConnect?: QuickConnectTarget
   initialAttempt?: Attempt
   initialError?: string
+  initialErrorDetail?: Attempt['error']
   promptMode?: 'password' | 'passphrase'
   purpose: ConnectionPurpose
   onClose: () => void
@@ -196,12 +201,18 @@ export function ConnectionDialog({
     !!host.credentialId || jumpChain.some((hop) => !!hop.credentialId),
   )
   const [remember, setRemember] = useState(false)
-  const [error, setError] = useState(initialError)
+  const [error, setError] = useState(initialErrorDetail?.message ?? initialError)
+  const [hostKeyChanged, setHostKeyChanged] = useState<HostKeyChangedInfo | null>(() =>
+    parseHostKeyChanged(initialErrorDetail),
+  )
+  const [rebuildConfirmed, setRebuildConfirmed] = useState(false)
+  const [resettingKey, setResettingKey] = useState(false)
   const [busy, setBusy] = useState(!!initialAttempt)
   const [verified, setVerified] = useState(false)
   const [answers, setAnswers] = useState<string[]>([])
   const { attempt, start, resume, answer, cancel } = useAttempt()
   const notice = useNotice()
+  const queries = useQueryClient()
   const vault = useQuery({ queryKey: ['vault'], queryFn: api.vault, staleTime: 5000 })
   const prompt = attempt?.state === 'prompt' ? attempt.prompt : undefined
   const savedAvailable = !!host.credentialId || jumpChain.some((hop) => !!hop.credentialId)
@@ -212,6 +223,13 @@ export function ConnectionDialog({
     (hop) => needsInput(hop) && !(useSaved && hop.credentialId),
   )
   const isEphemeral = host.id.startsWith('sshcfg:') || host.id.startsWith('quick:')
+
+  function applyAttemptError(problem: Attempt['error']) {
+    const parsed = parseHostKeyChanged(problem)
+    setHostKeyChanged(parsed)
+    setRebuildConfirmed(false)
+    setError(problem?.message ?? '连接失败。')
+  }
 
   useEffect(() => {
     if (!initialAttempt) return
@@ -225,10 +243,14 @@ export function ConnectionDialog({
           onConnected(final.result)
           return
         }
-        if (final.state === 'failed') setError(final.error?.message ?? '连接失败。')
+        if (final.state === 'failed') applyAttemptError(final.error)
       })
       .catch((problem: unknown) => {
-        if (active) setError(messageOf(problem))
+        if (active) {
+          setHostKeyChanged(null)
+          setRebuildConfirmed(false)
+          setError(messageOf(problem))
+        }
       })
       .finally(() => {
         if (active) setBusy(false)
@@ -245,10 +267,11 @@ export function ConnectionDialog({
     setAnswers(prompt?.questions?.map(() => '') ?? [])
   }, [prompt?.id, prompt?.questions])
 
-  async function connect(event: FormEvent) {
-    event.preventDefault()
+  async function runConnect() {
     setBusy(true)
     setError('')
+    setHostKeyChanged(null)
+    setRebuildConfirmed(false)
     try {
       const hopMap: Record<string, Credentials> = {}
       for (const hop of inputHops) {
@@ -278,12 +301,38 @@ export function ConnectionDialog({
         onConnected(final.result)
         return
       }
-      if (final.state === 'failed') setError(final.error?.message ?? '连接失败。')
+      if (final.state === 'failed') applyAttemptError(final.error)
     } catch (problem) {
+      setHostKeyChanged(null)
+      setRebuildConfirmed(false)
       setError(messageOf(problem))
     } finally {
       setBusy(false)
     }
+  }
+
+  async function connect(event: FormEvent) {
+    event.preventDefault()
+    await runConnect()
+  }
+
+  async function resetAndReconnect() {
+    if (!hostKeyChanged || !rebuildConfirmed || busy || resettingKey) return
+    setResettingKey(true)
+    setBusy(true)
+    setError('')
+    try {
+      await api.deleteKnownKey(hostKeyChanged.address)
+      await queries.invalidateQueries({ queryKey: ['known-keys'] })
+      notice(`已移除 ${hostKeyChanged.address} 的旧主机密钥，正在重新连接…`)
+    } catch (problem) {
+      setError(messageOf(problem))
+      setResettingKey(false)
+      setBusy(false)
+      return
+    }
+    setResettingKey(false)
+    await runConnect()
   }
 
   async function respond(accept: boolean, event?: FormEvent) {
@@ -454,7 +503,55 @@ export function ConnectionDialog({
                 正在建立 SSH 连接、验证主机身份…
               </div>
             )}
-            {error && (
+            {hostKeyChanged && (
+              <div className="host-key-changed-panel" role="alert">
+                <div className="host-key-changed-header">
+                  <ShieldX size={20} />
+                  <div>
+                    <strong>主机密钥已变更，已阻止连接 · {hostKeyChanged.address}</strong>
+                    <p>
+                      {hostKeyChanged.message}
+                      这可能是中间人攻击，也可能是云服务器或容器重建后更换了密钥。除非你已通过可信渠道确认更换合法，否则请不要继续。
+                    </p>
+                  </div>
+                </div>
+                <div className="host-key-compare">
+                  <div className="fingerprint old">
+                    <span>已保存的旧指纹（SHA256）</span>
+                    <code>{hostKeyChanged.previousFingerprint || '（未提供）'}</code>
+                  </div>
+                  <div className="fingerprint new">
+                    <span>服务器当前新指纹（SHA256）</span>
+                    <code>{hostKeyChanged.fingerprint || '（未提供）'}</code>
+                  </div>
+                </div>
+                <label className="checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={rebuildConfirmed}
+                    disabled={busy}
+                    onChange={(event) => setRebuildConfirmed(event.target.checked)}
+                  />
+                  我已确认服务器已重建或合法更换密钥
+                </label>
+                <div className="host-key-changed-actions">
+                  <button
+                    type="button"
+                    className="button danger small"
+                    disabled={!rebuildConfirmed || busy}
+                    onClick={() => void resetAndReconnect()}
+                  >
+                    {resettingKey ? (
+                      <LoaderCircle size={15} className="spin" />
+                    ) : (
+                      <RotateCcw size={15} />
+                    )}
+                    {resettingKey ? '正在移除旧指纹…' : '移除旧指纹并重新连接'}
+                  </button>
+                </div>
+              </div>
+            )}
+            {error && (!hostKeyChanged || error !== hostKeyChanged.message) && (
               <div className="inline-error" role="alert">
                 {error}
               </div>

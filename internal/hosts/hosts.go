@@ -60,6 +60,10 @@ type Repository interface {
 	DeleteHost(context.Context, string) error
 }
 
+type lastUsedUpdater interface {
+	MarkHostUsed(context.Context, string, time.Time) error
+}
+
 // References lets other modules veto deleting a host they depend on, such as
 // a saved tunnel.
 type References interface {
@@ -228,11 +232,15 @@ func (service *Service) jumpDependents(ctx context.Context, hostID string) (int,
 // MarkUsed records a successful connection for the "recent" list. Failures
 // are not surfaced because they must not break an established session.
 func (service *Service) MarkUsed(ctx context.Context, hostID string) {
+	now := time.Now().UTC()
+	if updater, ok := service.repository.(lastUsedUpdater); ok {
+		_ = updater.MarkHostUsed(ctx, hostID, now)
+		return
+	}
 	profile, err := service.Get(ctx, hostID)
 	if err != nil {
 		return
 	}
-	now := time.Now().UTC()
 	profile.LastUsedAt = &now
 	service.repository.PutHost(ctx, profile)
 }

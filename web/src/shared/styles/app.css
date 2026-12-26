@@ -19,6 +19,14 @@
   --accent-text: #12291f;
   --danger: #ed9696;
   --danger-bg: #382329;
+  --git-modified: #e2c08d;
+  --git-added: #73c991;
+  --git-untracked: #73c991;
+  --git-deleted: #f17474;
+  --git-renamed: #4ec9b0;
+  --git-conflict: #ff6b6b;
+  --git-ignored: #8c98a8;
+  --git-ignored-opacity: 0.52;
   --shadow: 0 24px 90px #0008;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
@@ -42,6 +50,14 @@
   --accent-text: #fff;
   --danger: #b23748;
   --danger-bg: #fce9ed;
+  --git-modified: #9a6700;
+  --git-added: #1a7f37;
+  --git-untracked: #1a7f37;
+  --git-deleted: #cf222e;
+  --git-renamed: #0e7c7b;
+  --git-conflict: #d1242f;
+  --git-ignored: #6d7b8b;
+  --git-ignored-opacity: 0.52;
   --shadow: 0 24px 90px #16253725;
 }
 
@@ -827,6 +843,28 @@ svg {
   border-color: color-mix(in srgb, var(--accent), transparent 45%);
   background: var(--accent-dark);
 }
+.passthrough-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid #d4a65a88;
+  background: #3a2e19aa;
+  color: #f4d38a;
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+:root[data-theme='light'] .passthrough-chip {
+  border-color: #b7791f66;
+  background: #fef3c7;
+  color: #92400e;
+}
+.passthrough-chip:hover {
+  filter: brightness(1.08);
+}
 .tool-badge-btn {
   position: relative;
 }
@@ -1126,11 +1164,66 @@ svg {
   min-height: 0;
   min-width: 0;
 }
+.session-workspace.resizing-editor {
+  user-select: none;
+  cursor: col-resize;
+}
 .terminal-stage {
   position: relative;
   flex: 1;
   min-height: 0;
   min-width: 0;
+}
+.session-workspace.editor-split .terminal-stage {
+  flex: var(--terminal-split-grow, 1) 1 0;
+  min-width: 220px;
+}
+.session-workspace.editor-split .editor-panel {
+  flex: var(--editor-split-grow, 1) 1 0;
+  min-width: 240px;
+  border-left: 1px solid var(--border);
+}
+.editor-resizer {
+  position: relative;
+  flex: 0 0 6px;
+  margin: 0 -3px;
+  z-index: 12;
+  cursor: col-resize;
+  touch-action: none;
+}
+.editor-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 2px;
+  background: transparent;
+  transition: background-color 0.15s;
+}
+.editor-resizer:hover::after,
+.editor-resizer.resizing::after {
+  background: var(--accent);
+}
+@media (max-width: 900px) {
+  .session-workspace.editor-split {
+    flex-direction: column;
+  }
+  .session-workspace.editor-split .terminal-stage {
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 180px;
+  }
+  .session-workspace.editor-split .editor-panel {
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 180px;
+    border-left: 0;
+    border-top: 1px solid var(--border);
+  }
+  .editor-resizer {
+    display: none;
+  }
 }
 .terminal-pane {
   position: absolute;
@@ -1181,6 +1274,14 @@ svg {
 .terminal-surface {
   height: 100%;
   width: 100%;
+}
+/* Isolate terminal text rendering from :root's antialiased/optimizeLegibility so
+   DOM fallback rendering stays crisp instead of thin and washed out. */
+.terminal-surface,
+.terminal-surface .xterm,
+.terminal-surface .xterm * {
+  -webkit-font-smoothing: auto;
+  text-rendering: optimizeSpeed;
 }
 .terminal-surface > .xterm {
   height: 100%;
@@ -1597,8 +1698,72 @@ svg {
   cursor: grabbing;
 }
 .file-row:hover,
-.file-row:focus-within {
+.file-row:focus-within,
+.file-tree-row.context-menu-open {
   background: var(--surface-hover);
+}
+.file-search-hit {
+  background: color-mix(in srgb, var(--accent), transparent 72%);
+  color: var(--strong);
+  border-radius: 2px;
+  padding: 0 1px;
+}
+.file-context-menu {
+  position: fixed;
+  z-index: 60;
+  min-width: 188px;
+  max-width: 260px;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 12px 32px color-mix(in srgb, #000, transparent 70%);
+}
+.file-context-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 9px;
+  border-radius: 5px;
+  font-size: 12px;
+  color: var(--text);
+  text-align: left;
+  white-space: nowrap;
+}
+.file-context-menu-item:hover,
+.file-context-menu-item:focus-visible {
+  background: var(--surface-hover);
+  color: var(--strong);
+}
+.file-context-menu-item.danger {
+  color: var(--danger);
+}
+.file-context-menu-item.danger:hover,
+.file-context-menu-item.danger:focus-visible {
+  background: var(--danger-bg);
+}
+.file-context-menu-separator {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border-soft);
+}
+.checkbox-inline {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--text);
+  cursor: pointer;
+}
+.checkbox-inline input[type='checkbox'] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
 }
 .file-open {
   display: flex;
@@ -1684,6 +1849,172 @@ svg {
 .file-row-actions .icon-button {
   width: 20px;
   height: 22px;
+}
+.git-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 2px;
+  min-width: 0;
+}
+.git-branch-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border-soft);
+  font-size: 10.5px;
+  color: var(--text);
+}
+.git-branch-icon {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+.git-branch-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: 'SFMono-Regular', Consolas, monospace;
+  font-weight: 500;
+}
+.git-sync-counts {
+  flex-shrink: 0;
+  font-family: 'SFMono-Regular', Consolas, monospace;
+  font-size: 10px;
+  color: var(--muted);
+}
+.git-changed-count {
+  flex-shrink: 0;
+  min-width: 16px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9.5px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--git-modified), transparent 82%);
+  color: var(--git-modified);
+}
+.git-filter-toggle {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 21px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 10px;
+  white-space: nowrap;
+}
+.git-filter-toggle:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.git-filter-toggle.active {
+  border-color: color-mix(in srgb, var(--accent), transparent 40%);
+  background: color-mix(in srgb, var(--accent), transparent 86%);
+  color: var(--accent);
+  font-weight: 550;
+}
+.file-tree-row.git-status-modified .file-tree-label strong {
+  color: var(--git-modified);
+}
+.file-tree-row.git-status-added .file-tree-label strong {
+  color: var(--git-added);
+}
+.file-tree-row.git-status-untracked .file-tree-label strong {
+  color: var(--git-untracked);
+}
+.file-tree-row.git-status-deleted .file-tree-label strong {
+  color: var(--git-deleted);
+}
+.file-tree-row.git-status-deleted:not(.git-dir-bubble) .file-tree-label strong {
+  text-decoration: line-through;
+}
+.file-tree-row.git-status-renamed .file-tree-label strong {
+  color: var(--git-renamed);
+}
+.file-tree-row.git-status-conflict .file-tree-label strong {
+  color: var(--git-conflict);
+  font-weight: 550;
+}
+.file-tree-row.git-status-ignored {
+  opacity: var(--git-ignored-opacity);
+}
+.file-tree-row.git-status-ignored:hover,
+.file-tree-row.git-status-ignored:focus-within {
+  opacity: 0.78;
+}
+.file-tree-row.git-dir-bubble.git-status-modified .folder-icon {
+  color: var(--git-modified);
+}
+.file-tree-row.git-dir-bubble.git-status-added .folder-icon,
+.file-tree-row.git-dir-bubble.git-status-untracked .folder-icon {
+  color: var(--git-untracked);
+}
+.file-tree-row.git-dir-bubble.git-status-deleted .folder-icon {
+  color: var(--git-deleted);
+}
+.file-tree-row.git-dir-bubble.git-status-renamed .folder-icon {
+  color: var(--git-renamed);
+}
+.file-tree-row.git-dir-bubble.git-status-conflict .folder-icon {
+  color: var(--git-conflict);
+}
+.git-badge,
+.git-dir-dot {
+  flex-shrink: 0;
+  margin-right: 4px;
+  font-family: 'SFMono-Regular', Consolas, monospace;
+  line-height: 1;
+  user-select: none;
+  transition: opacity 0.12s ease;
+}
+.git-badge {
+  min-width: 14px;
+  text-align: center;
+  font-size: 10.5px;
+  font-weight: 650;
+}
+.git-dir-dot {
+  min-width: 12px;
+  text-align: center;
+  font-size: 15px;
+  font-weight: 700;
+}
+.git-tone-modified {
+  color: var(--git-modified);
+}
+.git-tone-added {
+  color: var(--git-added);
+}
+.git-tone-untracked {
+  color: var(--git-untracked);
+}
+.git-tone-deleted {
+  color: var(--git-deleted);
+}
+.git-tone-renamed {
+  color: var(--git-renamed);
+}
+.git-tone-conflict {
+  color: var(--git-conflict);
+}
+.file-row:hover .git-badge,
+.file-row:focus-within .git-badge,
+.file-row:hover .git-dir-dot,
+.file-row:focus-within .git-dir-dot {
+  opacity: 0;
 }
 .file-footer {
   border-top: 1px solid var(--border-soft);
@@ -1807,6 +2138,27 @@ svg {
   background: var(--danger-bg);
   font-size: 12px;
   line-height: 1.7;
+}
+.editor-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 14px;
+  font-size: 12px;
+  line-height: 1.5;
+  flex-shrink: 0;
+}
+.editor-banner.warning {
+  background: color-mix(in srgb, var(--git-modified), transparent 86%);
+  border-bottom: 1px solid color-mix(in srgb, var(--git-modified), transparent 62%);
+  color: var(--strong);
+}
+.editor-banner.info {
+  background: color-mix(in srgb, var(--accent), transparent 88%);
+  border-bottom: 1px solid color-mix(in srgb, var(--accent), transparent 65%);
+  color: var(--strong);
 }
 
 .transfer-drawer {
@@ -2341,10 +2693,90 @@ svg {
   }
 }
 @media (max-width: 850px) {
+  .workbench {
+    min-width: 0;
+  }
+  .tab-bar {
+    min-height: 44px;
+    height: auto;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+  .tab-bar::-webkit-scrollbar {
+    display: none;
+  }
+  .tab-bar > .icon-button {
+    align-self: center;
+    min-width: 32px;
+    min-height: 32px;
+    width: 32px;
+    height: 32px;
+    margin: 4px 2px;
+  }
+  .topbar-tools {
+    gap: 2px;
+    padding: 0 6px 0 2px;
+    flex-shrink: 0;
+  }
+  .topbar-tools .icon-button,
+  .topbar-tools .split-switcher .icon-button {
+    min-width: 32px;
+    min-height: 32px;
+    width: 32px;
+    height: 32px;
+  }
+  .topbar-chip {
+    min-width: 32px;
+    min-height: 32px;
+    height: 32px;
+    padding: 0 8px;
+    margin: 0 2px;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .topbar-chip span {
+    display: none;
+  }
+  .passthrough-chip {
+    max-width: 132px;
+    min-height: 32px;
+    height: 32px;
+    padding: 0 8px;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+  .passthrough-chip span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .overview-tab {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+  .topbar-tools .split-switcher {
+    gap: 2px;
+    padding: 0 2px;
+    flex-shrink: 0;
+  }
+  .connecting-pill {
+    max-width: 160px;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+  .connecting-pill span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .sidebar-shell {
     position: absolute;
     left: 0;
-    top: 40px;
+    top: 44px;
     bottom: 0;
     z-index: 10;
     max-width: 85vw;
@@ -2353,11 +2785,31 @@ svg {
   .file-panel.dock-right {
     position: absolute;
     right: 0;
-    top: 40px;
+    top: 44px;
     bottom: 0;
     z-index: 8;
     width: 310px;
     box-shadow: -15px 0 40px #0002;
+  }
+  .modal {
+    width: min(490px, calc(100vw - 16px));
+    max-height: calc(100dvh - 24px);
+  }
+  .modal-wide {
+    width: min(680px, calc(100vw - 16px));
+  }
+  .modal-surface {
+    max-height: calc(100dvh - 24px);
+  }
+  .modal-header {
+    padding: 16px 16px 14px;
+    gap: 12px;
+  }
+  .modal-header h2 {
+    font-size: 16px;
+  }
+  .modal-body {
+    padding: 16px;
   }
   .welcome-features {
     gap: 15px;
@@ -2408,10 +2860,17 @@ svg {
 .pane-cell .pane-group {
   position: absolute;
 }
+/* Use even pixel sizes so 50%/50% splits never land panes on half-pixel offsets. */
 .pane-separator {
-  flex: 0 0 5px;
+  flex: 0 0 4px;
   background: var(--border-soft);
   transition: background 0.15s;
+}
+.pane-separator.horizontal {
+  width: 4px;
+}
+.pane-separator.vertical {
+  height: 4px;
 }
 .pane-separator:hover,
 .pane-separator:focus-visible,

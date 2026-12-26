@@ -93,7 +93,8 @@ func run(arguments []string) error {
 		if ready.RequestedListen != "" && ready.RequestedListen != ready.Listen {
 			fmt.Printf("原监听地址 %s 已被其他程序占用，已自动切换至 %s\n", ready.RequestedListen, ready.Listen)
 		}
-		fmt.Printf("SSH Workbench %s\nListen: %s\nOpen: %s\n", version, ready.Origin, ready.URL)
+		displayURL := formatReadyURLForOutput(ready.URL, isDaemonChild, term.IsTerminal(int(os.Stdout.Fd())))
+		fmt.Printf("SSH Workbench %s\nListen: %s\nOpen: %s\n", version, ready.Origin, displayURL)
 		if ready.AuthRequired && !ready.Remote {
 			fmt.Println("本机授权链接两分钟内有效，仅可使用一次。请勿分享。")
 		}
@@ -132,6 +133,13 @@ func run(arguments []string) error {
 		reportReady(daemonMessage{Error: err.Error()})
 	}
 	return err
+}
+
+func formatReadyURLForOutput(rawURL string, isDaemonChild, isTerminal bool) string {
+	if isDaemonChild || !isTerminal {
+		return logging.Scrub(rawURL)
+	}
+	return rawURL
 }
 
 func registerServeFlags(flags *flag.FlagSet, config *bootstrap.Config, noBrowser, foreground *bool, defaultDataDirectory string) {

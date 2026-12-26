@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { ApiError, messageOf, uploadFile } from '../../shared/api/client'
 import { checkItems, type UploadItem } from '../../shared/lib/upload-items'
@@ -15,102 +15,111 @@ export interface Transfer {
   status: TransferStatus
   error?: string
 }
-type Job = { transfer: Transfer; item: UploadItem; abort?: AbortController }
+export type TransferJob = { transfer: Transfer; item?: UploadItem; abort?: AbortController }
 
-export function useTransfers() {
-  const [transfers, setTransfers] = useState<Transfer[]>([])
-  const jobs = useRef(new Map<string, Job>())
-  const waiting = useRef<string[]>([])
-  const active = useRef(new Set<string>())
-  const disposed = useRef(false)
-  const queries = useQueryClient()
-  const publish = useCallback(() => {
-    if (!disposed.current)
-      setTransfers(Array.from(jobs.current.values(), (job) => ({ ...job.transfer })))
-  }, [])
+export interface TransferControllerDeps {
+  upload: typeof uploadFile
+  onFilesChanged: (terminalID: string) => void
+  onChange: (transfers: Transfer[]) => void
+  createID?: () => string
+  now?: () => number
+  maxConcurrent?: number
+}
 
-  const drain = useCallback(
-    function startWaiting() {
-      while (!disposed.current && active.current.size < 2 && waiting.current.length > 0) {
-        const identifier = waiting.current.shift()!
-        const job = jobs.current.get(identifier)
-        if (!job || job.transfer.status !== 'queued') continue
-        const { transfer, item } = job
-        job.abort = new AbortController()
-        transfer.status = 'uploading'
-        transfer.error = undefined
-        transfer.percent = 0
-        active.current.add(identifier)
-        publish()
-        let lastProgressPublish = 0
-        void uploadFile(
+export interface TransferController {
+  readonly jobs: ReadonlyMap<string, TransferJob>
+  readonly waiting: readonly string[]
+  readonly active: ReadonlySet<string>
+  enqueue: (terminalID: string, host: string, directory: string, items: UploadItem[]) => void
+  cancel: (identifier: string) => void
+  retry: (identifier: string) => void
+  clearFinished: () => void
+  hasPending: (terminalID?: string) => boolean
+  activate: () => void
+  dispose: () => void
+}
+
+function isFinished(status: TransferStatus) {
+  return status === 'done' || status === 'error' || status === 'cancelled'
+}
+
+export function createTransferController(deps: TransferControllerDeps): TransferController {
+  const jobs = new Map<string, TransferJob>()
+  const waiting: string[] = []
+  const active = new Set<string>()
+  let disposed = false
+  const createID = deps.createID ?? (() => crypto.randomUUID())
+  const now = deps.now ?? (() => Date.now())
+  const maxConcurrent = deps.maxConcurrent ?? 2
+
+  function publish() {
+    if (!disposed) deps.onChange(Array.from(jobs.values(), (job) => ({ ...job.transfer })))
+  }
+
+  function releaseJob(job: TransferJob) {
+    job.item = undefined
+    job.abort = undefined
+  }
+
+  function drain() {
+    while (!disposed && active.size < maxConcurrent && waiting.length > 0) {
+      const identifier = waiting.shift()!
+      const job = jobs.get(identifier)
+      if (!job || job.transfer.status !== 'queued' || !job.item) continue
+      const { transfer } = job
+      const { file, relativePath } = job.item
+      const abort = new AbortController()
+      job.abort = abort
+      transfer.status = 'uploading'
+      transfer.error = undefined
+      transfer.percent = 0
+      active.add(identifier)
+      publish()
+      let lastProgressPublish = 0
+      void deps
+        .upload(
           transfer.terminalID,
           transfer.directory,
-          item.file,
-          job.abort.signal,
+          file,
+          abort.signal,
           (percent) => {
-            if (percent === transfer.percent) return
-            const now = Date.now()
-            if (percent < 100 && now - lastProgressPublish < 120) return
-            lastProgressPublish = now
+            if (disposed || transfer.status !== 'uploading' || percent === transfer.percent) return
+            const currentTime = now()
+            if (percent < 100 && currentTime - lastProgressPublish < 120) return
+            lastProgressPublish = currentTime
             transfer.percent = percent
             publish()
           },
-          item.relativePath,
+          relativePath,
         )
-          .then(() => {
-            transfer.status = 'done'
-            transfer.percent = 100
-            if (!disposed.current)
-              void queries.invalidateQueries({ queryKey: ['files', transfer.terminalID] })
-          })
-          .catch((problem: unknown) => {
-            transfer.status =
-              problem instanceof ApiError && problem.code === 'upload_cancelled'
-                ? 'cancelled'
-                : 'error'
-            transfer.error = messageOf(problem)
-          })
-          .finally(() => {
-            active.current.delete(identifier)
-            publish()
-            startWaiting()
-          })
-      }
-    },
-    [publish, queries],
-  )
-
-  useEffect(() => {
-    disposed.current = false
-    const currentJobs = jobs.current
-    // Browser uploads read from this page; closing it interrupts them, so
-    // ask before leaving while any upload is queued or running.
-    const preventLoss = (event: BeforeUnloadEvent) => {
-      if (
-        Array.from(currentJobs.values()).some((job) =>
-          ['queued', 'uploading'].includes(job.transfer.status),
-        )
-      ) {
-        event.preventDefault()
-        event.returnValue = ''
-      }
+        .then(() => {
+          transfer.status = 'done'
+          transfer.percent = 100
+          releaseJob(job)
+          if (!disposed) deps.onFilesChanged(transfer.terminalID)
+        })
+        .catch((problem: unknown) => {
+          const cancelled = problem instanceof ApiError && problem.code === 'upload_cancelled'
+          transfer.status = cancelled ? 'cancelled' : 'error'
+          transfer.error = messageOf(problem)
+          job.abort = undefined
+          if (cancelled) job.item = undefined
+        })
+        .finally(() => {
+          active.delete(identifier)
+          publish()
+          drain()
+        })
     }
-    window.addEventListener('beforeunload', preventLoss)
-    return () => {
-      disposed.current = true
-      window.removeEventListener('beforeunload', preventLoss)
-      for (const job of currentJobs.values()) job.abort?.abort()
-    }
-  }, [])
+  }
 
   function enqueue(terminalID: string, host: string, directory: string, items: UploadItem[]) {
     const problem = checkItems(items)
     if (problem) throw new Error(problem)
-    if (items.length + jobs.current.size > 10000)
+    if (items.length + jobs.size > 10000)
       throw new Error('任务列表最多保留 10,000 项，请先清理已完成任务。')
     for (const item of items) {
-      const identifier = crypto.randomUUID()
+      const identifier = createID()
       const transfer: Transfer = {
         id: identifier,
         terminalID,
@@ -121,45 +130,122 @@ export function useTransfers() {
         percent: 0,
         status: 'queued',
       }
-      jobs.current.set(identifier, { transfer, item })
-      waiting.current.push(identifier)
+      jobs.set(identifier, { transfer, item })
+      waiting.push(identifier)
     }
     publish()
     drain()
   }
 
   function cancel(identifier: string) {
-    const job = jobs.current.get(identifier)
+    const job = jobs.get(identifier)
     if (!job) return
     if (job.transfer.status === 'queued') {
       job.transfer.status = 'cancelled'
+      releaseJob(job)
+      const index = waiting.indexOf(identifier)
+      if (index !== -1) waiting.splice(index, 1)
       publish()
-    } else job.abort?.abort()
+    } else if (job.transfer.status === 'uploading') {
+      job.abort?.abort()
+    }
   }
 
   function retry(identifier: string) {
-    const job = jobs.current.get(identifier)
-    if (!job || !['error', 'cancelled'].includes(job.transfer.status)) return
+    const job = jobs.get(identifier)
+    if (!job || !job.item || job.transfer.status !== 'error') return
     job.transfer.status = 'queued'
-    waiting.current.push(identifier)
+    job.transfer.error = undefined
+    waiting.push(identifier)
     publish()
     drain()
   }
 
   function clearFinished() {
-    for (const [identifier, job] of jobs.current) {
-      if (['done', 'error', 'cancelled'].includes(job.transfer.status))
-        jobs.current.delete(identifier)
+    for (const [identifier, job] of jobs) {
+      if (isFinished(job.transfer.status)) {
+        releaseJob(job)
+        jobs.delete(identifier)
+      }
     }
     publish()
   }
 
+  function hasPending(terminalID?: string) {
+    for (const job of jobs.values()) {
+      if (
+        (!terminalID || job.transfer.terminalID === terminalID) &&
+        (job.transfer.status === 'queued' || job.transfer.status === 'uploading')
+      )
+        return true
+    }
+    return false
+  }
+
+  function activate() {
+    disposed = false
+  }
+
+  function dispose() {
+    disposed = true
+    waiting.length = 0
+    for (const job of jobs.values()) {
+      const abort = job.abort
+      releaseJob(job)
+      abort?.abort()
+    }
+  }
+
   return {
-    transfers,
+    jobs,
+    waiting,
+    active,
     enqueue,
     cancel,
     retry,
     clearFinished,
+    hasPending,
+    activate,
+    dispose,
+  }
+}
+
+export function useTransfers() {
+  const [transfers, setTransfers] = useState<Transfer[]>([])
+  const queries = useQueryClient()
+  const [controller] = useState(() =>
+    createTransferController({
+      upload: uploadFile,
+      onFilesChanged: (terminalID) => {
+        void queries.invalidateQueries({ queryKey: ['files', terminalID] })
+      },
+      onChange: setTransfers,
+    }),
+  )
+
+  useEffect(() => {
+    controller.activate()
+    // Browser uploads read from this page; closing it interrupts them, so
+    // ask before leaving while any upload is queued or running.
+    const preventLoss = (event: BeforeUnloadEvent) => {
+      if (controller.hasPending()) {
+        event.preventDefault()
+        event.returnValue = ''
+      }
+    }
+    window.addEventListener('beforeunload', preventLoss)
+    return () => {
+      window.removeEventListener('beforeunload', preventLoss)
+      controller.dispose()
+    }
+  }, [controller])
+
+  return {
+    transfers,
+    enqueue: controller.enqueue,
+    cancel: controller.cancel,
+    retry: controller.retry,
+    clearFinished: controller.clearFinished,
     pending: (terminalID?: string) =>
       transfers.some(
         (transfer) =>

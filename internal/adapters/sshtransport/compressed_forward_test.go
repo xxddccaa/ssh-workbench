@@ -1,11 +1,16 @@
 package sshtransport
 
 import (
+	"context"
+	"net"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"sshworkbench/internal/connections"
+	"sshworkbench/internal/fault"
 	"sshworkbench/internal/hosts"
 )
 
@@ -70,6 +75,18 @@ func TestBuildCompressedSSHArgs(test *testing.T) {
 			{Local: true, Host: hosts.Profile{ID: "local:shell"}},
 			{Host: hosts.Profile{ID: "h1", Hostname: "1.2.3.4", Port: 22, AuthMode: hosts.AuthPassword}},
 			{Host: hosts.Profile{ID: "h2", Hostname: "1.2.3.4", Port: 22, AuthMode: hosts.AuthKeyboardInteractive}},
+			{
+				Host:        hosts.Profile{ID: "sshcfg:pw-alias", Hostname: "1.2.3.4", Port: 22, AuthMode: hosts.AuthAuto},
+				Credentials: connections.Credentials{Password: "secret"},
+			},
+			{
+				Host:        hosts.Profile{ID: "saved-pw-auto", Hostname: "1.2.3.4", Port: 22, Username: "root", AuthMode: hosts.AuthAuto},
+				Credentials: connections.Credentials{Password: "secret"},
+			},
+			{
+				Host:        hosts.Profile{ID: "saved-pw-key", Hostname: "1.2.3.4", Port: 22, Username: "root", AuthMode: hosts.AuthKey},
+				Credentials: connections.Credentials{Password: "secret"},
+			},
 			{
 				Host: hosts.Profile{ID: "h3", Hostname: "1.2.3.4", Port: 22, AuthMode: hosts.AuthKey},
 				Jump: &connections.Hop{Host: hosts.Profile{ID: "jump", Hostname: "5.6.7.8", Port: 22}},
@@ -136,4 +153,72 @@ func TestBuildCompressedSSHArgs(test *testing.T) {
 			test.Fatalf("portDiscoveryScript must be a single-line sh -c script for fish/csh/tcsh compatibility")
 		}
 	})
+}
+
+func TestCompressedForwarderRejectsIPv6Target(test *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		test.Fatal(err)
+	}
+	defer listener.Close()
+
+	var accepted atomic.Int64
+	acceptedCh := make(chan struct{}, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			select {
+			case acceptedCh <- struct{}{}:
+			default:
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	fwd := &compressedForwarder{
+		relayAddr: listener.Addr().String(),
+		dialer:    net.Dialer{Timeout: time.Second},
+		closed:    make(chan struct{}),
+		exited:    make(chan struct{}),
+	}
+
+	for _, addr := range []string{"[::1]:5173", "[::]:8080", "[fe80::1%en0]:3000"} {
+		conn, err := fwd.DialContext(context.Background(), "tcp", addr)
+		if conn != nil {
+			_ = conn.Close()
+			test.Fatalf("expected IPv6 target %q to be rejected", addr)
+		}
+		problem := fault.As(err)
+		if problem == nil || problem.Code != "tunnel_target_refused" {
+			test.Fatalf("expected tunnel_target_refused for %q, got %v", addr, err)
+		}
+	}
+	if got := accepted.Load(); got != 0 {
+		test.Fatalf("expected zero relay connections for IPv6 targets, got %d", got)
+	}
+
+	conn, err := fwd.DialContext(context.Background(), "tcp", "127.0.0.1:5173")
+	if err != nil {
+		test.Fatalf("expected IPv4 target to dial relay, got %v", err)
+	}
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-acceptedCh:
+	case <-timer.C:
+		_ = conn.Close()
+		test.Fatal("timed out waiting for relay listener to accept IPv4 connection")
+	}
+	_ = conn.Close()
+	_ = listener.Close()
+	<-done
+	if got := accepted.Load(); got != 1 {
+		test.Fatalf("expected exactly one relay connection for IPv4 target, got %d", got)
+	}
 }

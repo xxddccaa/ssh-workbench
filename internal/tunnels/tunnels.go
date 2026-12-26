@@ -31,6 +31,14 @@ const (
 	sessionForwardDialTimeout = 2 * time.Minute
 )
 
+var defaultReconnectBackoff = []time.Duration{
+	2 * time.Second,
+	4 * time.Second,
+	8 * time.Second,
+	15 * time.Second,
+	30 * time.Second,
+}
+
 type Spec struct {
 	ID         string    `json:"id"`
 	Name       string    `json:"name"`
@@ -94,13 +102,26 @@ type runtime struct {
 }
 
 type Service struct {
-	mu         sync.Mutex
-	ctx        context.Context
-	repository Repository
-	connector  Connector
-	runtimes   map[string]*runtime
-	failures   map[string]*fault.Error
-	closed     bool
+	mu               sync.Mutex
+	ctx              context.Context
+	repository       Repository
+	connector        Connector
+	runtimes         map[string]*runtime
+	failures         map[string]*fault.Error
+	closed           bool
+	reconnectBackoff []time.Duration
+}
+
+func (service *Service) backoffSchedule() []time.Duration {
+	if len(service.reconnectBackoff) > 0 {
+		return service.reconnectBackoff
+	}
+	return defaultReconnectBackoff
+}
+
+func isNonRecoverableReconnectError(err error) bool {
+	problem := fault.As(err)
+	return problem.Status >= 400 && problem.Status < 500
 }
 
 func New(ctx context.Context, repository Repository, connector Connector) *Service {
@@ -274,16 +295,107 @@ func (service *Service) Start(ctx context.Context, owner string, spec Spec, list
 	service.runtimes[spec.ID] = active
 	delete(service.failures, spec.ID)
 	service.mu.Unlock()
+	reconnectTarget := target
+	reconnectTarget.Interaction = nil
+	reconnectTarget.Shared = nil
 	address := net.JoinHostPort(spec.TargetHost, strconv.Itoa(spec.TargetPort))
 	go service.accept(runtimeContext, spec.ID, active, address)
-	go func() {
-		select {
-		case <-forwarder.Done():
-			service.stop(spec.ID, active, fault.New(502, "tunnel_transport_closed", "SSH 连接已断开，隧道已停止。"))
-		case <-runtimeContext.Done():
-		}
-	}()
+	go service.monitor(runtimeContext, spec.ID, active, reconnectTarget)
 	return service.status(spec.ID), nil
+}
+
+func (service *Service) monitor(ctx context.Context, identifier string, active *runtime, target connections.Target) {
+	active.mu.Lock()
+	current := active.forwarder
+	active.mu.Unlock()
+	for {
+		if current == nil {
+			return
+		}
+		select {
+		case <-current.Done():
+		case <-ctx.Done():
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if target.RequiresUser() {
+			service.stop(identifier, active, fault.New(502, "tunnel_transport_closed", "SSH 连接已断开，隧道已停止。"))
+			return
+		}
+		active.mu.Lock()
+		if active.stopped || ctx.Err() != nil {
+			active.mu.Unlock()
+			return
+		}
+		if active.forwarder == current {
+			active.forwarder = nil
+		}
+		active.failure = fault.New(502, "tunnel_transport_closed", "SSH 连接已断开，正在尝试重新连接。")
+		active.mu.Unlock()
+		_ = current.Close()
+
+		next, err := service.reconnect(ctx, active, target)
+		if err != nil {
+			if ctx.Err() == nil {
+				service.stop(identifier, active, fault.As(err))
+			}
+			return
+		}
+		if next == nil {
+			return
+		}
+		active.mu.Lock()
+		if active.stopped || ctx.Err() != nil {
+			active.mu.Unlock()
+			_ = next.Close()
+			return
+		}
+		active.forwarder = next
+		active.failure = nil
+		active.mu.Unlock()
+		current = next
+	}
+}
+
+func (service *Service) reconnect(ctx context.Context, active *runtime, target connections.Target) (Forwarder, error) {
+	var lastErr error
+	for _, delay := range service.backoffSchedule() {
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, nil
+		}
+		dialCtx, cancel := context.WithTimeout(ctx, tunnelDialTimeout)
+		next, err := service.connector.OpenForwarder(dialCtx, target)
+		cancel()
+		if err == nil {
+			if ctx.Err() != nil {
+				_ = next.Close()
+				return nil, nil
+			}
+			return next, nil
+		}
+		if ctx.Err() != nil {
+			return nil, nil
+		}
+		if isNonRecoverableReconnectError(err) {
+			return nil, err
+		}
+		lastErr = err
+		active.mu.Lock()
+		if !active.stopped && ctx.Err() == nil {
+			active.failure = fault.As(err)
+		}
+		active.mu.Unlock()
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fault.New(502, "tunnel_transport_closed", "SSH 连接已断开，重连失败，隧道已停止。")
 }
 
 func (service *Service) accept(ctx context.Context, identifier string, active *runtime, address string) {
@@ -310,17 +422,27 @@ func (service *Service) accept(ctx context.Context, identifier string, active *r
 
 func (service *Service) forward(ctx context.Context, active *runtime, local net.Conn, address string) {
 	defer local.Close()
+	active.mu.Lock()
+	current := active.forwarder
+	active.mu.Unlock()
+	if current == nil {
+		return
+	}
 	dialContext, cancel := context.WithTimeout(ctx, tunnelDialTimeout)
-	remote, err := active.forwarder.DialContext(dialContext, "tcp", address)
+	remote, err := current.DialContext(dialContext, "tcp", address)
 	cancel()
 	if err != nil {
 		active.mu.Lock()
-		active.failure = fault.New(502, "tunnel_target_refused", "SSH 主机无法连接隧道目标 "+address+"。")
+		if !active.stopped && active.forwarder == current {
+			active.failure = fault.New(502, "tunnel_target_refused", "SSH 主机无法连接隧道目标 "+address+"。")
+		}
 		active.mu.Unlock()
 		return
 	}
 	active.mu.Lock()
-	active.failure = nil
+	if !active.stopped && active.forwarder == current {
+		active.failure = nil
+	}
 	active.mu.Unlock()
 	defer remote.Close()
 	stop := context.AfterFunc(ctx, func() {
@@ -355,9 +477,16 @@ func (service *Service) stop(identifier string, active *runtime, failure *fault.
 			}
 		}
 		service.mu.Unlock()
+		active.mu.Lock()
+		active.stopped = true
+		current := active.forwarder
+		active.forwarder = nil
+		active.mu.Unlock()
 		active.cancel()
 		active.listener.Close()
-		active.forwarder.Close()
+		if current != nil {
+			current.Close()
+		}
 		close(active.done)
 	})
 }

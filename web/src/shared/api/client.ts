@@ -5,10 +5,12 @@ import type {
   CredentialRecord,
   Credentials,
   FileListing,
+  GitStatusResponse,
   HostInput,
   HostProfile,
   ImportPreview,
   ImportResult,
+  KnownKey,
   LocalDocument,
   Mutation,
   PathPeek,
@@ -136,6 +138,9 @@ export const api = {
     )
   },
   deleteHost: (hostID: string) => request<void>(`/hosts/${encoded(hostID)}`, { method: 'DELETE' }),
+  knownKeys: () => request<KnownKey[]>('/known-keys'),
+  deleteKnownKey: (address: string) =>
+    request<void>(`/known-keys?address=${encoded(address)}`, { method: 'DELETE' }),
   startAttempt: (input: AttemptRequest, signal?: AbortSignal) =>
     request<Attempt>('/attempts', { ...json('POST', input), signal }),
   waitAttempt: (attemptID: string, after: number, signal?: AbortSignal) =>
@@ -154,6 +159,11 @@ export const api = {
     request<FileListing>(`/terminals/${encoded(terminalID)}/files?path=${encoded(directory)}`, {
       signal,
     }),
+  gitStatus: (terminalID: string, directory: string, signal?: AbortSignal) =>
+    request<GitStatusResponse>(
+      `/terminals/${encoded(terminalID)}/files/git-status?path=${encoded(directory)}`,
+      { signal },
+    ),
   peekPath: (
     terminalID: string,
     path: string,
@@ -228,7 +238,11 @@ export const api = {
   deleteSnippet: (snippetID: string) =>
     request<void>(`/snippets/${encoded(snippetID)}`, { method: 'DELETE' }),
   workspace: () => request<Workspace>('/workspace'),
-  saveWorkspace: (workspace: Workspace) => request<Workspace>('/workspace', json('PUT', workspace)),
+  saveWorkspace: (workspace: Workspace, options?: { keepalive?: boolean }) =>
+    request<Workspace>('/workspace', {
+      ...json('PUT', workspace),
+      ...(options?.keepalive !== undefined ? { keepalive: options.keepalive } : {}),
+    }),
   sshConfigHosts: () => request<SSHConfigHosts>('/ssh-config/hosts'),
   previewImport: (source: 'local' | 'text', content?: string) =>
     request<ImportPreview>('/imports/ssh-config/preview', json('POST', { source, content })),

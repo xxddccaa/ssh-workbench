@@ -231,6 +231,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/known-keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["listKnownKeys"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteKnownKey"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/local-documents/{documentID}": {
         parameters: {
             query?: never;
@@ -399,6 +415,24 @@ export interface paths {
         get: operations["listFiles"];
         put?: never;
         post: operations["mutateFile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/terminals/{terminalID}/files/git-status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                terminalID: string;
+            };
+            cookie?: never;
+        };
+        get: operations["gitStatus"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -763,6 +797,22 @@ export interface components {
             localPort?: number;
             remotePort: number;
         };
+        GitFileStatus: "modified" | "added" | "untracked" | "deleted" | "renamed" | "conflict" | "ignored";
+        GitStatusResponse: {
+            ahead: number;
+            behind: number;
+            branch: string;
+            changedCount: number;
+            detached: boolean;
+            directories: {
+                [key: string]: components["schemas"]["GitFileStatus"];
+            };
+            entries: {
+                [key: string]: components["schemas"]["GitFileStatus"];
+            };
+            isRepo: boolean;
+            repoRoot: string;
+        };
         HostInput: {
             authMode: "auto" | "password" | "key" | "agent" | "keyboard-interactive";
             color: "teal" | "blue" | "amber" | "rose";
@@ -846,6 +896,12 @@ export interface components {
             content?: string;
             source: "local" | "text";
         };
+        KnownKey: {
+            address: string;
+            algorithm: string;
+            fingerprint: string;
+            trustedAt: string;
+        };
         LaunchResult: {
             terminal?: components["schemas"]["TerminalInfo"];
             tunnel?: components["schemas"]["Tunnel"];
@@ -875,7 +931,7 @@ export interface components {
             expected?: number;
             mode?: string;
             name?: string;
-            operation: "mkdir" | "rename" | "delete" | "chmod";
+            operation: "mkdir" | "touch" | "rename" | "delete" | "chmod";
             path: string;
             recursive?: boolean;
         };
@@ -1513,6 +1569,48 @@ export interface operations {
             default: components["responses"]["Failure"];
         };
     };
+    listKnownKeys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KnownKey"][];
+                };
+            };
+            default: components["responses"]["Failure"];
+        };
+    };
+    deleteKnownKey: {
+        parameters: {
+            query: {
+                address: string;
+            };
+            header: {
+                "X-CSRF-Token": components["parameters"]["CSRF"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            default: components["responses"]["Failure"];
+        };
+    };
     readLocalDocument: {
         parameters: {
             query?: never;
@@ -1867,6 +1965,30 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            default: components["responses"]["Failure"];
+        };
+    };
+    gitStatus: {
+        parameters: {
+            query?: {
+                path?: string;
+            };
+            header?: never;
+            path: {
+                terminalID: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitStatusResponse"];
+                };
             };
             default: components["responses"]["Failure"];
         };

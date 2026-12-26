@@ -354,6 +354,47 @@
         ]
       }
     },
+    "/api/v1/terminals/{terminalID}/files/git-status": {
+      "parameters": [
+        {
+          "name": "terminalID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "gitStatus",
+        "description": "Read-only Git repository status probe for the requested directory. Returns isRepo=false when the path is not inside a Git repository or git is unavailable.",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitStatusResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
     "/api/v1/terminals/{terminalID}/document": {
       "parameters": [
         {
@@ -1630,6 +1671,54 @@
           }
         ]
       }
+    },
+    "/api/v1/known-keys": {
+      "get": {
+        "operationId": "listKnownKeys",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/KnownKey"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteKnownKey",
+        "responses": {
+          "204": {
+            "description": "Success; no response body"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "parameters": [
+          {
+            "name": "address",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "$ref": "#/components/parameters/CSRF"
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -2032,6 +2121,71 @@
           "entries"
         ]
       },
+      "GitFileStatus": {
+        "type": "string",
+        "enum": [
+          "modified",
+          "added",
+          "untracked",
+          "deleted",
+          "renamed",
+          "conflict",
+          "ignored"
+        ]
+      },
+      "GitStatusResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "isRepo": {
+            "type": "boolean"
+          },
+          "repoRoot": {
+            "type": "string"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "detached": {
+            "type": "boolean"
+          },
+          "ahead": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "behind": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "changedCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "entries": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/GitFileStatus"
+            }
+          },
+          "directories": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/GitFileStatus"
+            }
+          }
+        },
+        "required": [
+          "isRepo",
+          "repoRoot",
+          "branch",
+          "detached",
+          "ahead",
+          "behind",
+          "changedCount",
+          "entries",
+          "directories"
+        ]
+      },
       "Document": {
         "type": "object",
         "additionalProperties": false,
@@ -2073,6 +2227,7 @@
             "type": "string",
             "enum": [
               "mkdir",
+              "touch",
               "rename",
               "delete",
               "chmod"
@@ -3494,6 +3649,31 @@
           "version",
           "lineEnding",
           "bom"
+        ]
+      },
+      "KnownKey": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "algorithm": {
+            "type": "string"
+          },
+          "fingerprint": {
+            "type": "string"
+          },
+          "trustedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "address",
+          "algorithm",
+          "fingerprint",
+          "trustedAt"
         ]
       }
     },

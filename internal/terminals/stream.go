@@ -13,6 +13,8 @@ const FrameLimit = 32 * 1024
 const BufferLimit = 8 * 1024 * 1024
 const WindowLimit = 256 * 1024
 const initialRingCapacity = 4 * 1024
+const shrinkThreshold = 256 * 1024
+const shrinkTarget = 64 * 1024
 
 type Chunk struct {
 	Offset uint64
@@ -85,6 +87,20 @@ func (stream *Stream) ensureCapacityLocked(need int) {
 	stream.head = 0
 }
 
+func (stream *Stream) maybeShrinkLocked() {
+	if stream.used != 0 {
+		return
+	}
+	stream.head = 0
+	if stream.closed {
+		stream.buf = nil
+		return
+	}
+	if len(stream.buf) > shrinkThreshold {
+		stream.buf = make([]byte, min(shrinkTarget, stream.limit))
+	}
+}
+
 func (stream *Stream) dropOldestLocked(count int) {
 	if count <= 0 {
 		return
@@ -135,6 +151,9 @@ func (stream *Stream) writeBytesLocked(piece []byte) {
 func (stream *Stream) SetAttached(attached bool) {
 	stream.mu.Lock()
 	stream.attached = attached
+	if !attached {
+		stream.maybeShrinkLocked()
+	}
 	stream.signalLocked()
 	stream.mu.Unlock()
 }
@@ -154,6 +173,7 @@ func (stream *Stream) AttachAt(offset uint64) error {
 	if drop > 0 {
 		stream.dropOldestLocked(drop)
 	}
+	stream.maybeShrinkLocked()
 	if !stream.closed {
 		stream.attached = true
 	}
@@ -202,6 +222,7 @@ func (stream *Stream) ResetToAndAttachTail(capture func(offset, availableTail ui
 	if stream.used == 0 {
 		stream.base = stream.next
 		stream.head = 0
+		stream.maybeShrinkLocked()
 	}
 	if !stream.closed {
 		stream.attached = true
@@ -326,6 +347,7 @@ func (stream *Stream) Ack(offset uint64) error {
 	drop := int(offset - stream.base)
 	if drop > 0 {
 		stream.dropOldestLocked(drop)
+		stream.maybeShrinkLocked()
 		stream.signalLocked()
 	}
 	return nil
@@ -342,6 +364,7 @@ func (stream *Stream) Close() {
 	defer stream.mu.Unlock()
 	if !stream.closed {
 		stream.closed = true
+		stream.maybeShrinkLocked()
 		stream.signalLocked()
 	}
 }

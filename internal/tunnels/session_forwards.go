@@ -2,12 +2,15 @@ package tunnels
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"sshworkbench/internal/connections"
@@ -75,7 +78,23 @@ type sessionForwardRuntime struct {
 	total      atomic.Int64
 	sent       atomic.Int64
 	received   atomic.Int64
+	preferIPv6 atomic.Bool
 	stopOnce   sync.Once
+}
+
+func (r *sessionForwardRuntime) remoteCandidates() [2]string {
+	port := strconv.Itoa(r.remotePort)
+	ipv4 := net.JoinHostPort("127.0.0.1", port)
+	ipv6 := net.JoinHostPort("::1", port)
+	if r.preferIPv6.Load() {
+		return [2]string{ipv6, ipv4}
+	}
+	return [2]string{ipv4, ipv6}
+}
+
+type sessionKey struct {
+	owner      string
+	terminalID string
 }
 
 func (r *sessionForwardRuntime) snapshot() SessionForward {
@@ -96,21 +115,67 @@ func (r *sessionForwardRuntime) snapshot() SessionForward {
 // SessionForwards owns VS Code-style one-click local forwards attached to live
 // SSH terminals.
 type SessionForwards struct {
-	mu       sync.Mutex
-	ctx      context.Context
-	targets  TargetLookup
-	adapter  SessionPortAdapter
-	runtimes map[string]*sessionForwardRuntime
-	closed   bool
+	mu         sync.Mutex
+	ctx        context.Context
+	targets    TargetLookup
+	adapter    SessionPortAdapter
+	runtimes   map[string]*sessionForwardRuntime
+	discovered map[sessionKey]map[int][]string
+	closed     bool
 }
 
 func NewSessionForwards(ctx context.Context, targets TargetLookup, adapter SessionPortAdapter) *SessionForwards {
 	return &SessionForwards{
-		ctx:      ctx,
-		targets:  targets,
-		adapter:  adapter,
-		runtimes: make(map[string]*sessionForwardRuntime),
+		ctx:        ctx,
+		targets:    targets,
+		adapter:    adapter,
+		runtimes:   make(map[string]*sessionForwardRuntime),
+		discovered: make(map[sessionKey]map[int][]string),
 	}
+}
+
+func classifyPortBinds(binds []string) (allowSessionForwarder bool, preferIPv6 bool) {
+	hasExplicitIPv4 := false
+	hasIPv6 := false
+	for _, bind := range binds {
+		if isExplicitIPv4BindAddr(bind) {
+			hasExplicitIPv4 = true
+		} else if isIPv6BindAddr(bind) {
+			hasIPv6 = true
+		}
+	}
+	return hasExplicitIPv4, hasIPv6 && !hasExplicitIPv4
+}
+
+func (sf *SessionForwards) cacheDiscoveredPorts(owner, terminalID string, ports []ListeningPort) {
+	key := sessionKey{owner: owner, terminalID: terminalID}
+	binds := make(map[int][]string, len(ports))
+	for _, p := range ports {
+		existing := binds[p.Port]
+		for _, addr := range p.observedBindAddrs() {
+			existing = appendUniqueBindAddr(existing, addr)
+		}
+		if len(existing) > 0 {
+			sort.Strings(existing)
+			binds[p.Port] = existing
+		}
+	}
+	sf.mu.Lock()
+	if !sf.closed {
+		if sf.discovered == nil {
+			sf.discovered = make(map[sessionKey]map[int][]string)
+		}
+		sf.discovered[key] = binds
+	}
+	sf.mu.Unlock()
+}
+
+func (sf *SessionForwards) discoveredBindsLocked(owner, terminalID string, port int) []string {
+	binds := sf.discovered[sessionKey{owner: owner, terminalID: terminalID}]
+	if binds == nil {
+		return nil
+	}
+	return binds[port]
 }
 
 func (sf *SessionForwards) Discover(ctx context.Context, owner, terminalID string) (SessionPorts, error) {
@@ -148,6 +213,7 @@ func (sf *SessionForwards) Discover(ctx context.Context, owner, terminalID strin
 			Forwards:  forwards,
 		}, nil
 	}
+	sf.cacheDiscoveredPorts(owner, terminalID, ports)
 	for i := range ports {
 		if f, ok := byRemote[ports[i].Port]; ok {
 			ports[i].ForwardID = f.ID
@@ -218,11 +284,14 @@ func (sf *SessionForwards) Start(ctx context.Context, owner, terminalID string, 
 			return view, nil
 		}
 	}
+	allowSessionForwarder, _ := classifyPortBinds(sf.discoveredBindsLocked(owner, terminalID, remotePort))
 	sf.mu.Unlock()
 
 	var forwarder Forwarder
-	if portAware, ok := sf.adapter.(SessionForwardAdapter); ok {
+	usedSessionForwarder := false
+	if portAware, ok := sf.adapter.(SessionForwardAdapter); ok && allowSessionForwarder {
 		forwarder, err = portAware.OpenSessionForwarder(ctx, target, remotePort)
+		usedSessionForwarder = true
 	} else {
 		forwarder, err = sf.adapter.OpenSharedForwarder(target)
 	}
@@ -272,11 +341,14 @@ func (sf *SessionForwards) Start(ctx context.Context, owner, terminalID string, 
 			return view, nil
 		}
 	}
+	if !usedSessionForwarder {
+		_, preferIPv6 := classifyPortBinds(sf.discoveredBindsLocked(owner, terminalID, remotePort))
+		runtime.preferIPv6.Store(preferIPv6)
+	}
 	sf.runtimes[runtime.id] = runtime
 	sf.mu.Unlock()
 
-	remoteAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(remotePort))
-	go sf.accept(runtimeCtx, runtime, remoteAddr)
+	go sf.accept(runtimeCtx, runtime)
 	go func() {
 		select {
 		case <-forwarder.Done():
@@ -331,7 +403,7 @@ func listenLocalWithFallback(remotePort, requestedLocalPort int) (net.Listener, 
 	return listener, listener.Addr().(*net.TCPAddr).Port, nil
 }
 
-func (sf *SessionForwards) accept(ctx context.Context, r *sessionForwardRuntime, remoteAddr string) {
+func (sf *SessionForwards) accept(ctx context.Context, r *sessionForwardRuntime) {
 	for {
 		conn, err := r.listener.Accept()
 		if err != nil {
@@ -349,9 +421,7 @@ func (sf *SessionForwards) accept(ctx context.Context, r *sessionForwardRuntime,
 		go func() {
 			defer r.active.Add(-1)
 			defer conn.Close()
-			dialCtx, cancel := context.WithTimeout(ctx, sessionForwardDialTimeout)
-			remote, err := r.forwarder.DialContext(dialCtx, "tcp", remoteAddr)
-			cancel()
+			remote, err := dialSessionRemote(ctx, r)
 			if err != nil {
 				return
 			}
@@ -380,6 +450,47 @@ func (sf *SessionForwards) accept(ctx context.Context, r *sessionForwardRuntime,
 	}
 }
 
+func dialSessionRemote(ctx context.Context, r *sessionForwardRuntime) (net.Conn, error) {
+	candidates := r.remoteCandidates()
+	dialCtx, cancel := context.WithTimeout(ctx, sessionForwardDialTimeout)
+	defer cancel()
+	remote, err := r.forwarder.DialContext(dialCtx, "tcp", candidates[0])
+	if err == nil {
+		return remote, nil
+	}
+	if !shouldFallbackLoopbackDial(ctx, dialCtx, r.forwarder, err) {
+		return nil, err
+	}
+	remote, err = r.forwarder.DialContext(dialCtx, "tcp", candidates[1])
+	if err != nil {
+		return nil, err
+	}
+	r.preferIPv6.Store(strings.HasPrefix(candidates[1], "["))
+	return remote, nil
+}
+
+func shouldFallbackLoopbackDial(ctx, dialCtx context.Context, forwarder Forwarder, err error) bool {
+	if err == nil || ctx.Err() != nil || dialCtx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	select {
+	case <-forwarder.Done():
+		return false
+	default:
+	}
+	var problem *fault.Error
+	if errors.As(err, &problem) {
+		return problem.Code == "tunnel_target_refused"
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "connection refused")
+}
+
 func (sf *SessionForwards) stopRuntime(r *sessionForwardRuntime) {
 	r.stopOnce.Do(func() {
 		sf.mu.Lock()
@@ -405,12 +516,37 @@ func (sf *SessionForwards) Stop(owner, terminalID, forwardID string) error {
 	return nil
 }
 
+// EvictTerminal removes cached port-discovery bindings for a closed terminal.
+// When owner is empty, every entry matching terminalID across owners is removed
+// (terminal IDs are globally unique), matching terminals.Service.OnSessionClose.
+func (sf *SessionForwards) EvictTerminal(owner, terminalID string) {
+	if terminalID == "" {
+		return
+	}
+	sf.mu.Lock()
+	defer sf.mu.Unlock()
+	if owner != "" {
+		delete(sf.discovered, sessionKey{owner: owner, terminalID: terminalID})
+		return
+	}
+	for key := range sf.discovered {
+		if key.terminalID == terminalID {
+			delete(sf.discovered, key)
+		}
+	}
+}
+
 func (sf *SessionForwards) CloseOwner(owner string) {
 	sf.mu.Lock()
 	var owned []*sessionForwardRuntime
 	for _, r := range sf.runtimes {
 		if r.owner == owner {
 			owned = append(owned, r)
+		}
+	}
+	for key := range sf.discovered {
+		if key.owner == owner {
+			delete(sf.discovered, key)
 		}
 	}
 	sf.mu.Unlock()
@@ -426,6 +562,7 @@ func (sf *SessionForwards) Close() {
 	for _, r := range sf.runtimes {
 		all = append(all, r)
 	}
+	clear(sf.discovered)
 	sf.mu.Unlock()
 	for _, r := range all {
 		sf.stopRuntime(r)

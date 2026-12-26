@@ -100,6 +100,7 @@ export function QuickPeekModal({
   onOpenInEditor,
   onInsertPath,
   onOpenInVSCode,
+  onDownload,
   isPathPinned,
   onTogglePinProject,
   onClose,
@@ -110,6 +111,7 @@ export function QuickPeekModal({
   onOpenInEditor: (path: string) => void
   onInsertPath?: (path: string) => void
   onOpenInVSCode?: (directory: string) => void
+  onDownload?: (path: string, name?: string, size?: number) => void
   isPathPinned?: (path: string) => boolean
   onTogglePinProject?: (path: string) => void
   onClose: () => void
@@ -444,13 +446,24 @@ export function QuickPeekModal({
               </button>
             )}
             {data && data.kind === 'file' && !data.local && (
-              <a
-                className="button secondary small"
-                href={api.downloadURL(target.terminalID, data.path)}
-              >
-                <Download size={13} />
-                下载
-              </a>
+              onDownload ? (
+                <button
+                  type="button"
+                  className="button secondary small"
+                  onClick={() => onDownload(data.path, data.name, data.size)}
+                >
+                  <Download size={13} />
+                  下载
+                </button>
+              ) : (
+                <a
+                  className="button secondary small"
+                  href={api.downloadURL(target.terminalID, data.path)}
+                >
+                  <Download size={13} />
+                  下载
+                </a>
+              )
             )}
           </div>
         </div>
@@ -527,13 +540,24 @@ export function QuickPeekModal({
             <div className="quick-peek-state">
               <p>{data.reason ?? '该文件无法直接预览。'}</p>
               {!data.local && (
-                <a
-                  className="button primary small"
-                  href={api.downloadURL(target.terminalID, data.path)}
-                >
-                  <Download size={14} />
-                  下载文件
-                </a>
+                onDownload ? (
+                  <button
+                    type="button"
+                    className="button primary small"
+                    onClick={() => onDownload(data.path, data.name, data.size)}
+                  >
+                    <Download size={14} />
+                    下载文件
+                  </button>
+                ) : (
+                  <a
+                    className="button primary small"
+                    href={api.downloadURL(target.terminalID, data.path)}
+                  >
+                    <Download size={14} />
+                    下载文件
+                  </a>
+                )
               )}
             </div>
           ) : viewMode === 'rendered' && markdown ? (

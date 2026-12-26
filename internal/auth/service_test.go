@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"sshworkbench/internal/fault"
 )
 
 func TestBootstrapIsSingleUseAndRevokesRequests(test *testing.T) {
@@ -113,5 +115,145 @@ func TestManyAddressesCannotLockTheOwnerOut(test *testing.T) {
 	}
 	if _, _, err := service.Login("192.0.2.10", password); err != nil {
 		test.Fatalf("owner locked out by address rotation: %v", err)
+	}
+}
+
+func TestGlobalFailureRateLimitAndLoopbackExemption(test *testing.T) {
+	password := "owner-password-long"
+	hash, err := HashPassword(password)
+	if err != nil {
+		test.Fatal(err)
+	}
+	service := New(true, hash, nil)
+	defer service.Close()
+
+	// A couple of failures from one remote IP must not block another remote IP.
+	for i := 0; i < 2; i++ {
+		_, _, err := service.Login("198.51.100.1", "wrong-password")
+		if problem := fault.As(err); problem.Status != 401 || problem.Code != "invalid_password" {
+			test.Fatalf("expected 401 invalid_password, got %+v", problem)
+		}
+	}
+	if _, _, err := service.Login("198.51.100.2", password); err != nil {
+		test.Fatalf("normal remote IP blocked after two failures elsewhere: %v", err)
+	}
+
+	// Rotating distinct non-loopback IPs hits the global failure window.
+	for i := 2; i < globalFailureLimit; i++ {
+		_, _, err := service.Login(fmt.Sprintf("2001:db8::%x", i+1), "wrong-password")
+		if problem := fault.As(err); problem.Status != 401 || problem.Code != "invalid_password" {
+			test.Fatalf("attempt %d: expected 401 invalid_password, got %+v", i+1, problem)
+		}
+	}
+	if _, _, err := service.Login("2001:db8::ffff", password); fault.As(err).Status != 429 || fault.As(err).Code != "login_rate_limited" {
+		test.Fatalf("expected 429 login_rate_limited after global failures, got %v", err)
+	}
+
+	// Loopback admin addresses stay exempt from the global window.
+	for _, loopback := range []string{"127.0.0.1", "::1", "::ffff:127.0.0.1"} {
+		if _, _, err := service.Login(loopback, password); err != nil {
+			test.Fatalf("loopback %s locked out by external global failures: %v", loopback, err)
+		}
+	}
+
+	// Backdating expired failures re-opens remote logins and prunes history.
+	service.mu.Lock()
+	expired := time.Now().Add(-loginWindow - time.Second)
+	for i := range service.globalFailures {
+		service.globalFailures[i] = expired
+	}
+	service.mu.Unlock()
+	if _, _, err := service.Login("2001:db8::ffff", password); err != nil {
+		test.Fatalf("remote login did not recover after window expiry: %v", err)
+	}
+	service.mu.Lock()
+	remaining := len(service.globalFailures)
+	service.mu.Unlock()
+	if remaining != 0 {
+		test.Fatalf("expected expired globalFailures pruned, got %d", remaining)
+	}
+}
+
+func TestActiveSessionCountAndLogoutAll(test *testing.T) {
+	var revoked []string
+	service := New(false, "", func(owner string) { revoked = append(revoked, owner) })
+	defer service.Close()
+
+	if count := service.ActiveSessionCount(); count != 0 {
+		test.Fatalf("expected 0 initial sessions, got %d", count)
+	}
+	b1, err := service.IssueBootstrap()
+	if err != nil {
+		test.Fatal(err)
+	}
+	b2, err := service.IssueBootstrap()
+	if err != nil {
+		test.Fatal(err)
+	}
+	tok1, s1, err := service.Exchange(b1)
+	if err != nil {
+		test.Fatal(err)
+	}
+	tok2, s2, err := service.Exchange(b2)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if count := service.ActiveSessionCount(); count != 2 {
+		test.Fatalf("expected 2 active sessions, got %d", count)
+	}
+
+	// Simulate an expired session whose timer has not fired yet.
+	service.mu.Lock()
+	for digest, session := range service.sessions {
+		if session.ID == s1.ID {
+			session.ExpiresAt = time.Now().Add(-time.Second)
+			service.sessions[digest] = session
+		}
+	}
+	service.mu.Unlock()
+	if count := service.ActiveSessionCount(); count != 1 {
+		test.Fatalf("expected 1 unexpired session, got %d", count)
+	}
+
+	service.LogoutAll()
+	if count := service.ActiveSessionCount(); count != 0 {
+		test.Fatalf("expected 0 sessions after LogoutAll, got %d", count)
+	}
+	if _, valid := service.Authenticate(tok1); valid {
+		test.Fatal("tok1 still valid after LogoutAll")
+	}
+	if _, valid := service.Authenticate(tok2); valid {
+		test.Fatal("tok2 still valid after LogoutAll")
+	}
+	if len(revoked) != 2 {
+		test.Fatalf("expected 2 revoke callbacks (for %s, %s), got %v", s1.ID, s2.ID, revoked)
+	}
+
+	// LogoutAll must leave the service open for subsequent logins.
+	b3, err := service.IssueBootstrap()
+	if err != nil {
+		test.Fatalf("IssueBootstrap failed after LogoutAll: %v", err)
+	}
+	if _, _, err := service.Exchange(b3); err != nil {
+		test.Fatalf("Exchange failed after LogoutAll: %v", err)
+	}
+	if count := service.ActiveSessionCount(); count != 1 {
+		test.Fatalf("expected 1 active session after re-login, got %d", count)
+	}
+
+	// Open-workspace mode session is counted and cleared cleanly by LogoutAll.
+	open := NewWithMode(false, false, "", func(owner string) { revoked = append(revoked, owner) })
+	defer open.Close()
+	_ = open.OpenSession()
+	if count := open.ActiveSessionCount(); count != 1 {
+		test.Fatalf("expected 1 open session, got %d", count)
+	}
+	open.LogoutAll()
+	if count := open.ActiveSessionCount(); count != 0 {
+		test.Fatalf("expected 0 open sessions after LogoutAll, got %d", count)
+	}
+	_ = open.OpenSession()
+	if count := open.ActiveSessionCount(); count != 1 {
+		test.Fatalf("expected OpenSession to succeed after LogoutAll, got %d", count)
 	}
 }

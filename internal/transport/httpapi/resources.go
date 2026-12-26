@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"path"
 	"strconv"
+	"strings"
 	"time"
 
 	"sshworkbench/internal/fault"
@@ -37,6 +38,10 @@ func (server *Server) saveHost(response http.ResponseWriter, request *http.Reque
 		writeError(response, fault.New(403, "identity_file_disabled", "远程模式不读取服务端本机私钥文件。"))
 		return
 	}
+	if strings.TrimSpace(profile.ProxyCommand) != "" && (server.config.Remote || !server.config.LocalFiles) {
+		writeError(response, fault.New(403, "proxy_command_disabled", "远程模式禁止配置 ProxyCommand。"))
+		return
+	}
 	saved, err := server.Hosts.Save(request.Context(), request.PathValue("hostID"), profile)
 	if err != nil {
 		writeError(response, err)
@@ -51,6 +56,31 @@ func (server *Server) saveHost(response http.ResponseWriter, request *http.Reque
 
 func (server *Server) deleteHost(response http.ResponseWriter, request *http.Request) {
 	if err := server.Hosts.Delete(request.Context(), request.PathValue("hostID")); err != nil {
+		writeError(response, err)
+		return
+	}
+	response.WriteHeader(204)
+}
+
+func (server *Server) listKnownKeys(response http.ResponseWriter, request *http.Request) {
+	if server.Trust == nil {
+		writeError(response, fault.New(503, "trust_store_unavailable", "主机信任记录服务不可用。"))
+		return
+	}
+	keys, err := server.Trust.ListKnownKeys(request.Context())
+	if err != nil {
+		writeError(response, err)
+		return
+	}
+	writeJSON(response, 200, keys)
+}
+
+func (server *Server) deleteKnownKey(response http.ResponseWriter, request *http.Request) {
+	if server.Trust == nil {
+		writeError(response, fault.New(503, "trust_store_unavailable", "主机信任记录服务不可用。"))
+		return
+	}
+	if err := server.Trust.DeleteKnownKey(request.Context(), request.URL.Query().Get("address")); err != nil {
 		writeError(response, err)
 		return
 	}
@@ -76,6 +106,21 @@ func (server *Server) listFiles(response http.ResponseWriter, request *http.Requ
 		return
 	}
 	writeJSON(response, 200, listing)
+}
+
+func (server *Server) gitStatus(response http.ResponseWriter, request *http.Request) {
+	status, err := server.Files.GitStatus(
+		request.Context(),
+		owner(request),
+		request.PathValue("terminalID"),
+		request.URL.Query().Get("path"),
+		server.config.LocalFiles,
+	)
+	if err != nil {
+		writeError(response, err)
+		return
+	}
+	writeJSON(response, 200, gitStatusOutput(status))
 }
 
 func (server *Server) peekPath(response http.ResponseWriter, request *http.Request) {

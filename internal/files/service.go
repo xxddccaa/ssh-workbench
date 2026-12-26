@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"sshworkbench/internal/connections"
 	"sshworkbench/internal/fault"
 	"sshworkbench/internal/ident"
 	"sshworkbench/internal/textdoc"
@@ -26,6 +27,11 @@ const ArchiveLimit = 4 * 1024 * 1024 * 1024
 const TreeEntryLimit = 10000
 const TreeDepthLimit = 32
 const controlIdleTTL = 60 * time.Second
+const (
+	controlSlotLimit  = 12
+	transferSlotLimit = 4
+	uploadSlotLimit   = 2
+)
 
 type Entry struct {
 	Name       string    `json:"name"`
@@ -72,22 +78,31 @@ type pooledRemote struct {
 }
 
 type Service struct {
-	connector Connector
-	targets   TargetSource
-	slots     chan struct{}
-	uploads   chan struct{}
-	poolMu    sync.Mutex
-	idle      map[string]*pooledRemote
-	closed    bool
+	connector     Connector
+	gitProber     GitProber
+	targets       TargetSource
+	controlSlots  chan struct{}
+	transferSlots chan struct{}
+	uploadSlots   chan struct{}
+	poolMu        sync.Mutex
+	idle          map[string]*pooledRemote
+	closed        bool
 }
 
 func New(connector Connector, targets TargetSource) *Service {
+	prober, _ := connector.(GitProber)
+	return NewWithGitProber(connector, prober, targets)
+}
+
+func NewWithGitProber(connector Connector, prober GitProber, targets TargetSource) *Service {
 	return &Service{
-		connector: connector,
-		targets:   targets,
-		slots:     make(chan struct{}, 8),
-		uploads:   make(chan struct{}, 2),
-		idle:      make(map[string]*pooledRemote),
+		connector:     connector,
+		gitProber:     prober,
+		targets:       targets,
+		controlSlots:  make(chan struct{}, controlSlotLimit),
+		transferSlots: make(chan struct{}, transferSlotLimit),
+		uploadSlots:   make(chan struct{}, uploadSlotLimit),
+		idle:          make(map[string]*pooledRemote),
 	}
 }
 
@@ -185,7 +200,7 @@ func isTransportHealthy(err error) bool {
 // withControl borrows a per-terminal idle SFTP client (opening a fresh one on
 // miss) for short metadata/document operations so expanding file trees or
 // clicking Quick Peek does not re-handshake SSH on every call. Bulk transfers
-// (Upload, Download, Archive) continue using dedicated connections via open().
+// (Download, Archive via open; Upload via openDedicated) continue using dedicated connections.
 func (service *Service) withControl(ctx context.Context, owner, terminalID string, retryOnDrop bool, fn func(Remote) error) error {
 	for attempt := 0; attempt < 2; attempt++ {
 		remote, release, reused, err := service.openControl(ctx, owner, terminalID, attempt == 0)
@@ -202,20 +217,86 @@ func (service *Service) withControl(ctx context.Context, owner, terminalID strin
 	return nil
 }
 
-func (service *Service) openControl(ctx context.Context, owner, terminalID string, allowReuse bool) (Remote, func(healthy bool), bool, error) {
-	select {
-	case service.slots <- struct{}{}:
-	case <-ctx.Done():
-		return nil, nil, false, ctx.Err()
+func acquireSlot(ctx context.Context, slots chan struct{}) (func(), error) {
+	// Reject already-canceled contexts before touching the semaphore so callers
+	// never briefly consume a slot when both select cases are ready.
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
+	select {
+	case slots <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-slots
+			})
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func tryAcquireSlot(slots chan struct{}) (func(), bool) {
+	select {
+	case slots <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-slots
+			})
+		}, true
+	default:
+		return nil, false
+	}
+}
+
+func (service *Service) resolveRemoteTarget(owner, terminalID string) (connections.Target, error) {
 	target, err := service.targets.Target(owner, terminalID)
 	if err != nil {
-		<-service.slots
-		return nil, nil, false, err
+		return connections.Target{}, err
 	}
 	if target.Local {
-		<-service.slots
-		return nil, nil, false, fault.New(400, "local_terminal_no_sftp", "本地终端不支持 SFTP 文件面板。")
+		return connections.Target{}, fault.New(400, "local_terminal_no_sftp", "本地终端不支持 SFTP 文件面板。")
+	}
+	return target, nil
+}
+
+func (service *Service) dialRemote(ctx context.Context, target connections.Target) (Remote, error) {
+	dialContext, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	return service.connector.OpenFiles(dialContext, target)
+}
+
+// openDedicated opens a non-pooled SFTP connection bound to ctx cancellation.
+// Callers must already hold their bulkhead slot (transferSlots or uploadSlots).
+func (service *Service) openDedicated(ctx context.Context, owner, terminalID string) (Remote, func(), error) {
+	target, err := service.resolveRemoteTarget(owner, terminalID)
+	if err != nil {
+		return nil, nil, err
+	}
+	remote, err := service.dialRemote(ctx, target)
+	if err != nil {
+		return nil, nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = remote.Close() })
+	var once sync.Once
+	return remote, func() {
+		once.Do(func() {
+			stop()
+			_ = remote.Close()
+		})
+	}, nil
+}
+
+func (service *Service) openControl(ctx context.Context, owner, terminalID string, allowReuse bool) (Remote, func(healthy bool), bool, error) {
+	releaseSlot, err := acquireSlot(ctx, service.controlSlots)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	target, err := service.resolveRemoteTarget(owner, terminalID)
+	if err != nil {
+		releaseSlot()
+		return nil, nil, false, err
 	}
 	reused := false
 	var remote Remote
@@ -226,60 +307,52 @@ func (service *Service) openControl(ctx context.Context, owner, terminalID strin
 		}
 	}
 	if remote == nil {
-		dialContext, cancel := context.WithTimeout(ctx, 20*time.Second)
-		remote, err = service.connector.OpenFiles(dialContext, target)
-		cancel()
+		remote, err = service.dialRemote(ctx, target)
 		if err != nil {
-			<-service.slots
+			releaseSlot()
 			return nil, nil, false, err
 		}
 	}
-	stop := context.AfterFunc(ctx, func() { remote.Close() })
+	stop := context.AfterFunc(ctx, func() { _ = remote.Close() })
+	var once sync.Once
 	return remote, func(healthy bool) {
-		stop()
-		<-service.slots
-		if healthy && ctx.Err() == nil {
-			if _, aliveErr := service.targets.Target(owner, terminalID); aliveErr == nil {
-				service.putIdle(owner, terminalID, remote)
-				// Re-check liveness after insertion to close the TOCTOU window
-				// with a concurrent EvictTerminal during terminal close/logout.
-				if _, stillAliveErr := service.targets.Target(owner, terminalID); stillAliveErr != nil {
-					service.EvictTerminal(terminalID)
+		once.Do(func() {
+			stop()
+			releaseSlot()
+			if healthy && ctx.Err() == nil {
+				if _, aliveErr := service.targets.Target(owner, terminalID); aliveErr == nil {
+					service.putIdle(owner, terminalID, remote)
+					// Re-check liveness after insertion to close the TOCTOU window
+					// with a concurrent EvictTerminal during terminal close/logout.
+					if _, stillAliveErr := service.targets.Target(owner, terminalID); stillAliveErr != nil {
+						service.EvictTerminal(terminalID)
+					}
+					return
 				}
-				return
 			}
-		}
-		_ = remote.Close()
+			_ = remote.Close()
+		})
 	}, reused, nil
 }
 
 func (service *Service) open(ctx context.Context, owner, terminalID string) (Remote, func(), error) {
-	select {
-	case service.slots <- struct{}{}:
-	case <-ctx.Done():
-		return nil, nil, ctx.Err()
-	}
-	target, err := service.targets.Target(owner, terminalID)
+	releaseSlot, err := acquireSlot(ctx, service.transferSlots)
 	if err != nil {
-		<-service.slots
 		return nil, nil, err
 	}
-	if target.Local {
-		<-service.slots
-		return nil, nil, fault.New(400, "local_terminal_no_sftp", "本地终端不支持 SFTP 文件面板。")
-	}
-	dialContext, cancel := context.WithTimeout(ctx, 20*time.Second)
-	remote, err := service.connector.OpenFiles(dialContext, target)
-	cancel()
+	remote, closeRemote, err := service.openDedicated(ctx, owner, terminalID)
 	if err != nil {
-		<-service.slots
+		releaseSlot()
 		return nil, nil, err
 	}
-	stop := context.AfterFunc(ctx, func() { remote.Close() })
+	var once sync.Once
 	return remote, func() {
-		stop()
-		remote.Close()
-		<-service.slots
+		once.Do(func() {
+			// Close the dedicated transport before freeing the slot so queued
+			// transfers cannot pile up extra live SSH/SFTP channels.
+			closeRemote()
+			releaseSlot()
+		})
 	}, nil
 }
 
@@ -336,7 +409,7 @@ func (service *Service) Mutate(ctx context.Context, owner, terminalID string, mu
 	if err := ValidatePath(mutation.Path); err != nil {
 		return err
 	}
-	if mutation.Operation == "mkdir" || mutation.Operation == "rename" {
+	if mutation.Operation == "mkdir" || mutation.Operation == "touch" || mutation.Operation == "rename" {
 		if err := ValidateName(mutation.Name); err != nil {
 			return err
 		}
@@ -354,6 +427,55 @@ func (service *Service) Mutate(ctx context.Context, owner, terminalID string, mu
 		switch mutation.Operation {
 		case "mkdir":
 			err = remote.Mkdir(path.Join(mutation.Path, mutation.Name))
+		case "touch":
+			if !realDirectory(remote, mutation.Path) {
+				return fault.New(409, "path_conflict", "目标父目录不是普通目录，无法创建文件。")
+			}
+			target := path.Join(mutation.Path, mutation.Name)
+			if _, statError := remote.Lstat(target); statError == nil {
+				return fault.New(409, "file_exists", "同名目标已经存在，不会覆盖。")
+			} else if !errors.Is(statError, fs.ErrNotExist) {
+				return FileError(statError)
+			}
+			tempPath := path.Join(mutation.Path, ".sshwb-touch-"+ident.New())
+			writer, createErr := remote.Create(tempPath)
+			if createErr != nil {
+				return FileError(createErr)
+			}
+			closed := false
+			committed := false
+			defer func() {
+				if !closed {
+					closed = true
+					_ = writer.Close()
+				}
+				if !committed {
+					_ = remote.Remove(tempPath)
+				}
+			}()
+			closed = true
+			if closeErr := writer.Close(); closeErr != nil {
+				return FileError(closeErr)
+			}
+			if !realDirectory(remote, mutation.Path) {
+				return fault.New(409, "path_conflict", "目标父目录在创建过程中发生变化，已停止。")
+			}
+			if _, statError := remote.Lstat(target); statError == nil {
+				return fault.New(409, "file_exists", "同名目标已经存在，不会覆盖。")
+			} else if !errors.Is(statError, fs.ErrNotExist) {
+				return FileError(statError)
+			}
+			if renameErr := remote.Rename(tempPath, target); renameErr != nil {
+				if errors.Is(renameErr, fs.ErrExist) {
+					return fault.New(409, "file_exists", "同名目标已经存在，不会覆盖。")
+				}
+				if _, statError := remote.Lstat(target); statError == nil {
+					return fault.New(409, "file_exists", "同名目标已经存在，不会覆盖。")
+				}
+				return FileError(renameErr)
+			}
+			committed = true
+			return nil
 		case "rename":
 			target := path.Join(path.Dir(mutation.Path), mutation.Name)
 			if _, statError := remote.Lstat(target); statError == nil {
@@ -571,7 +693,7 @@ func (service *Service) SaveDocument(ctx context.Context, owner, terminalID stri
 		if document.Version != current.Version {
 			return textdoc.Conflict()
 		}
-		content, err := textdoc.Encode(current, document.Content)
+		content, err := textdoc.EncodeWithLineEnding(current, document.Content, document.LineEnding)
 		if err != nil {
 			return err
 		}
@@ -646,13 +768,12 @@ func (service *Service) Upload(ctx context.Context, owner, terminalID, directory
 	if err != nil {
 		return err
 	}
-	select {
-	case service.uploads <- struct{}{}:
-		defer func() { <-service.uploads }()
-	default:
+	releaseUpload, ok := tryAcquireSlot(service.uploadSlots)
+	if !ok {
 		return fault.New(429, "upload_limit", "最多同时上传两个文件，请等待已有任务结束。")
 	}
-	remote, release, err := service.open(ctx, owner, terminalID)
+	defer releaseUpload()
+	remote, release, err := service.openDedicated(ctx, owner, terminalID)
 	if err != nil {
 		return err
 	}
@@ -666,8 +787,12 @@ func (service *Service) Upload(ctx context.Context, owner, terminalID, directory
 			return fault.New(409, "path_conflict", "上传路径中的 "+segment+" 不是普通目录，已停止。")
 		case errors.Is(statError, fs.ErrNotExist):
 			if err := remote.Mkdir(parent); err != nil {
-				if info, again := remote.Lstat(parent); again != nil || !info.IsDir() {
+				info, again := remote.Lstat(parent)
+				if again != nil {
 					return FileError(err)
+				}
+				if !info.IsDir() || info.Mode()&fs.ModeSymlink != 0 {
+					return fault.New(409, "path_conflict", "上传路径中的 "+segment+" 不是普通目录，已停止。")
 				}
 			}
 		case statError != nil:
@@ -683,15 +808,37 @@ func (service *Service) Upload(ctx context.Context, owner, terminalID, directory
 	} else if !errors.Is(statError, fs.ErrNotExist) {
 		return FileError(statError)
 	}
-	writer, err := remote.Create(filename)
+	// Stage into a unique hidden sibling file so a dropped transfer never
+	// leaves a partial target file that would block retries with 409.
+	partPath := path.Join(parent, ".sshwb-up-"+ident.New()+".part")
+	writer, err := remote.Create(partPath)
 	if err != nil {
 		return FileError(err)
 	}
+	closed := false
 	committed := false
 	defer func() {
-		writer.Close()
+		if !closed {
+			closed = true
+			_ = writer.Close()
+		}
 		if !committed {
-			remote.Remove(filename)
+			rmErr := remote.Remove(partPath)
+			if rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) && ctx.Err() != nil {
+				// openDedicated closes the upload connection when ctx expires or is
+				// canceled, so fall back to a short-lived control call to avoid
+				// leaving an orphan .part file behind.
+				service.poolMu.Lock()
+				serviceClosed := service.closed
+				service.poolMu.Unlock()
+				if !serviceClosed {
+					cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+					defer cleanupCancel()
+					_ = service.withControl(cleanupCtx, owner, terminalID, true, func(ctrl Remote) error {
+						return ctrl.Remove(partPath)
+					})
+				}
+			}
 		}
 	}()
 	count, err := io.Copy(writer, io.LimitReader(content, UploadLimit+1))
@@ -701,7 +848,29 @@ func (service *Service) Upload(ctx context.Context, owner, terminalID, directory
 	if count > UploadLimit {
 		return fault.New(413, "upload_too_large", "单个文件不得超过 1 GiB。")
 	}
+	closed = true
 	if err := writer.Close(); err != nil {
+		return FileError(err)
+	}
+	// Re-check before renaming so a target file or symlink swapped in during
+	// transfer fails with 409 instead of relying solely on server Rename errors.
+	if !realDirectory(remote, parent) {
+		return fault.New(409, "path_conflict", "上传目标目录在检查后发生了变化，已停止。")
+	}
+	if _, statError := remote.Lstat(filename); statError == nil {
+		return fault.New(409, "file_exists", "同名文件已经存在，未覆盖。请重命名后上传。")
+	} else if !errors.Is(statError, fs.ErrNotExist) {
+		return FileError(statError)
+	}
+	if err := remote.Rename(partPath, filename); err != nil {
+		// OpenSSH SFTP v3 returns SSH_FX_FAILURE rather than ErrExist when the
+		// destination already exists, so inspect the target path before mapping.
+		if errors.Is(err, fs.ErrExist) {
+			return fault.New(409, "file_exists", "同名文件已经存在，未覆盖。请重命名后上传。")
+		}
+		if _, statError := remote.Lstat(filename); statError == nil {
+			return fault.New(409, "file_exists", "同名文件已经存在，未覆盖。请重命名后上传。")
+		}
 		return FileError(err)
 	}
 	committed = true
@@ -792,7 +961,7 @@ func (service *Service) Archive(ctx context.Context, owner, terminalID, director
 	var streamed int64
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
-			return err
+			return FileError(err)
 		}
 		name := base + "/" + entry.relative
 		switch {
@@ -800,7 +969,7 @@ func (service *Service) Archive(ctx context.Context, owner, terminalID, director
 			continue
 		case entry.directory:
 			if _, err := archive.CreateHeader(&zip.FileHeader{Name: name + "/", Modified: entry.info.ModTime(), Method: zip.Store}); err != nil {
-				return err
+				return FileError(err)
 			}
 		default:
 			// Open the remote file before emitting its zip header so a file
@@ -810,7 +979,7 @@ func (service *Service) Archive(ctx context.Context, owner, terminalID, director
 				if errors.Is(err, fs.ErrNotExist) {
 					continue
 				}
-				return err
+				return FileError(err)
 			}
 			remaining := ArchiveLimit - streamed
 			if remaining < 0 {
@@ -822,12 +991,12 @@ func (service *Service) Archive(ctx context.Context, owner, terminalID, director
 			writer, err := archive.CreateHeader(header)
 			if err != nil {
 				_ = reader.Close()
-				return err
+				return FileError(err)
 			}
 			copied, err := io.Copy(writer, io.LimitReader(reader, remaining+1))
 			_ = reader.Close()
 			if err != nil {
-				return err
+				return FileError(err)
 			}
 			streamed += copied
 			if streamed > ArchiveLimit {
@@ -835,7 +1004,7 @@ func (service *Service) Archive(ctx context.Context, owner, terminalID, director
 			}
 		}
 	}
-	return archive.Close()
+	return FileError(archive.Close())
 }
 
 func ValidatePath(filename string) error {

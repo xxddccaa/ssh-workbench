@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState, type FormEvent } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useState, type FormEvent } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowRight, LoaderCircle, LockKeyhole, ShieldCheck, Terminal } from 'lucide-react'
 import { api, messageOf, setCSRF } from '../shared/api/client'
@@ -25,6 +25,58 @@ function authenticate() {
         })
       : api.auth()
   return initialAuth
+}
+
+export const AUTH_POLL_INTERVAL_MS = 30000
+
+export interface AuthPollingEnvironment {
+  doc: Pick<Document, 'visibilityState' | 'addEventListener' | 'removeEventListener'>
+  setInterval: (handler: () => void, timeout: number) => ReturnType<typeof setInterval>
+  clearInterval: (id: ReturnType<typeof setInterval>) => void
+}
+
+/**
+ * Polls auth status only when auth is required, the user is authenticated, and
+ * the page is visible, rechecking immediately when the page becomes visible again.
+ */
+export function startAuthPolling({
+  authRequired,
+  authenticated,
+  fetchAuth,
+  onExpired,
+  intervalMs = AUTH_POLL_INTERVAL_MS,
+  env,
+}: {
+  authRequired: boolean | undefined
+  authenticated: boolean | undefined
+  fetchAuth: () => Promise<AuthState>
+  onExpired: () => void
+  intervalMs?: number
+  env?: AuthPollingEnvironment
+}): () => void {
+  if (authRequired !== true || authenticated !== true) return () => undefined
+  const doc = env?.doc ?? document
+  const schedule = env?.setInterval ?? window.setInterval.bind(window)
+  const cancel = env?.clearInterval ?? window.clearInterval.bind(window)
+  let active = true
+  const check = () => {
+    if (!active || doc.visibilityState !== 'visible') return
+    void fetchAuth()
+      .then((state) => {
+        if (active && state.authRequired !== false && !state.authenticated) onExpired()
+      })
+      .catch(() => undefined)
+  }
+  const onVisibilityChange = () => {
+    if (doc.visibilityState === 'visible') check()
+  }
+  const timer = schedule(check, intervalMs)
+  doc.addEventListener('visibilitychange', onVisibilityChange)
+  return () => {
+    active = false
+    cancel(timer)
+    doc.removeEventListener('visibilitychange', onVisibilityChange)
+  }
 }
 
 function initialTheme(): 'dark' | 'light' {
@@ -56,29 +108,29 @@ export function Application() {
   useEffect(() => {
     setCSRF(authentication.data?.csrfToken ?? '')
   }, [authentication.data])
-  useEffect(() => {
-    const expired = () => {
-      setCSRF('')
-      initialAuth = undefined
-      queries.setQueryData<AuthState>(['auth'], (previous) =>
-        previous ? { ...previous, authenticated: false, csrfToken: undefined } : undefined,
-      )
-    }
-    const check = () => {
-      void api
-        .auth()
-        .then((state) => {
-          if (state.authRequired !== false && !state.authenticated) expired()
-        })
-        .catch(() => undefined)
-    }
-    window.addEventListener('workbench:unauthenticated', expired)
-    const timer = window.setInterval(check, 30000)
-    return () => {
-      window.removeEventListener('workbench:unauthenticated', expired)
-      clearInterval(timer)
-    }
+  const authRequired = authentication.data?.authRequired
+  const authenticated = authentication.data?.authenticated
+  const expireSession = useCallback(() => {
+    setCSRF('')
+    initialAuth = undefined
+    queries.setQueryData<AuthState>(['auth'], (previous) =>
+      previous ? { ...previous, authenticated: false, csrfToken: undefined } : undefined,
+    )
   }, [queries])
+  useEffect(() => {
+    window.addEventListener('workbench:unauthenticated', expireSession)
+    return () => window.removeEventListener('workbench:unauthenticated', expireSession)
+  }, [expireSession])
+  useEffect(
+    () =>
+      startAuthPolling({
+        authRequired,
+        authenticated,
+        fetchAuth: api.auth,
+        onExpired: expireSession,
+      }),
+    [authRequired, authenticated, expireSession],
+  )
   async function logout() {
     try {
       await api.logout()

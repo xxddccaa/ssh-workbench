@@ -109,6 +109,39 @@ func (e DocumentLineEnding) Valid() bool {
 	}
 }
 
+// Defines values for GitFileStatus.
+const (
+	Added     GitFileStatus = "added"
+	Conflict  GitFileStatus = "conflict"
+	Deleted   GitFileStatus = "deleted"
+	Ignored   GitFileStatus = "ignored"
+	Modified  GitFileStatus = "modified"
+	Renamed   GitFileStatus = "renamed"
+	Untracked GitFileStatus = "untracked"
+)
+
+// Valid indicates whether the value is a known member of the GitFileStatus enum.
+func (e GitFileStatus) Valid() bool {
+	switch e {
+	case Added:
+		return true
+	case Conflict:
+		return true
+	case Deleted:
+		return true
+	case Ignored:
+		return true
+	case Modified:
+		return true
+	case Renamed:
+		return true
+	case Untracked:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for HostInputAuthMode.
 const (
 	HostInputAuthModeAgent               HostInputAuthMode = "agent"
@@ -295,6 +328,7 @@ const (
 	Delete MutationOperation = "delete"
 	Mkdir  MutationOperation = "mkdir"
 	Rename MutationOperation = "rename"
+	Touch  MutationOperation = "touch"
 )
 
 // Valid indicates whether the value is a known member of the MutationOperation enum.
@@ -307,6 +341,8 @@ func (e MutationOperation) Valid() bool {
 	case Mkdir:
 		return true
 	case Rename:
+		return true
+	case Touch:
 		return true
 	default:
 		return false
@@ -749,6 +785,22 @@ type ForwardRequest struct {
 	RemotePort int  `json:"remotePort"`
 }
 
+// GitFileStatus defines model for GitFileStatus.
+type GitFileStatus string
+
+// GitStatusResponse defines model for GitStatusResponse.
+type GitStatusResponse struct {
+	Ahead        int                      `json:"ahead"`
+	Behind       int                      `json:"behind"`
+	Branch       string                   `json:"branch"`
+	ChangedCount int                      `json:"changedCount"`
+	Detached     bool                     `json:"detached"`
+	Directories  map[string]GitFileStatus `json:"directories"`
+	Entries      map[string]GitFileStatus `json:"entries"`
+	IsRepo       bool                     `json:"isRepo"`
+	RepoRoot     string                   `json:"repoRoot"`
+}
+
 // HostInput defines model for HostInput.
 type HostInput struct {
 	AuthMode     HostInputAuthMode `json:"authMode"`
@@ -874,6 +926,14 @@ type ImportSource struct {
 
 // ImportSourceSource defines model for ImportSource.Source.
 type ImportSourceSource string
+
+// KnownKey defines model for KnownKey.
+type KnownKey struct {
+	Address     string    `json:"address"`
+	Algorithm   string    `json:"algorithm"`
+	Fingerprint string    `json:"fingerprint"`
+	TrustedAt   time.Time `json:"trustedAt"`
+}
 
 // LaunchResult defines model for LaunchResult.
 type LaunchResult struct {
@@ -1273,6 +1333,12 @@ type PreviewSSHConfigParams struct {
 	XCSRFToken CSRF `json:"X-CSRF-Token"`
 }
 
+// DeleteKnownKeyParams defines parameters for DeleteKnownKey.
+type DeleteKnownKeyParams struct {
+	Address    string `form:"address" json:"address"`
+	XCSRFToken CSRF   `json:"X-CSRF-Token"`
+}
+
 // SaveLocalDocumentParams defines parameters for SaveLocalDocument.
 type SaveLocalDocumentParams struct {
 	XCSRFToken CSRF `json:"X-CSRF-Token"`
@@ -1326,6 +1392,11 @@ type ListFilesParams struct {
 // MutateFileParams defines parameters for MutateFile.
 type MutateFileParams struct {
 	XCSRFToken CSRF `json:"X-CSRF-Token"`
+}
+
+// GitStatusParams defines parameters for GitStatus.
+type GitStatusParams struct {
+	Path *string `form:"path,omitempty" json:"path,omitempty"`
 }
 
 // CreateSessionForwardParams defines parameters for CreateSessionForward.

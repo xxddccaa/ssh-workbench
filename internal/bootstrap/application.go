@@ -301,40 +301,48 @@ func Compose(ctx context.Context, store *sqlite.Store, options Options) (httpapi
 	hostService.AddReferences(tunnelService)
 	secrets := vault.New(store, keyring)
 	credentialService := credentials.New(secrets, store, hostService)
-	importService := imports.New(hostService, allowAgent)
+	importService := imports.New(hostService, allowAgent, localFiles)
 	var sshConfigResolver launch.SSHConfigResolver
 	if localFiles {
 		sshConfigResolver = importService
 	}
-	fileService := files.New(connector, terminalService)
+	fileService := files.NewWithGitProber(connector, connector, terminalService)
 	terminalService.OnSessionClose(fileService.EvictTerminal)
+	terminalService.OnSessionClose(func(sessionID string) {
+		sessionForwards.EvictTerminal("", sessionID)
+	})
 	services := httpapi.Services{
 		Hosts:           hostService,
+		Trust:           verifier,
 		Terminals:       terminalService,
 		Files:           fileService,
-		Attempts:    attempts,
-		Launch:      launch.New(hostService, credentialService, attempts, terminalService, tunnelService, sshConfigResolver, localTerminal),
-		Vault:       secrets,
-		Credentials: credentialService,
+		Attempts:        attempts,
+		Launch:          launch.New(hostService, credentialService, attempts, terminalService, tunnelService, sshConfigResolver, localTerminal),
+		Vault:           secrets,
+		Credentials:     credentialService,
 		Tunnels:         tunnelService,
 		SessionForwards: sessionForwards,
 		Snippets:        snippets.New(store),
-		Workspaces:  workspaces.New(store),
-		Imports:     importService,
+		Workspaces:      workspaces.New(store),
+		Imports:         importService,
 	}
 	if localFiles {
 		services.Documents = localdocs.New()
 	}
 	// Revoking a login ends everything it started: pending prompts,
-	// terminals, tunnels and the unlocked vault key.
+	// terminals, tunnels, and the unlocked vault key once no active sessions remain.
 	requireAuth := options.RequireAuth || options.Remote
-	services.Auth = auth.NewWithMode(options.Remote, requireAuth, options.PasswordHash, func(owner string) {
+	var authService *auth.Service
+	authService = auth.NewWithMode(options.Remote, requireAuth, options.PasswordHash, func(owner string) {
 		attempts.CloseOwner(owner)
 		sessionForwards.CloseOwner(owner)
 		terminalService.CloseOwner(owner)
 		tunnelService.CloseOwner(owner)
-		secrets.Lock()
+		if authService == nil || authService.ActiveSessionCount() == 0 {
+			secrets.Lock()
+		}
 	})
+	services.Auth = authService
 	return services, func() {
 		services.Auth.Close()
 		sessionForwards.Close()
