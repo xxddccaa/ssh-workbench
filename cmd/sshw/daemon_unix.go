@@ -165,57 +165,46 @@ func spawnDaemon(dataDir string, arguments []string) (daemonMessage, int, string
 }
 
 func terminateDaemonProcess(cmd *exec.Cmd) error {
-	if cmd == nil || cmd.Process == nil {
+	if cmd == nil || cmd.Process == nil || cmd.ProcessState != nil {
+		return nil
+	}
+	grace := currentDaemonTerminateGrace()
+	signalErr := cmd.Process.Signal(syscall.SIGTERM)
+	if signalErr == nil {
+		time.Sleep(grace)
+	}
+	var killErr error
+	if !errors.Is(signalErr, os.ErrProcessDone) && cmd.ProcessState == nil {
+		killErr = cmd.Process.Kill()
+	}
+	waitErr := waitForDaemonProcessExit(cmd, grace)
+	if waitErr == nil {
+		return nil
+	}
+	if killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
+		return fmt.Errorf("SIGKILL failed: %w: %w", killErr, waitErr)
+	}
+	return waitErr
+}
+
+func waitForDaemonProcessExit(cmd *exec.Cmd, timeout time.Duration) error {
+	if cmd.ProcessState != nil {
 		return nil
 	}
 	waitResult := make(chan error, 1)
 	go func() {
 		waitResult <- cmd.Wait()
 	}()
-	grace := currentDaemonTerminateGrace()
-	var waitErr error
-	waitDone := false
-	waitForExit := func() bool {
-		if waitDone {
-			return false
-		}
-		select {
-		case err := <-waitResult:
-			waitDone = true
-			if cmd.ProcessState != nil {
-				return true
-			}
-			if err == nil {
-				err = errors.New("process wait returned without exit state")
-			}
-			waitErr = fmt.Errorf("process wait failed without exit state: %w", err)
-			return false
-		case <-time.After(grace):
-			return false
-		}
-	}
-
-	signalErr := cmd.Process.Signal(syscall.SIGTERM)
-	if signalErr == nil || errors.Is(signalErr, os.ErrProcessDone) {
-		if waitForExit() {
+	select {
+	case waitErr := <-waitResult:
+		if cmd.ProcessState != nil {
 			return nil
 		}
-	}
-	killErr := cmd.Process.Kill()
-	if killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
-		if waitForExit() {
-			return nil
+		if waitErr == nil {
+			waitErr = errors.New("process wait returned without exit state")
 		}
-		if waitErr != nil {
-			return fmt.Errorf("SIGKILL failed: %w: %w", killErr, waitErr)
-		}
-		return fmt.Errorf("SIGKILL failed: %w", killErr)
+		return fmt.Errorf("process wait failed without exit state: %w", waitErr)
+	case <-time.After(timeout):
+		return errors.New("process exit was not confirmed within the final grace period")
 	}
-	if waitForExit() {
-		return nil
-	}
-	if waitErr != nil {
-		return waitErr
-	}
-	return errors.New("process exit was not confirmed within the final grace period")
 }
