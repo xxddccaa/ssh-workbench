@@ -7,6 +7,8 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
 } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -178,6 +180,34 @@ const defaultPreferences: Preferences = {
   keybindings: {},
 }
 
+const SIDEBAR_WIDTH_STORAGE = 'sshw.sidebarWidth.v1'
+const SIDEBAR_MIN_WIDTH = 200
+const SIDEBAR_MAX_WIDTH = 560
+const SIDEBAR_DEFAULT_WIDTH = 280
+const SIDEBAR_KEY_STEP = 16
+const SIDEBAR_KEY_LARGE_STEP = 64
+const EDITOR_SPLIT_MIN = 22
+const EDITOR_SPLIT_MAX = 78
+const EDITOR_SPLIT_DEFAULT = 50
+const EDITOR_SPLIT_KEY_STEP = 2
+const EDITOR_SPLIT_KEY_LARGE_STEP = 10
+
+function clampSidebarWidth(width: number): number {
+  return Math.round(Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, width)))
+}
+
+function clampEditorSplitRatio(ratio: number): number {
+  return Math.min(EDITOR_SPLIT_MAX, Math.max(EDITOR_SPLIT_MIN, ratio))
+}
+
+function persistSidebarWidth(width: number) {
+  try {
+    localStorage.setItem(SIDEBAR_WIDTH_STORAGE, String(width))
+  } catch {
+    // Ignore storage quota/privacy failures.
+  }
+}
+
 const TAB_SESSION_STORAGE = 'sshw.tabSessions.v1'
 
 function loadTabSessions(): { hostId: string; terminalId: string }[] {
@@ -245,27 +275,31 @@ export function Workbench({
   const {
     sidebar,
     setSidebar,
-    sidebarWidth,
+    sidebarWidth: initialSidebarWidth,
     sidebarView,
     chooseSidebarView,
     filesDock,
     toggleFilesDock,
     filesVisible,
     setFilesVisible,
-    resizingSidebar,
-    startSidebarResize,
-    moveSidebarResize,
-    endSidebarResize,
-    resetSidebarWidth,
   } = useSidebarLayout()
+  const [sidebarWidth, setSidebarWidth] = useState(initialSidebarWidth)
+  const sidebarWidthRef = useRef(sidebarWidth)
+  sidebarWidthRef.current = sidebarWidth
+  const [resizingSidebar, setResizingSidebar] = useState(false)
+  const sidebarDragRef = useRef<{ startX: number; startWidth: number } | null>(null)
+  const sidebarResizeFrameRef = useRef<number | null>(null)
+  const pendingSidebarWidthRef = useRef<number | null>(null)
   const [hostDialog, setHostDialog] = useState<HostProfile | 'new' | null>(null)
   const [connecting, setConnecting] = useState<Connecting | null>(null)
   const [quickConnecting, setQuickConnecting] = useState<string | null>(null)
   const [editor, setEditor] = useState<EditorTarget | null>(null)
   const [editorLayout, setEditorLayout] = useState<'split' | 'full'>('split')
-  const [editorSplitRatio, setEditorSplitRatio] = useState(50)
+  const [editorSplitRatio, setEditorSplitRatio] = useState(EDITOR_SPLIT_DEFAULT)
   const [resizingEditor, setResizingEditor] = useState(false)
   const editorSplitRef = useRef<{ startX: number; startRatio: number; width: number } | null>(null)
+  const editorResizeFrameRef = useRef<number | null>(null)
+  const pendingEditorSplitRatioRef = useRef<number | null>(null)
   const sessionWorkspaceRef = useRef<HTMLDivElement>(null)
   const [settings, setSettings] = useState<SettingsSection | null>(null)
   const [importing, setImporting] = useState(false)
@@ -360,6 +394,8 @@ export function Workbench({
   editorRef.current = editor
   const editorLayoutRef = useRef(editorLayout)
   editorLayoutRef.current = editorLayout
+  const filesDockRef = useRef(filesDock)
+  filesDockRef.current = filesDock
   const anyModalOpenRef = useRef(false)
   anyModalOpenRef.current = Boolean(
     hostDialog ||
@@ -426,10 +462,105 @@ export function Workbench({
         cancelAnimationFrame(focusRafIdRef.current)
         focusRafIdRef.current = null
       }
+      if (sidebarResizeFrameRef.current !== null) {
+        cancelAnimationFrame(sidebarResizeFrameRef.current)
+        sidebarResizeFrameRef.current = null
+      }
+      if (editorResizeFrameRef.current !== null) {
+        cancelAnimationFrame(editorResizeFrameRef.current)
+        editorResizeFrameRef.current = null
+      }
       for (const tab of tabsRef.current) tab.session?.controller.dispose()
     },
     [],
   )
+
+  function applySidebarWidth(width: number) {
+    const clamped = clampSidebarWidth(width)
+    sidebarWidthRef.current = clamped
+    setSidebarWidth(clamped)
+  }
+
+  function startSidebarResize(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.button !== 0) return
+    event.preventDefault()
+    event.stopPropagation()
+    event.currentTarget.setPointerCapture(event.pointerId)
+    sidebarDragRef.current = { startX: event.clientX, startWidth: sidebarWidthRef.current }
+    setResizingSidebar(true)
+  }
+
+  function moveSidebarResize(event: ReactPointerEvent<HTMLDivElement>) {
+    const drag = sidebarDragRef.current
+    if (!drag) return
+    pendingSidebarWidthRef.current = clampSidebarWidth(
+      drag.startWidth + (event.clientX - drag.startX),
+    )
+    if (sidebarResizeFrameRef.current !== null) return
+    sidebarResizeFrameRef.current = requestAnimationFrame(() => {
+      sidebarResizeFrameRef.current = null
+      if (pendingSidebarWidthRef.current !== null) {
+        setSidebarWidth(pendingSidebarWidthRef.current)
+      }
+    })
+  }
+
+  function endSidebarResize(event: ReactPointerEvent<HTMLDivElement>) {
+    if (!sidebarDragRef.current) return
+    sidebarDragRef.current = null
+    if (sidebarResizeFrameRef.current !== null) {
+      cancelAnimationFrame(sidebarResizeFrameRef.current)
+      sidebarResizeFrameRef.current = null
+    }
+    const finalWidth = pendingSidebarWidthRef.current ?? sidebarWidthRef.current
+    pendingSidebarWidthRef.current = null
+    applySidebarWidth(finalWidth)
+    setResizingSidebar(false)
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId)
+    }
+    persistSidebarWidth(sidebarWidthRef.current)
+  }
+
+  function resetSidebarWidth() {
+    applySidebarWidth(SIDEBAR_DEFAULT_WIDTH)
+    persistSidebarWidth(sidebarWidthRef.current)
+  }
+
+  function handleSidebarResizerKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+    event.preventDefault()
+    const step = event.shiftKey ? SIDEBAR_KEY_LARGE_STEP : SIDEBAR_KEY_STEP
+    applySidebarWidth(sidebarWidthRef.current + (event.key === 'ArrowRight' ? step : -step))
+    persistSidebarWidth(sidebarWidthRef.current)
+  }
+
+  function applyEditorSplitRatio(ratio: number) {
+    setEditorSplitRatio(clampEditorSplitRatio(ratio))
+  }
+
+  function endEditorResize() {
+    if (!editorSplitRef.current) return
+    editorSplitRef.current = null
+    if (editorResizeFrameRef.current !== null) {
+      cancelAnimationFrame(editorResizeFrameRef.current)
+      editorResizeFrameRef.current = null
+    }
+    const pending = pendingEditorSplitRatioRef.current
+    pendingEditorSplitRatioRef.current = null
+    if (pending !== null) applyEditorSplitRatio(pending)
+    setResizingEditor(false)
+  }
+
+  function handleEditorResizerKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+    event.preventDefault()
+    const step = event.shiftKey ? EDITOR_SPLIT_KEY_LARGE_STEP : EDITOR_SPLIT_KEY_STEP
+    setEditorSplitRatio((current) =>
+      clampEditorSplitRatio(current + (event.key === 'ArrowRight' ? step : -step)),
+    )
+  }
+
   // Apply theme/option updates only when theme or terminalOptions actually
   // change (new sessions already receive the latest values on construction),
   // avoiding spurious resizes on every tab add/remove/reorder.
@@ -1004,8 +1135,8 @@ export function Workbench({
           )
         : [...current, { key, host, session, lastActiveAt: now }],
     )
-    if (!editor) {
-      const placed = placeTab(slotsRef.current, focusedSlot, key)
+    if (!(editorRef.current && editorLayoutRef.current === 'full')) {
+      const placed = placeTab(slotsRef.current, focusedSlotRef.current, key)
       setSlots(placed.slots)
       setFocusedSlot(placed.focusedSlot)
     }
@@ -1023,7 +1154,7 @@ export function Workbench({
         setProjects((previous) => recordProjectVisit(previous, host.id, pendingProject.path))
         scheduleAutoCd(session, pendingProject.path)
       }
-      if (filesDock === 'left') {
+      if (filesDockRef.current === 'left') {
         setSidebar(true)
         chooseSidebarView('files')
       } else {
@@ -2060,11 +2191,17 @@ export function Workbench({
               role="separator"
               aria-orientation="vertical"
               aria-label="调整侧边栏宽度"
-              title="拖动调整侧边栏宽度（双击恢复默认）"
+              aria-valuenow={Math.round(sidebarWidth)}
+              aria-valuemin={SIDEBAR_MIN_WIDTH}
+              aria-valuemax={SIDEBAR_MAX_WIDTH}
+              aria-valuetext={`${Math.round(sidebarWidth)} 像素`}
+              tabIndex={0}
+              title="拖动调整侧边栏宽度（双击恢复默认，方向键微调）"
               onPointerDown={startSidebarResize}
               onPointerMove={moveSidebarResize}
               onPointerUp={endSidebarResize}
               onPointerCancel={endSidebarResize}
+              onKeyDown={handleSidebarResizerKeyDown}
               onDoubleClick={resetSidebarWidth}
             />
           </div>
@@ -2326,7 +2463,12 @@ export function Workbench({
                   role="separator"
                   aria-orientation="vertical"
                   aria-label="调整终端与编辑器分栏宽度"
-                  title="拖动调整终端与编辑器分栏比例（双击恢复均分）"
+                  aria-valuenow={Math.round(editorSplitRatio)}
+                  aria-valuemin={EDITOR_SPLIT_MIN}
+                  aria-valuemax={EDITOR_SPLIT_MAX}
+                  aria-valuetext={`终端 ${Math.round(editorSplitRatio)}% / 编辑器 ${Math.round(100 - editorSplitRatio)}%`}
+                  tabIndex={0}
+                  title="拖动调整终端与编辑器分栏比例（双击恢复均分，方向键微调）"
                   onPointerDown={(event) => {
                     const container = sessionWorkspaceRef.current
                     if (!container) return
@@ -2349,21 +2491,22 @@ export function Workbench({
                     const drag = editorSplitRef.current
                     if (!drag) return
                     const deltaPct = ((event.clientX - drag.startX) / drag.width) * 100
-                    setEditorSplitRatio(Math.min(78, Math.max(22, drag.startRatio + deltaPct)))
+                    pendingEditorSplitRatioRef.current = clampEditorSplitRatio(
+                      drag.startRatio + deltaPct,
+                    )
+                    if (editorResizeFrameRef.current !== null) return
+                    editorResizeFrameRef.current = requestAnimationFrame(() => {
+                      editorResizeFrameRef.current = null
+                      if (pendingEditorSplitRatioRef.current !== null) {
+                        setEditorSplitRatio(pendingEditorSplitRatioRef.current)
+                      }
+                    })
                   }}
-                  onPointerUp={() => {
-                    editorSplitRef.current = null
-                    setResizingEditor(false)
-                  }}
-                  onPointerCancel={() => {
-                    editorSplitRef.current = null
-                    setResizingEditor(false)
-                  }}
-                  onLostPointerCapture={() => {
-                    editorSplitRef.current = null
-                    setResizingEditor(false)
-                  }}
-                  onDoubleClick={() => setEditorSplitRatio(50)}
+                  onPointerUp={endEditorResize}
+                  onPointerCancel={endEditorResize}
+                  onLostPointerCapture={endEditorResize}
+                  onKeyDown={handleEditorResizerKeyDown}
+                  onDoubleClick={() => applyEditorSplitRatio(EDITOR_SPLIT_DEFAULT)}
                 />
               )}
               {editor && (

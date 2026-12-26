@@ -1,4 +1,10 @@
-import { useMemo, type MouseEvent as ReactMouseEvent } from 'react'
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react'
 import { useQuery } from '@tanstack/react-query'
 import {
   ChevronDown,
@@ -32,6 +38,10 @@ export interface HighlightSegment {
   match: boolean
 }
 
+export function canExpandEntry(entry: FileEntry): boolean {
+  return entry.accessible && Boolean(entry.path) && entry.directory && !entry.symlink
+}
+
 export function filterTreeEntriesForSearch(
   entries: readonly FileEntry[],
   hidden: boolean,
@@ -42,7 +52,7 @@ export function filterTreeEntriesForSearch(
   return entries.filter((entry) => {
     if (!hidden && entry.name.startsWith('.')) return false
     if (!trimmedSearch) return true
-    if (entry.directory && !entry.symlink && expanded.has(entry.path)) return true
+    if (canExpandEntry(entry) && expanded.has(entry.path)) return true
     return matchesFileSearch(entry.name, trimmedSearch)
   })
 }
@@ -128,7 +138,15 @@ export interface FileTreeHandlers {
   onChmod: (entry: FileEntry) => void
   onRename: (entry: FileEntry) => void
   onDelete: (entry: FileEntry) => void
-  onContextMenu?: (entry: FileEntry, event: ReactMouseEvent<HTMLDivElement>) => void
+  onContextMenu?: (entry: FileEntry, event: FileTreeContextMenuEvent) => void
+  activePath?: string | null
+  onActivatePath?: (path: string) => void
+}
+
+export interface FileTreeContextMenuEvent {
+  clientX: number
+  clientY: number
+  currentTarget?: HTMLElement | null
 }
 
 function FileTreeRows({
@@ -156,13 +174,16 @@ function FileTreeRows({
     onRename,
     onDelete,
     onContextMenu,
+    activePath,
+    onActivatePath,
   } = handlers
 
   return (
     <>
       {entries.map((entry, index) => {
         const isDir = entry.directory && !entry.symlink
-        const isExpanded = isDir && expanded.has(entry.path)
+        const expandable = canExpandEntry(entry)
+        const isExpanded = expandable && expanded.has(entry.path)
         const decoration = resolveEntryGitDecoration(entry, handlers.gitStatus)
         const gitTitleSuffix = decoration ? `\nGit：${decoration.label}` : ''
         const title = entry.accessible
@@ -178,13 +199,50 @@ function FileTreeRows({
           ? `git-status-${decoration.status}${decoration.isDirectoryBubble ? ' git-dir-bubble' : ''}`
           : ''
         const menuOpenClass = entry.accessible && contextMenuPath === entry.path ? ' context-menu-open' : ''
+        const tabbable = activePath ? activePath === entry.path : level === 0 && index === 0
 
         return (
-          <div className="file-tree-node" key={entry.path || `unsupported-${level}-${index}`}>
+          <div
+            className="file-tree-node"
+            role="none"
+            key={entry.path || `unsupported-${level}-${index}`}
+          >
             <div
               className={`file-row file-tree-row ${!entry.accessible ? 'unsupported' : ''} ${gitClass}${menuOpenClass}`}
               style={{ paddingLeft: `${8 + level * 14}px` }}
+              role="treeitem"
+              aria-level={level + 1}
+              aria-label={entry.symlink ? `${entry.name}（符号链接）` : entry.name}
+              aria-expanded={expandable ? isExpanded : undefined}
+              aria-disabled={!entry.accessible ? true : undefined}
+              tabIndex={tabbable ? 0 : -1}
+              data-tree-path={entry.path}
+              data-tree-directory={expandable ? 'true' : undefined}
               draggable={entry.accessible}
+              onFocus={() => onActivatePath?.(entry.path)}
+              onKeyDown={(event) => {
+                if (
+                  event.target === event.currentTarget &&
+                  (event.key === 'Enter' || event.key === ' ')
+                ) {
+                  if (!entry.accessible) return
+                  event.preventDefault()
+                  if (expandable) onToggleDir(entry.path)
+                  else if (!isDir && !entry.symlink) onEdit(entry.path)
+                  return
+                }
+                if (event.key !== 'F10' || !event.shiftKey) return
+                if (!entry.accessible || !onContextMenu) return
+                event.preventDefault()
+                event.stopPropagation()
+                onActivatePath?.(entry.path)
+                const rect = event.currentTarget.getBoundingClientRect()
+                onContextMenu(entry, {
+                  clientX: rect.left + 8,
+                  clientY: rect.bottom,
+                  currentTarget: event.currentTarget,
+                })
+              }}
               onDragStart={(event) => {
                 if (!entry.accessible) {
                   event.preventDefault()
@@ -203,18 +261,19 @@ function FileTreeRows({
             >
               <button
                 type="button"
+                tabIndex={-1}
                 className="file-open file-tree-open"
                 disabled={!entry.accessible || entry.symlink}
                 title={title}
                 onClick={(event) => {
-                  if (isDir) {
+                  if (expandable) {
                     if (event.detail <= 1) onToggleDir(entry.path)
-                  } else if (!entry.symlink) {
+                  } else if (!isDir && !entry.symlink) {
                     onEdit(entry.path)
                   }
                 }}
                 onDoubleClick={() => {
-                  if (isDir) onSetRoot(entry.path)
+                  if (expandable) onSetRoot(entry.path)
                 }}
               >
                 <span className="file-tree-chevron" aria-hidden="true">
@@ -271,6 +330,7 @@ function FileTreeRows({
                   {onInsertPath && (
                     <button
                       type="button"
+                      tabIndex={-1}
                       className="icon-button"
                       title="写入绝对路径到终端（也可直接拖入终端）"
                       aria-label={`插入路径 ${entry.name}`}
@@ -282,6 +342,7 @@ function FileTreeRows({
                   {onPreview && !entry.symlink && !entry.directory && isRenderablePath(entry.name) && (
                     <button
                       type="button"
+                      tabIndex={-1}
                       className="icon-button"
                       title="预览 Markdown / HTML"
                       aria-label={`预览 ${entry.name}`}
@@ -293,6 +354,7 @@ function FileTreeRows({
                   {isDir && (
                     <button
                       type="button"
+                      tabIndex={-1}
                       className="icon-button"
                       title="设为根目录"
                       aria-label={`设为根目录 ${entry.name}`}
@@ -303,6 +365,7 @@ function FileTreeRows({
                   )}
                   <button
                     type="button"
+                    tabIndex={-1}
                     className="icon-button"
                     title="复制远端路径"
                     aria-label={`复制路径 ${entry.name}`}
@@ -315,6 +378,7 @@ function FileTreeRows({
                       onDownload ? (
                         <button
                           type="button"
+                          tabIndex={-1}
                           className="icon-button"
                           title={`打包下载 ${entry.name}（zip，跳过符号链接）`}
                           aria-label={`打包下载 ${entry.name}`}
@@ -327,6 +391,7 @@ function FileTreeRows({
                           href={api.archiveURL(terminalID, entry.path)}
                           download
                           draggable={false}
+                          tabIndex={-1}
                           className="icon-button"
                           title={`打包下载 ${entry.name}（zip，跳过符号链接）`}
                           aria-label={`打包下载 ${entry.name}`}
@@ -337,6 +402,7 @@ function FileTreeRows({
                     ) : onDownload ? (
                       <button
                         type="button"
+                        tabIndex={-1}
                         className="icon-button"
                         title={`下载 ${entry.name}`}
                         aria-label={`下载 ${entry.name}`}
@@ -349,6 +415,7 @@ function FileTreeRows({
                         href={api.downloadURL(terminalID, entry.path)}
                         download
                         draggable={false}
+                        tabIndex={-1}
                         className="icon-button"
                         title={`下载 ${entry.name}`}
                         aria-label={`下载 ${entry.name}`}
@@ -360,6 +427,7 @@ function FileTreeRows({
                     <>
                       <button
                         type="button"
+                        tabIndex={-1}
                         className="icon-button"
                         title={`修改权限（${entry.mode}）`}
                         aria-label={`修改权限 ${entry.name}`}
@@ -369,6 +437,7 @@ function FileTreeRows({
                       </button>
                       <button
                         type="button"
+                        tabIndex={-1}
                         className="icon-button"
                         title={`重命名（${formatBytes(entry.size)}）`}
                         aria-label={`重命名 ${entry.name}`}
@@ -380,6 +449,7 @@ function FileTreeRows({
                   )}
                   <button
                     type="button"
+                    tabIndex={-1}
                     className="icon-button danger-hover"
                     title="删除"
                     aria-label={`删除 ${entry.name}`}
@@ -391,11 +461,13 @@ function FileTreeRows({
               )}
             </div>
             {isExpanded && (
-              <LazyFileTreeBranch
-                dirPath={entry.path}
-                level={level + 1}
-                handlers={handlers}
-              />
+              <div role="group">
+                <LazyFileTreeBranch
+                  dirPath={entry.path}
+                  level={level + 1}
+                  handlers={handlers}
+                />
+              </div>
             )}
           </div>
         )
@@ -411,7 +483,93 @@ export function FileTreeRoot({
   entries: FileEntry[]
   handlers: FileTreeHandlers
 }) {
-  return <FileTreeRows entries={entries} level={0} handlers={handlers} />
+  const [activePath, setActivePath] = useState<string | null>(null)
+  const treeRef = useRef<HTMLDivElement>(null)
+  const firstPath = entries[0]?.path ?? null
+  const effectiveActivePath = activePath ?? firstPath
+  const treeHandlers = useMemo(
+    () => ({ ...handlers, activePath: effectiveActivePath, onActivatePath: setActivePath }),
+    [handlers, effectiveActivePath],
+  )
+
+  useEffect(() => {
+    if (!activePath) return
+    const root = treeRef.current
+    if (!root) return
+    const items = Array.from(root.querySelectorAll<HTMLElement>('[role="treeitem"]'))
+    if (!items.some((item) => item.dataset.treePath === activePath)) setActivePath(null)
+  }, [activePath, entries, handlers.expanded])
+
+  function handleKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+    const target = event.target as HTMLElement | null
+    const row = target?.closest<HTMLElement>('[role="treeitem"]')
+    const root = treeRef.current
+    if (!row || !root || !root.contains(row)) return
+    const items = Array.from(root.querySelectorAll<HTMLElement>('[role="treeitem"]'))
+    const index = items.indexOf(row)
+    if (index < 0) return
+    const path = row.dataset.treePath ?? ''
+    const isDirectory = row.dataset.treeDirectory === 'true'
+    const expanded = row.getAttribute('aria-expanded') === 'true'
+    const disabled = row.getAttribute('aria-disabled') === 'true'
+    let next: HTMLElement | null = null
+    switch (event.key) {
+      case 'ArrowDown':
+        next = items[index + 1] ?? null
+        break
+      case 'ArrowUp':
+        next = items[index - 1] ?? null
+        break
+      case 'Home':
+        next = items[0] ?? null
+        break
+      case 'End':
+        next = items[items.length - 1] ?? null
+        break
+      case 'ArrowRight':
+        if (!isDirectory || disabled || !path) return
+        event.preventDefault()
+        if (!expanded) {
+          handlers.onToggleDir(path)
+          return
+        }
+        next =
+          row.parentElement?.querySelector<HTMLElement>(
+            ':scope > [role="group"] [role="treeitem"]',
+          ) ?? null
+        break
+      case 'ArrowLeft': {
+        event.preventDefault()
+        if (isDirectory && !disabled && path && expanded) {
+          handlers.onToggleDir(path)
+          return
+        }
+        const group = row.closest('[role="group"]')
+        const parentRow = group?.previousElementSibling
+        if (parentRow instanceof HTMLElement && parentRow.getAttribute('role') === 'treeitem') {
+          next = parentRow
+        }
+        break
+      }
+      default:
+        return
+    }
+    event.preventDefault()
+    next?.focus()
+  }
+
+  return (
+    <div
+      ref={treeRef}
+      className="file-tree"
+      role="tree"
+      aria-label="文件树"
+      onKeyDown={handleKeyDown}
+    >
+      <FileTreeRows entries={entries} level={0} handlers={treeHandlers} />
+    </div>
+  )
 }
 
 function LazyFileTreeBranch({
@@ -426,6 +584,7 @@ function LazyFileTreeBranch({
   const listing = useQuery({
     queryKey: ['files', handlers.terminalID, dirPath],
     queryFn: ({ signal }) => api.files(handlers.terminalID, dirPath, signal),
+    enabled: Boolean(dirPath),
     retry: false,
     staleTime: 15000,
   })
@@ -454,6 +613,7 @@ function LazyFileTreeBranch({
     handlers.ascending,
   ])
 
+  if (!dirPath) return null
   if (listing.isPending) {
     return (
       <div className="file-tree-status" style={{ paddingLeft: `${24 + level * 14}px` }}>
