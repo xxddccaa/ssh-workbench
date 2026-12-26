@@ -490,32 +490,99 @@ func TestReplaceBinarySyncsAndInstallsStagedFile(t *testing.T) {
 }
 
 func TestWindowsReplacementBackupPath(t *testing.T) {
-	directory := t.TempDir()
-	target := filepath.Join(directory, "sshw.exe")
 	fixed := time.Unix(1700000000, 123)
-	if got := windowsReplacementBackupPath(target, 42, fixed); got != target+".old" {
-		t.Fatalf("missing .old should use default backup path, got %q", got)
+	uniquePath := func(target string) string {
+		return fmt.Sprintf("%s.old.%d.%d", target, 42, fixed.UnixNano())
 	}
-	if err := os.WriteFile(target+".old", []byte("stale"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if got := windowsReplacementBackupPath(target, 42, fixed); got != target+".old" {
-		t.Fatalf("removable .old should use default backup path, got %q", got)
-	}
-	if _, err := os.Stat(target + ".old"); !os.IsNotExist(err) {
-		t.Fatalf("default .old was not removed: %v", err)
-	}
-	// A non-empty directory cannot be removed by os.Remove, mirroring a locked .old file.
-	if err := os.Mkdir(target+".old", 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(target+".old", "locked"), []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	want := fmt.Sprintf("%s.old.%d.%d", target, 42, fixed.UnixNano())
-	if got := windowsReplacementBackupPath(target, 42, fixed); got != want {
-		t.Fatalf("locked .old should use unique backup path, got %q want %q", got, want)
-	}
+
+	t.Run("missing default backup", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "sshw.exe")
+		if got := windowsReplacementBackupPath(target, 42, fixed); got != target+".old" {
+			t.Fatalf("missing .old should use default backup path, got %q", got)
+		}
+		if _, err := os.Lstat(target + ".old"); !os.IsNotExist(err) {
+			t.Fatalf("missing .old should not be created, stat err = %v", err)
+		}
+	})
+
+	t.Run("regular default backup is removed", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "sshw.exe")
+		if err := os.WriteFile(target+".old", []byte("stale"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := windowsReplacementBackupPath(target, 42, fixed); got != target+".old" {
+			t.Fatalf("removable .old should use default backup path, got %q", got)
+		}
+		if _, err := os.Lstat(target + ".old"); !os.IsNotExist(err) {
+			t.Fatalf("default .old was not removed: %v", err)
+		}
+	})
+
+	t.Run("empty directory is preserved", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "sshw.exe")
+		if err := os.Mkdir(target+".old", 0o700); err != nil {
+			t.Fatal(err)
+		}
+		want := uniquePath(target)
+		if got := windowsReplacementBackupPath(target, 42, fixed); got != want {
+			t.Fatalf("empty .old directory should use unique backup path, got %q want %q", got, want)
+		}
+		info, err := os.Lstat(target + ".old")
+		if err != nil || !info.IsDir() {
+			t.Fatalf("expected empty .old directory to remain, info=%v err=%v", info, err)
+		}
+		entries, err := os.ReadDir(target + ".old")
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("expected empty .old directory to stay empty, entries=%v err=%v", entries, err)
+		}
+	})
+
+	t.Run("non-empty directory is preserved", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "sshw.exe")
+		if err := os.Mkdir(target+".old", 0o700); err != nil {
+			t.Fatal(err)
+		}
+		locked := filepath.Join(target+".old", "locked")
+		if err := os.WriteFile(locked, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		want := uniquePath(target)
+		if got := windowsReplacementBackupPath(target, 42, fixed); got != want {
+			t.Fatalf("locked .old should use unique backup path, got %q want %q", got, want)
+		}
+		if content, err := os.ReadFile(locked); err != nil || string(content) != "x" {
+			t.Fatalf("locked directory content changed: %q, %v", content, err)
+		}
+	})
+
+	t.Run("symlink is preserved", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink creation requires elevated privileges on Windows")
+		}
+		root := t.TempDir()
+		target := filepath.Join(root, "sshw.exe")
+		linkTarget := filepath.Join(root, "target.dat")
+		if err := os.WriteFile(linkTarget, []byte("target"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(linkTarget, target+".old"); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		want := uniquePath(target)
+		if got := windowsReplacementBackupPath(target, 42, fixed); got != want {
+			t.Fatalf("symlink .old should use unique backup path, got %q want %q", got, want)
+		}
+		info, err := os.Lstat(target + ".old")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("expected .old to remain a symbolic link, mode = %v", info.Mode())
+		}
+		if content, err := os.ReadFile(linkTarget); err != nil || string(content) != "target" {
+			t.Fatalf("symlink target changed: %q, %v", content, err)
+		}
+	})
 }
 
 func TestCleanupStaleWindowsBackups(t *testing.T) {
@@ -576,6 +643,7 @@ func TestUpgradeRunningServerHint(t *testing.T) {
 		goos     string
 		pid      int
 		managed  bool
+		dataDir  string
 		contains []string
 		excludes []string
 	}{
@@ -584,29 +652,34 @@ func TestUpgradeRunningServerHint(t *testing.T) {
 			goos:     "darwin",
 			pid:      123,
 			managed:  true,
+			dataDir:  "/custom/data",
 			contains: []string{"PID 123", "LaunchAgent", "launchctl kickstart -k gui/$(id -u)/com.sshworkbench.sshw"},
+			excludes: []string{"sshw stop", "--data-dir"},
 		},
 		{
 			name:     "linux systemd user service",
 			goos:     "linux",
 			pid:      456,
 			managed:  true,
+			dataDir:  "/custom/data",
 			contains: []string{"PID 456", "systemd", "systemctl --user restart sshw.service"},
+			excludes: []string{"sshw stop", "--data-dir"},
 		},
 		{
 			name:     "darwin ordinary daemon",
 			goos:     "darwin",
 			pid:      789,
 			managed:  false,
-			contains: []string{"PID 789", "停止", "原启动参数"},
-			excludes: []string{"launchctl"},
+			contains: []string{"PID 789", "停止", "sshw stop", "原启动参数"},
+			excludes: []string{"launchctl", "--data-dir"},
 		},
 		{
-			name:     "linux ordinary daemon",
+			name:     "linux ordinary daemon with custom data dir",
 			goos:     "linux",
 			pid:      321,
 			managed:  false,
-			contains: []string{"PID 321", "停止", "原启动参数"},
+			dataDir:  "relative-data",
+			contains: []string{"PID 321", "停止", "sshw stop --data-dir relative-data", "原启动参数"},
 			excludes: []string{"systemctl"},
 		},
 		{
@@ -614,13 +687,13 @@ func TestUpgradeRunningServerHint(t *testing.T) {
 			goos:     "windows",
 			pid:      0,
 			managed:  false,
-			contains: []string{"原启动参数"},
+			contains: []string{"sshw stop", "原启动参数"},
 			excludes: []string{"launchctl", "systemctl"},
 		},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			hint := upgradeRunningServerHint(testCase.goos, testCase.pid, testCase.managed)
+			hint := upgradeRunningServerHint(testCase.goos, testCase.pid, testCase.managed, testCase.dataDir)
 			for _, want := range testCase.contains {
 				if !strings.Contains(hint, want) {
 					t.Fatalf("hint %q missing %q", hint, want)
@@ -662,26 +735,19 @@ func TestAutostartMatchesPID(t *testing.T) {
 
 func TestUpgradeProbeDataDir(t *testing.T) {
 	directory := t.TempDir()
-	configured := filepath.Join(directory, "custom-data")
-	if got := upgradeProbeDataDir(configured); got != configured {
-		t.Fatalf("explicit data dir = %q, want %q", got, configured)
+	explicit := []string{
+		filepath.Join(directory, "custom-data"),
+		"relative-upgrade-data",
+		" relative-upgrade-data ",
+		"   ",
 	}
-	relative := "relative-upgrade-data"
-	wantAbsolute := filepath.Join(mustWorkingDirectory(t), relative)
-	if got := upgradeProbeDataDir(relative); got != wantAbsolute {
-		t.Fatalf("relative data dir = %q, want %q", got, wantAbsolute)
+	for _, configured := range explicit {
+		if got := upgradeProbeDataDir(configured); got != configured {
+			t.Fatalf("explicit data dir = %q, want %q", got, configured)
+		}
 	}
 	defaultDir := upgradeProbeDataDir("")
 	if filepath.Base(defaultDir) != "ssh-workbench" {
 		t.Fatalf("default data dir = %q, want ssh-workbench suffix", defaultDir)
 	}
-}
-
-func mustWorkingDirectory(t *testing.T) string {
-	t.Helper()
-	directory, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return directory
 }

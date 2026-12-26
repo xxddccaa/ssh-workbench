@@ -183,6 +183,54 @@ func TestEnsurePrivateLogFile(t *testing.T) {
 	if string(content) != "readonly-log-content" {
 		t.Fatalf("read-only log content changed: %q", content)
 	}
+
+	symlinkTarget := filepath.Join(root, "symlink-target.log")
+	if err := os.WriteFile(symlinkTarget, []byte("symlink-target-content"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(symlinkTarget, 0644); err != nil {
+		t.Fatal(err)
+	}
+	symlinkLog := filepath.Join(root, "sshw.log")
+	if err := os.Symlink(symlinkTarget, symlinkLog); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePrivateLogFile(symlinkLog); err == nil {
+		t.Fatal("expected symbolic link log path to be rejected")
+	}
+	info, err = os.Lstat(symlinkLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("log path is no longer a symbolic link: %v", info.Mode())
+	}
+	info, err = os.Stat(symlinkTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0644 {
+		t.Fatalf("symlink target mode changed to %o, want 644", mode)
+	}
+	content, err = os.ReadFile(symlinkTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "symlink-target-content" {
+		t.Fatalf("symlink target content changed: %q", content)
+	}
+
+	danglingTarget := filepath.Join(root, "missing-symlink-target.log")
+	danglingLog := filepath.Join(root, "dangling.log")
+	if err := os.Symlink(danglingTarget, danglingLog); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePrivateLogFile(danglingLog); err == nil {
+		t.Fatal("expected dangling symbolic link log path to be rejected")
+	}
+	if _, err := os.Lstat(danglingTarget); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dangling symlink target should not be created, stat err = %v", err)
+	}
 }
 
 func TestInstallLaunchAgentPlistRollsBackOnFailure(t *testing.T) {

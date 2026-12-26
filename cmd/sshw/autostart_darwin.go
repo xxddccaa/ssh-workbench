@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const launchAgentLabel = "com.sshworkbench.sshw"
@@ -89,22 +90,27 @@ func ensurePrivateLogFile(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	if info, err := os.Stat(path); err == nil {
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("log path is not a regular file: %s", path)
-		}
-		return os.Chmod(path, 0600)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	file, err := os.OpenFile(path, os.O_RDONLY|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if err != nil {
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.EMLINK) {
+			return fmt.Errorf("log path must not be a symbolic link: %s", path)
+		}
 		return err
 	}
-	if err := file.Close(); err != nil {
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
 		return err
 	}
-	return os.Chmod(path, 0600)
+	if !info.Mode().IsRegular() {
+		_ = file.Close()
+		return fmt.Errorf("log path is not a regular file: %s", path)
+	}
+	if err := file.Chmod(0600); err != nil {
+		_ = file.Close()
+		return err
+	}
+	return file.Close()
 }
 
 func installLaunchAgentPlist(plistPath string, data []byte, operations launchAgentOperations) error {

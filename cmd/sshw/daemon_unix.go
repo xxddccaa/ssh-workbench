@@ -25,6 +25,36 @@ var daemonReadyTimeout = 15 * time.Second
 
 var daemonTerminateGrace = 2 * time.Second
 
+func daemonTestDurationOverride(name string) (time.Duration, bool) {
+	base := filepath.Base(os.Args[0])
+	if !strings.HasSuffix(base, ".test") && !strings.HasSuffix(base, ".test.exe") {
+		return 0, false
+	}
+	raw := os.Getenv(name)
+	if raw == "" {
+		return 0, false
+	}
+	parsed, err := time.ParseDuration(raw)
+	if err != nil || parsed <= 0 {
+		return 0, false
+	}
+	return parsed, true
+}
+
+func currentDaemonReadyTimeout() time.Duration {
+	if override, ok := daemonTestDurationOverride("SSHW_TEST_DAEMON_READY_TIMEOUT"); ok {
+		return override
+	}
+	return daemonReadyTimeout
+}
+
+func currentDaemonTerminateGrace() time.Duration {
+	if override, ok := daemonTestDurationOverride("SSHW_TEST_DAEMON_TERMINATE_GRACE"); ok {
+		return override
+	}
+	return daemonTerminateGrace
+}
+
 func initDaemonChild() (func(daemonMessage), bool) {
 	isChild := os.Getenv(daemonChildEnv) == "1"
 	fdText := os.Getenv(daemonReadyPipeEnv)
@@ -102,7 +132,7 @@ func spawnDaemon(dataDir string, arguments []string) (daemonMessage, int, string
 		results <- readResult{data: data, err: readErr}
 	}()
 
-	timer := time.NewTimer(daemonReadyTimeout)
+	timer := time.NewTimer(currentDaemonReadyTimeout())
 	defer timer.Stop()
 	select {
 	case result := <-results:
@@ -138,32 +168,47 @@ func terminateDaemonProcess(cmd *exec.Cmd) error {
 	if cmd == nil || cmd.Process == nil {
 		return nil
 	}
-	done := make(chan struct{})
+	waitResult := make(chan error, 1)
 	go func() {
-		_ = cmd.Wait()
-		close(done)
+		waitResult <- cmd.Wait()
 	}()
+	grace := currentDaemonTerminateGrace()
+	waitForExit := func() (bool, error) {
+		select {
+		case waitErr := <-waitResult:
+			if cmd.ProcessState == nil {
+				if waitErr == nil {
+					waitErr = errors.New("process wait returned without exit state")
+				}
+				return false, fmt.Errorf("process wait failed without exit state: %w", waitErr)
+			}
+			return true, nil
+		case <-time.After(grace):
+			return false, nil
+		}
+	}
+
 	signalErr := cmd.Process.Signal(syscall.SIGTERM)
 	if signalErr == nil || errors.Is(signalErr, os.ErrProcessDone) {
-		select {
-		case <-done:
+		if reaped, waitErr := waitForExit(); reaped {
 			return nil
-		case <-time.After(daemonTerminateGrace):
+		} else if waitErr != nil {
+			return waitErr
 		}
 	}
 	killErr := cmd.Process.Kill()
 	if killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
-		select {
-		case <-done:
+		if reaped, waitErr := waitForExit(); reaped {
 			return nil
-		case <-time.After(daemonTerminateGrace):
-			return fmt.Errorf("SIGKILL failed: %w", killErr)
+		} else if waitErr != nil {
+			return fmt.Errorf("SIGKILL failed: %w: %v", killErr, waitErr)
 		}
+		return fmt.Errorf("SIGKILL failed: %w", killErr)
 	}
-	select {
-	case <-done:
+	if reaped, waitErr := waitForExit(); reaped {
 		return nil
-	case <-time.After(daemonTerminateGrace):
-		return errors.New("process exit was not confirmed within the final grace period")
+	} else if waitErr != nil {
+		return waitErr
 	}
+	return errors.New("process exit was not confirmed within the final grace period")
 }

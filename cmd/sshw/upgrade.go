@@ -140,7 +140,7 @@ func upgradeCommand(arguments []string) error {
 	if probeDirectory := upgradeProbeDataDir(*dataDir); probeDirectory != "" {
 		if response, running := runningServerStatus(probeDirectory); running {
 			managed := runningServerManagedByAutostart(response.PID)
-			fmt.Println(upgradeRunningServerHint(runtime.GOOS, response.PID, managed))
+			fmt.Println(upgradeRunningServerHint(runtime.GOOS, response.PID, managed, *dataDir))
 		}
 	}
 	return nil
@@ -155,11 +155,8 @@ func upgradeDefaultDataDir() (string, error) {
 }
 
 func upgradeProbeDataDir(configured string) string {
-	if trimmed := strings.TrimSpace(configured); trimmed != "" {
-		if absolute, err := filepath.Abs(trimmed); err == nil {
-			return absolute
-		}
-		return trimmed
+	if configured != "" {
+		return configured
 	}
 	resolved, err := upgradeDefaultDataDir()
 	if err != nil {
@@ -180,7 +177,7 @@ func autostartMatchesPID(state autostartState, pid int) bool {
 	return pid > 0 && state.Loaded && state.PID > 0 && state.PID == pid
 }
 
-func upgradeRunningServerHint(goos string, pid int, managedByAutostart bool) string {
+func upgradeRunningServerHint(goos string, pid int, managedByAutostart bool, dataDir string) string {
 	pidText := ""
 	if pid > 0 {
 		pidText = fmt.Sprintf(" (PID %d)", pid)
@@ -193,7 +190,11 @@ func upgradeRunningServerHint(goos string, pid int, managedByAutostart bool) str
 			return fmt.Sprintf("检测到后台服务仍在运行%s，且由 systemd 用户服务托管。请重启服务以应用新版本：systemctl --user restart sshw.service", pidText)
 		}
 	}
-	return fmt.Sprintf("检测到后台服务仍在运行%s。请先停止该进程（如 `sshw stop`），再使用原启动参数重新启动以应用新版本。", pidText)
+	stopCommand := "sshw stop"
+	if dataDir != "" {
+		stopCommand = fmt.Sprintf("sshw stop --data-dir %s", dataDir)
+	}
+	return fmt.Sprintf("检测到后台服务仍在运行%s。请先停止该进程（如 `%s`），再使用原启动参数重新启动以应用新版本。", pidText, stopCommand)
 }
 
 func verifyArchiveChecksumDigest(actualHex string, sumsBytes []byte, archiveName string) error {
@@ -726,6 +727,15 @@ func replaceBinary(target, stagedPath string) error {
 
 func windowsReplacementBackupPath(target string, pid int, now time.Time) string {
 	defaultBackup := target + ".old"
+	info, err := os.Lstat(defaultBackup)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return defaultBackup
+	case err != nil:
+		return fmt.Sprintf("%s.old.%d.%d", target, pid, now.UnixNano())
+	case !info.Mode().IsRegular():
+		return fmt.Sprintf("%s.old.%d.%d", target, pid, now.UnixNano())
+	}
 	if err := os.Remove(defaultBackup); err == nil || errors.Is(err, os.ErrNotExist) {
 		return defaultBackup
 	}
