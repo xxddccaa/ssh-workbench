@@ -310,21 +310,25 @@ export function replaceEditorValuePreservingView(
 ): boolean {
   const model = editor.getModel()
   if (!model) return false
+  const currentValue = model.getValue()
+  if (currentValue === value) return false
   const counts = countLineEndings(value)
   const currentEOL = model.getEOL()
   const nextEOL = targetLineEnding(counts, currentEOL)
   const normalizedValue = normalizeLineEndings(value, nextEOL, counts)
-  if (currentEOL === nextEOL && model.getValue() === normalizedValue) return false
+  if (currentEOL === nextEOL && currentValue === normalizedValue) return false
 
   const viewState = editor.saveViewState()
   model.pushStackElement()
   let changed = false
-  if (model.getEOL() !== nextEOL) {
+  let modelValue = currentValue
+  if (currentEOL !== nextEOL) {
     model.pushEOL(nextEOL === '\r\n' ? EOL_CRLF : EOL_LF)
     model.pushStackElement()
+    modelValue = model.getValue()
     changed = true
   }
-  const change = computeMinimalTextChange(model.getValue(), normalizedValue)
+  const change = computeMinimalTextChange(modelValue, normalizedValue)
   if (change) {
     const start = model.getPositionAt(change.startOffset)
     const end = model.getPositionAt(change.endOffset)

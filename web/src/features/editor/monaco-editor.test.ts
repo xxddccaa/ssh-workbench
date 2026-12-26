@@ -306,6 +306,8 @@ describe('monaco-editor external value updates', () => {
     expect(changed).toBe(true)
     expect(editor.setValue).not.toHaveBeenCalled()
     expect(editor.saveViewState).toHaveBeenCalledTimes(1)
+    expect(model.getValue).toHaveBeenCalledTimes(1)
+    expect(model.getEOL).toHaveBeenCalledTimes(1)
     expect(model.pushStackElement).toHaveBeenCalledTimes(2)
     expect(model.pushEOL).not.toHaveBeenCalled()
     expect(model.pushEditOperations).toHaveBeenCalledWith(
@@ -322,7 +324,7 @@ describe('monaco-editor external value updates', () => {
     expect(editor.restoreViewState).toHaveBeenCalledWith(viewState)
   })
 
-  it('skips edit operations and view restoration when the model already matches', () => {
+  it('returns before EOL parsing when typing feeds back the model value', () => {
     const model = {
       getValue: vi.fn(() => 'unchanged'),
       getEOL: vi.fn(() => '\n'),
@@ -344,6 +346,8 @@ describe('monaco-editor external value updates', () => {
     )
 
     expect(changed).toBe(false)
+    expect(model.getValue).toHaveBeenCalledTimes(1)
+    expect(model.getEOL).not.toHaveBeenCalled()
     expect(model.pushStackElement).not.toHaveBeenCalled()
     expect(model.pushEOL).not.toHaveBeenCalled()
     expect(model.pushEditOperations).not.toHaveBeenCalled()
