@@ -195,6 +195,68 @@ export function languageOf(path: string): string {
   return extensionLanguages[extension] ?? 'plaintext'
 }
 
+export interface MinimalTextChange {
+  startOffset: number
+  endOffset: number
+  text: string
+}
+
+export function computeMinimalTextChange(current: string, next: string): MinimalTextChange | null {
+  if (current === next) return null
+  const sharedLength = Math.min(current.length, next.length)
+  let prefixLength = 0
+  while (
+    prefixLength < sharedLength &&
+    current.charCodeAt(prefixLength) === next.charCodeAt(prefixLength)
+  ) {
+    prefixLength += 1
+  }
+  let suffixLength = 0
+  while (
+    suffixLength < sharedLength - prefixLength &&
+    current.charCodeAt(current.length - 1 - suffixLength) ===
+      next.charCodeAt(next.length - 1 - suffixLength)
+  ) {
+    suffixLength += 1
+  }
+  return {
+    startOffset: prefixLength,
+    endOffset: current.length - suffixLength,
+    text: next.slice(prefixLength, next.length - suffixLength),
+  }
+}
+
+export function replaceEditorValuePreservingView(
+  editor: monaco.editor.IStandaloneCodeEditor,
+  value: string,
+): boolean {
+  const model = editor.getModel()
+  if (!model) return false
+  const change = computeMinimalTextChange(model.getValue(), value)
+  if (!change) return false
+  const viewState = editor.saveViewState()
+  const start = model.getPositionAt(change.startOffset)
+  const end = model.getPositionAt(change.endOffset)
+  model.pushEditOperations(
+    [],
+    [
+      {
+        range: {
+          startLineNumber: start.lineNumber,
+          startColumn: start.column,
+          endLineNumber: end.lineNumber,
+          endColumn: end.column,
+        },
+        text: change.text,
+        forceMoveMarkers: true,
+      },
+    ],
+    () => null,
+  )
+  if (viewState) editor.restoreViewState(viewState)
+  return true
+}
+
 export default function MonacoEditor({
   path,
   value,
@@ -262,7 +324,7 @@ export default function MonacoEditor({
     }
   }, [path])
   useEffect(() => {
-    if (editor.current && editor.current.getValue() !== value) editor.current.setValue(value)
+    if (editor.current) replaceEditorValuePreservingView(editor.current, value)
   }, [value])
   useEffect(() => {
     monaco.editor.setTheme(theme === 'dark' ? 'vs-dark' : 'vs')

@@ -2,6 +2,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { TransferDrawer } from './transfer-drawer'
+import type { DownloadTask } from './use-downloads'
 import type { Transfer } from './use-transfers'
 
 function renderDrawer(transfers: Transfer[]) {
@@ -23,6 +24,34 @@ function makeTransfer(overrides: Partial<Transfer> & Pick<Transfer, 'id' | 'name
     directory: '/srv/app',
     size: 1024,
     percent: 40,
+    ...overrides,
+  }
+}
+
+function renderDownloads(downloads: DownloadTask[]) {
+  return renderToStaticMarkup(
+    createElement(TransferDrawer, {
+      transfers: [],
+      downloads,
+      onCancel: vi.fn(),
+      onRetry: vi.fn(),
+      onClear: vi.fn(),
+      onClose: vi.fn(),
+    }),
+  )
+}
+
+function makeDownload(
+  overrides: Partial<DownloadTask> & Pick<DownloadTask, 'id' | 'name' | 'status'>,
+): DownloadTask {
+  return {
+    terminalID: 't1',
+    host: 'web-1',
+    path: '/srv/data.bin',
+    kind: 'file',
+    loadedBytes: 0,
+    totalBytes: 1024,
+    percent: null,
     ...overrides,
   }
 }
@@ -69,5 +98,31 @@ describe('TransferDrawer upload action controls', () => {
     ])
     expect(uploadingHtml).toContain('aria-label="取消上传 active.txt"')
     expect(uploadingHtml).not.toContain('重试上传')
+  })
+})
+
+describe('TransferDrawer download states', () => {
+  it('renders handoff downloads with a clear label and non-error state', () => {
+    const html = renderDownloads([
+      makeDownload({ id: 'dl-1', name: 'backup.tar.gz', status: 'handoff' }),
+    ])
+    expect(html).toContain('已交给浏览器下载')
+    expect(html).toContain('transfer-state handoff')
+    expect(html).not.toContain('transfer-state error')
+    expect(html).not.toContain('失败')
+    expect(html).not.toContain('已完成')
+    expect(html).not.toContain('取消下载')
+    expect(html).toContain('button-spacer')
+  })
+
+  it('keeps done and error download labels distinct from handoff', () => {
+    const doneHtml = renderDownloads([makeDownload({ id: 'dl-2', name: 'a.txt', status: 'done' })])
+    expect(doneHtml).toContain('已完成')
+
+    const errorHtml = renderDownloads([
+      makeDownload({ id: 'dl-3', name: 'b.txt', status: 'error', error: '下载失败' }),
+    ])
+    expect(errorHtml).toContain('transfer-state error')
+    expect(errorHtml).toContain('失败')
   })
 })

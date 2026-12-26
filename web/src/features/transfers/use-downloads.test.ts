@@ -7,6 +7,7 @@ import {
   createDownloadManager,
   executeDownload,
   fallbackDownloadName,
+  isTerminalDownloadStatus,
   parseContentDispositionFilename,
   parseContentLength,
   type DownloadTask,
@@ -96,6 +97,14 @@ describe('use-downloads helpers', () => {
     expect(fallbackDownloadName('/srv/logs/', 'archive')).toBe('logs.zip')
     expect(fallbackDownloadName('/srv/bundle.zip', 'archive')).toBe('bundle.zip')
     expect(fallbackDownloadName('/', 'archive')).toBe('archive.zip')
+  })
+
+  it('treats handoff as a terminal download status', () => {
+    expect(isTerminalDownloadStatus('downloading')).toBe(false)
+    expect(isTerminalDownloadStatus('done')).toBe(true)
+    expect(isTerminalDownloadStatus('handoff')).toBe(true)
+    expect(isTerminalDownloadStatus('error')).toBe(true)
+    expect(isTerminalDownloadStatus('cancelled')).toBe(true)
   })
 })
 
@@ -358,7 +367,7 @@ describe('executeDownload & createDownloadManager', () => {
     )
 
     expect(result).toEqual({
-      status: 'done',
+      status: 'handoff',
       name: 'backup.tar.gz',
       loadedBytes: 0,
       totalBytes: largeSize,
@@ -400,7 +409,7 @@ describe('executeDownload & createDownloadManager', () => {
 
     await waitUntil(() => manager.pendingCount() === 0)
     const [task] = manager.getTasks()
-    expect(task.status).toBe('done')
+    expect(task.status).toBe('handoff')
     expect(task.name).toBe('dump.sql.gz')
     expect(task.totalBytes).toBe(largeSize)
     expect(task.loadedBytes).toBe(0)
@@ -480,14 +489,13 @@ describe('executeDownload & createDownloadManager', () => {
       getReader: vi.fn(),
     })
 
-    // User cancels file picker -> status 'cancelled' and stream cancelled without fallback.
+    // User cancels the post-response file picker -> 'cancelled' and stream cancelled without fallback.
     const cancelBody = createBody()
     const saveDirectURLOnCancel = vi.fn()
     const cancelledResult = await executeDownload(
       {
         url: '/api/v1/terminals/t1/download?path=%2Ftmp%2Fbig.bin',
         fallbackName: 'big.bin',
-        expectedSize: 1024,
         signal: new AbortController().signal,
       },
       {
@@ -537,7 +545,7 @@ describe('executeDownload & createDownloadManager', () => {
         saveDirectURL: saveDirectURLOnFallback,
       },
     )
-    expect(fallbackResult.status).toBe('done')
+    expect(fallbackResult.status).toBe('handoff')
     expect(fallbackBody.cancel).toHaveBeenCalledTimes(1)
     expect(saveDirectURLOnFallback).toHaveBeenCalledWith(
       '/api/v1/terminals/t1/download?path=%2Ftmp%2Fbig.bin',
@@ -576,6 +584,177 @@ describe('executeDownload & createDownloadManager', () => {
     expect(abortResult.status).toBe('cancelled')
     expect(writable.abort).toHaveBeenCalledTimes(1)
     expect(writable.close).not.toHaveBeenCalled()
+  })
+
+  it('opens showSaveFilePicker before fetching archive downloads and streams into the picked file', async () => {
+    const events: string[] = []
+    const written: Uint8Array[] = []
+    const writable = {
+      write: vi.fn(async (chunk: Uint8Array<ArrayBuffer>) => {
+        written.push(new Uint8Array(chunk))
+      }),
+      close: vi.fn(async () => undefined),
+      abort: vi.fn(async () => undefined),
+    }
+    const fetchImpl = vi.fn(async () => {
+      events.push('fetch')
+      return new Response(streamFromChunks([new Uint8Array([1, 2, 3])]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/zip' },
+      })
+    })
+    const showSaveFilePicker = vi.fn(async () => {
+      events.push('picker')
+      expect(fetchImpl).not.toHaveBeenCalled()
+      return {
+        createWritable: vi.fn(async () => {
+          events.push('createWritable')
+          return writable
+        }),
+      }
+    })
+    const saveDirectURL = vi.fn()
+    const createObjectURL = vi.fn(() => 'blob:should-not-exist')
+
+    const result = await executeDownload(
+      {
+        url: '/api/v1/terminals/t1/archive?path=%2Fopt%2Fproject',
+        fallbackName: 'project.zip',
+        contentType: 'application/zip',
+        signal: new AbortController().signal,
+      },
+      {
+        fetchImpl,
+        showSaveFilePicker,
+        createObjectURL,
+        saveDirectURL,
+      },
+    )
+
+    expect(result).toEqual({
+      status: 'done',
+      name: 'project.zip',
+      loadedBytes: 3,
+      totalBytes: null,
+      percent: null,
+    })
+    expect(showSaveFilePicker).toHaveBeenCalledWith({ suggestedName: 'project.zip' })
+    expect(events).toEqual(['picker', 'fetch', 'createWritable'])
+    expect(written.map((chunk) => Array.from(chunk))).toEqual([[1, 2, 3]])
+    expect(writable.close).toHaveBeenCalledTimes(1)
+    expect(createObjectURL).not.toHaveBeenCalled()
+    expect(saveDirectURL).not.toHaveBeenCalled()
+  })
+
+  it('opens showSaveFilePicker before fetching known large files and cancels without requesting when dismissed', async () => {
+    const largeSize = 300 * 1024 * 1024
+    const fetchImpl = vi.fn()
+    const saveDirectURL = vi.fn()
+    const showSaveFilePicker = vi.fn(async () => {
+      expect(fetchImpl).not.toHaveBeenCalled()
+      throw new DOMException('User cancelled', 'AbortError')
+    })
+
+    const result = await executeDownload(
+      {
+        url: '/api/v1/terminals/t1/download?path=%2Ftmp%2Fvideo.mp4',
+        fallbackName: 'video.mp4',
+        expectedSize: largeSize,
+        signal: new AbortController().signal,
+      },
+      { fetchImpl, showSaveFilePicker, saveDirectURL },
+    )
+
+    expect(result).toEqual({
+      status: 'cancelled',
+      name: 'video.mp4',
+      loadedBytes: 0,
+      totalBytes: largeSize,
+      percent: null,
+    })
+    expect(showSaveFilePicker).toHaveBeenCalledWith({ suggestedName: 'video.mp4' })
+    expect(fetchImpl).not.toHaveBeenCalled()
+    expect(saveDirectURL).not.toHaveBeenCalled()
+  })
+
+  it('falls back to a handoff without fetching when the pre-fetch picker rejects for large files or archives', async () => {
+    const largeSize = 300 * 1024 * 1024
+    const fetchImpl = vi.fn()
+    const saveDirectURL = vi.fn()
+    const showSaveFilePicker = vi.fn(async () => {
+      expect(fetchImpl).not.toHaveBeenCalled()
+      throw new Error('Must be handling a user gesture to show a file picker.')
+    })
+
+    const largeResult = await executeDownload(
+      {
+        url: '/api/v1/terminals/t1/download?path=%2Ftmp%2Fbackup.tar',
+        fallbackName: 'backup.tar',
+        expectedSize: largeSize,
+        signal: new AbortController().signal,
+      },
+      { fetchImpl, showSaveFilePicker, saveDirectURL },
+    )
+    expect(largeResult).toEqual({
+      status: 'handoff',
+      name: 'backup.tar',
+      loadedBytes: 0,
+      totalBytes: largeSize,
+      percent: null,
+    })
+    expect(saveDirectURL).toHaveBeenLastCalledWith(
+      '/api/v1/terminals/t1/download?path=%2Ftmp%2Fbackup.tar',
+      'backup.tar',
+    )
+
+    const archiveResult = await executeDownload(
+      {
+        url: '/api/v1/terminals/t1/archive?path=%2Fopt%2Fbig',
+        fallbackName: 'big.zip',
+        kind: 'archive',
+        signal: new AbortController().signal,
+      },
+      { fetchImpl, showSaveFilePicker, saveDirectURL },
+    )
+    expect(archiveResult).toEqual({
+      status: 'handoff',
+      name: 'big.zip',
+      loadedBytes: 0,
+      totalBytes: null,
+      percent: null,
+    })
+    expect(saveDirectURL).toHaveBeenLastCalledWith(
+      '/api/v1/terminals/t1/archive?path=%2Fopt%2Fbig',
+      'big.zip',
+    )
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('does not create a writable when a preopened picker download fails with an HTTP error', async () => {
+    const createWritable = vi.fn()
+    const result = await executeDownload(
+      {
+        url: '/api/v1/terminals/t1/archive?path=%2Fopt%2Ftoo-large',
+        fallbackName: 'too-large.zip',
+        kind: 'archive',
+        signal: new AbortController().signal,
+      },
+      {
+        fetchImpl: vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({ error: { code: 'archive_too_large', message: '目录超过打包大小限制。' } }),
+              { status: 413, headers: { 'Content-Type': 'application/json' } },
+            ),
+        ),
+        showSaveFilePicker: vi.fn(async () => ({ createWritable })),
+        saveDirectURL: vi.fn(),
+      },
+    )
+
+    expect(result.status).toBe('error')
+    expect(result.error).toBe('目录超过打包大小限制。')
+    expect(createWritable).not.toHaveBeenCalled()
   })
 
   it('cancels the response reader and aborts writable when writable.write throws a non-abort error', async () => {
@@ -735,7 +914,7 @@ describe('executeDownload & createDownloadManager', () => {
 
     const result = await executeDownload(
       {
-        url: '/api/v1/terminals/t1/archive?path=%2Fopt%2Fbig',
+        url: '/api/v1/terminals/t1/download?path=%2Fopt%2Fbig',
         fallbackName: 'fallback.zip',
         signal: new AbortController().signal,
       },
@@ -765,7 +944,7 @@ describe('executeDownload & createDownloadManager', () => {
     )
 
     expect(result).toEqual({
-      status: 'done',
+      status: 'handoff',
       name: 'folder.zip',
       loadedBytes: 0,
       totalBytes: null,
@@ -779,7 +958,7 @@ describe('executeDownload & createDownloadManager', () => {
     expect(createObjectURL).not.toHaveBeenCalled()
     expect(saveObjectURL).not.toHaveBeenCalled()
     expect(saveDirectURL).toHaveBeenCalledWith(
-      '/api/v1/terminals/t1/archive?path=%2Fopt%2Fbig',
+      '/api/v1/terminals/t1/download?path=%2Fopt%2Fbig',
       'folder.zip',
     )
     expect(events).toEqual([
@@ -974,7 +1153,43 @@ describe('executeDownload & createDownloadManager', () => {
     expect(onError).not.toHaveBeenCalled()
   })
 
-  it('clearFinished removes done/error/cancelled tasks and keeps active downloads', async () => {
+  it('tracks archive handoff as a terminal task that clearFinished removes', async () => {
+    const fetchImpl = vi.fn()
+    const saveDirectURL = vi.fn()
+    const showSaveFilePicker = vi.fn(async () => {
+      throw new Error('File picker unavailable')
+    })
+    const manager = createDownloadManager({
+      fetchImpl,
+      showSaveFilePicker,
+      saveDirectURL,
+      createID: () => 'handoff-1',
+    })
+
+    manager.start({ terminalID: 't1', host: 'h1', path: '/opt/project', kind: 'archive' })
+    await waitUntil(() => manager.getTasks()[0]?.status === 'handoff')
+
+    expect(manager.getTasks()[0]).toMatchObject({
+      id: 'handoff-1',
+      name: 'project.zip',
+      kind: 'archive',
+      status: 'handoff',
+    })
+    expect(manager.pendingCount()).toBe(0)
+    expect(manager.pending('t1')).toBe(false)
+    expect(fetchImpl).not.toHaveBeenCalled()
+    expect(showSaveFilePicker).toHaveBeenCalledWith({ suggestedName: 'project.zip' })
+    expect(saveDirectURL).toHaveBeenCalledWith(
+      '/api/v1/terminals/t1/archive?path=%2Fopt%2Fproject',
+      'project.zip',
+    )
+
+    manager.clearFinished()
+    expect(manager.getTasks()).toEqual([])
+    manager.dispose()
+  })
+
+  it('clearFinished removes done/handoff/error/cancelled tasks and keeps active downloads', async () => {
     const pendingGate = deferred<Response>()
     const fetchImpl: typeof fetch = vi.fn(async (input) => {
       const url = String(input)
@@ -1039,6 +1254,7 @@ describe('executeDownload & createDownloadManager', () => {
       { id: '2', terminalID: 't', host: 'h', path: '/b', name: 'b', kind: 'file', loadedBytes: 1, totalBytes: 1, percent: 100, status: 'done' },
       { id: '3', terminalID: 't', host: 'h', path: '/c', name: 'c', kind: 'file', loadedBytes: 0, totalBytes: null, percent: null, status: 'error', error: 'fail' },
       { id: '4', terminalID: 't', host: 'h', path: '/d', name: 'd', kind: 'archive', loadedBytes: 5, totalBytes: null, percent: null, status: 'cancelled' },
+      { id: '5', terminalID: 't', host: 'h', path: '/e', name: 'e', kind: 'file', loadedBytes: 0, totalBytes: 10, percent: null, status: 'handoff' },
     ]
     expect(clearFinishedDownloads(sample).map((task) => task.id)).toEqual(['1'])
 

@@ -1,6 +1,24 @@
-import { lazy, Suspense, useCallback, useEffect, useState, type FormEvent } from 'react'
+import {
+  Component,
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useState,
+  type ErrorInfo,
+  type FormEvent,
+  type ReactNode,
+} from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowRight, LoaderCircle, LockKeyhole, ShieldCheck, Terminal } from 'lucide-react'
+import {
+  ArrowRight,
+  CircleAlert,
+  LoaderCircle,
+  LockKeyhole,
+  RefreshCw,
+  ShieldCheck,
+  Terminal,
+} from 'lucide-react'
 import { api, messageOf, setCSRF } from '../shared/api/client'
 import type { AuthState } from '../shared/api/types'
 import { useNotice } from '../shared/ui/notices'
@@ -87,7 +105,96 @@ function initialTheme(): 'dark' | 'light' {
   }
 }
 
+export function isChunkLoadError(error: unknown): boolean {
+  if (error === null || error === undefined) return false
+  const record = typeof error === 'object' ? (error as { name?: unknown; message?: unknown }) : null
+  const name = typeof record?.name === 'string' ? record.name : ''
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'string'
+        ? error
+        : typeof record?.message === 'string'
+          ? record.message
+          : ''
+  return (
+    name === 'ChunkLoadError' ||
+    /chunkloaderror|failed to fetch dynamically imported module|importing a module script failed|error loading dynamically imported module|loading chunk [\w-]+ failed/i.test(
+      `${name} ${message}`,
+    )
+  )
+}
+
+interface ErrorBoundaryProps {
+  children: ReactNode
+  onReload?: () => void
+}
+
+interface ErrorBoundaryState {
+  hasError: boolean
+  chunkError: boolean
+}
+
+export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
+  state: ErrorBoundaryState = { hasError: false, chunkError: false }
+
+  static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
+    return { hasError: true, chunkError: isChunkLoadError(error) }
+  }
+
+  componentDidCatch(error: unknown, info: ErrorInfo) {
+    console.error('工作区界面发生异常', error, info.componentStack)
+  }
+
+  private reload = () => {
+    if (this.props.onReload) {
+      this.props.onReload()
+      return
+    }
+    if (typeof window !== 'undefined') window.location.reload()
+  }
+
+  render() {
+    if (!this.state.hasError) return this.props.children
+    return <ErrorFallback chunkError={this.state.chunkError} onReload={this.reload} />
+  }
+}
+
+export function ErrorFallback({
+  chunkError,
+  onReload,
+}: {
+  chunkError: boolean
+  onReload: () => void
+}) {
+  return (
+    <div className="startup" role="alert">
+      <span className="brand-mark large">
+        <CircleAlert size={26} />
+      </span>
+      <h1>{chunkError ? '页面需要刷新' : '界面遇到了一点问题'}</h1>
+      <p>
+        {chunkError
+          ? '应用已更新或网络中断，当前页面引用的旧资源已失效。请刷新页面重新加载工作区。'
+          : '界面渲染时出现异常，后台会话不会因此丢失。请刷新页面重试。'}
+      </p>
+      <button type="button" className="button primary" onClick={onReload}>
+        <RefreshCw size={16} />
+        刷新页面
+      </button>
+    </div>
+  )
+}
+
 export function Application() {
+  return (
+    <ErrorBoundary>
+      <ApplicationContent />
+    </ErrorBoundary>
+  )
+}
+
+function ApplicationContent() {
   const [theme, setTheme] = useState(initialTheme)
   const queries = useQueryClient()
   const notice = useNotice()

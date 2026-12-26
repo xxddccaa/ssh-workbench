@@ -1,9 +1,17 @@
+import { createElement, type ReactElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AuthState } from '../shared/api/types'
 
 vi.stubGlobal('location', { hash: '', pathname: '/', search: '' })
 
-const { AUTH_POLL_INTERVAL_MS, startAuthPolling } = await import('./application')
+const {
+  AUTH_POLL_INTERVAL_MS,
+  ErrorBoundary,
+  ErrorFallback,
+  isChunkLoadError,
+  startAuthPolling,
+} = await import('./application')
 
 interface FakeDocument {
   visibilityState: DocumentVisibilityState
@@ -292,5 +300,63 @@ describe('startAuthPolling', () => {
     doc.emitVisibilityChange('visible')
     await flushMicrotasks()
     expect(fetchAuth).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('ErrorBoundary', () => {
+  it('classifies stale lazy chunk failures and ordinary render errors', () => {
+    expect(isChunkLoadError({ name: 'ChunkLoadError', message: 'Loading chunk 42 failed.' })).toBe(true)
+    expect(
+      isChunkLoadError(
+        new TypeError(
+          'Failed to fetch dynamically imported module: http://127.0.0.1/assets/workbench-abc.js',
+        ),
+      ),
+    ).toBe(true)
+    expect(isChunkLoadError('Importing a module script failed.')).toBe(true)
+    expect(isChunkLoadError(new Error('render exploded'))).toBe(false)
+    expect(isChunkLoadError(null)).toBe(false)
+  })
+
+  it('renders children normally and shows a friendly fallback with a reload button after an error', () => {
+    const onReload = vi.fn()
+    const boundary = new ErrorBoundary({
+      children: createElement('div', null, 'workspace'),
+      onReload,
+    })
+    expect(renderToStaticMarkup(boundary.render() as ReactElement)).toContain('workspace')
+
+    boundary.state = ErrorBoundary.getDerivedStateFromError(
+      new Error('Failed to fetch dynamically imported module: /assets/workbench.js'),
+    )
+    expect(boundary.state).toEqual({ hasError: true, chunkError: true })
+    const chunkElement = boundary.render() as ReactElement<{
+      chunkError: boolean
+      onReload: () => void
+    }>
+    const chunkHtml = renderToStaticMarkup(chunkElement)
+    expect(chunkHtml).toContain('role="alert"')
+    expect(chunkHtml).toContain('旧资源已失效')
+    expect(chunkHtml).toContain('刷新页面')
+    chunkElement.props.onReload()
+
+    boundary.state = ErrorBoundary.getDerivedStateFromError(new Error('render exploded'))
+    expect(boundary.state).toEqual({ hasError: true, chunkError: false })
+    const renderHtml = renderToStaticMarkup(
+      createElement(ErrorFallback, { chunkError: false, onReload }),
+    )
+    expect(renderHtml).toContain('界面渲染时出现异常')
+    expect(renderHtml).toContain('刷新页面')
+    expect(onReload).toHaveBeenCalledTimes(1)
+  })
+
+  it('logs caught render errors without throwing', () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const boundary = new ErrorBoundary({ children: null })
+    expect(() =>
+      boundary.componentDidCatch(new Error('boom'), { componentStack: '\n at Workbench' }),
+    ).not.toThrow()
+    expect(consoleError).toHaveBeenCalled()
+    consoleError.mockRestore()
   })
 })

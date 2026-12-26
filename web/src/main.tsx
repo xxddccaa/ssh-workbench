@@ -3,7 +3,6 @@ import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { Application } from './app/application'
 import { Notices } from './shared/ui/notices'
-import '@xterm/xterm/css/xterm.css'
 import './shared/styles/app.css'
 
 const queries = new QueryClient({
