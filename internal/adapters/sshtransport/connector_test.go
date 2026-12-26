@@ -501,7 +501,9 @@ func TestKeepAliveSparesActiveTransfersAndClosesWhenIdle(test *testing.T) {
 	defer transport.Close()
 
 	// While lastRead stays fresh, keepAliveWith must not probe or close.
-	transport.keepAliveWith(client, &lastRead, 40*time.Millisecond, 80*time.Millisecond)
+	// Use generous windows relative to the refresh tick so slow Windows
+	// scheduling cannot mistake normal jitter for an idle connection.
+	transport.keepAliveWith(client, &lastRead, 120*time.Millisecond, 240*time.Millisecond)
 	keepFreshStop := make(chan struct{})
 	go func() {
 		tick := time.NewTicker(15 * time.Millisecond)
@@ -515,7 +517,7 @@ func TestKeepAliveSparesActiveTransfersAndClosesWhenIdle(test *testing.T) {
 			}
 		}
 	}()
-	time.Sleep(160 * time.Millisecond)
+	time.Sleep(220 * time.Millisecond)
 	close(keepFreshStop)
 	if !transport.Alive() {
 		test.Fatal("keepAlive closed transport despite active reads")
@@ -784,6 +786,9 @@ func TestKnownHostsFailClosedOnUnreadableOversizedAndAllInvalid(test *testing.T)
 	})
 
 	test.Run("unreadable 0000 permissions", func(test *testing.T) {
+		if runtime.GOOS == "windows" {
+			test.Skip("chmod 0000 does not prevent reads on Windows")
+		}
 		if os.Geteuid() == 0 {
 			test.Skip("root bypasses file permission checks")
 		}

@@ -92,6 +92,7 @@ func writeLocalSSHConfig(t *testing.T, content string) string {
 		t.Fatalf("write config: %v", err)
 	}
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	return home
 }
 
@@ -532,11 +533,13 @@ Host key-or-agent
 }
 
 func TestLocalSSHConfigListResolveAndApply(t *testing.T) {
-	// Uses t.Setenv("HOME", ...); never call t.Parallel().
+	// Uses t.Setenv("HOME"/"USERPROFILE", ...); never call t.Parallel().
 	ctx := context.Background()
 
 	t.Run("missing local config returns empty list", func(t *testing.T) {
-		t.Setenv("HOME", t.TempDir())
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
 		svc := New(hosts.New(newMemoryHostRepo()), true, true)
 		list, err := svc.ListHosts()
 		if err != nil {
@@ -553,6 +556,7 @@ func TestLocalSSHConfigListResolveAndApply(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
 		svc := New(hosts.New(newMemoryHostRepo()), true, true)
 		if _, err := svc.ListHosts(); faultCode(err) != "invalid_ssh_config" {
 			t.Fatalf("expected invalid_ssh_config, got %v", err)

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -401,6 +402,12 @@ func TestLocalGitStatusHelpersAndHardening(test *testing.T) {
 }
 
 func TestProbeLocalGitStatusBlocksFSMonitorHook(test *testing.T) {
+	if runtime.GOOS == "windows" {
+		test.Skip("POSIX #!/bin/sh fsmonitor hook is not supported on Windows")
+	}
+	if _, err := exec.LookPath("/bin/sh"); err != nil {
+		test.Skip("/bin/sh not available")
+	}
 	if _, err := exec.LookPath("git"); err != nil {
 		test.Skip("git not installed")
 	}
@@ -468,6 +475,12 @@ func TestProbeLocalGitStatusBlocksFSMonitorHook(test *testing.T) {
 }
 
 func TestProbeLocalGitStatusTruncation(test *testing.T) {
+	if runtime.GOOS == "windows" {
+		test.Skip("POSIX /bin/sh fake git script is not supported on Windows")
+	}
+	if _, err := exec.LookPath("/bin/sh"); err != nil {
+		test.Skip("/bin/sh not available")
+	}
 	// Verify runLocalCommandLimited cancels only the child context and preserves parent context.
 	parentCtx, parentCancel := context.WithCancel(context.Background())
 	defer parentCancel()
