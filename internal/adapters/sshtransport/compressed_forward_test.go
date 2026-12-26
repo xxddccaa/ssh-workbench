@@ -3,6 +3,9 @@ package sshtransport
 import (
 	"context"
 	"net"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -94,6 +97,24 @@ func TestBuildCompressedSSHArgs(test *testing.T) {
 			{Host: hosts.Profile{ID: "sshcfg:-oProxyCommand=bad", Hostname: "1.2.3.4", Port: 22, AuthMode: hosts.AuthAuto}},
 			{Host: hosts.Profile{ID: "h4", Hostname: "1.2.3.4", Port: 22, Username: "bad user", AuthMode: hosts.AuthKey}},
 			{Host: hosts.Profile{ID: "h5", Hostname: "1.2.3.4", Port: 22, IdentityFile: "/tmp/a\nb", AuthMode: hosts.AuthKey}},
+			{
+				Host:        hosts.Profile{ID: "inline-key", Hostname: "1.2.3.4", Port: 22, Username: "root", AuthMode: hosts.AuthAuto},
+				Credentials: connections.Credentials{PrivateKey: "-----BEGIN OPENSSH PRIVATE KEY-----"},
+			},
+			{
+				Host:        hosts.Profile{ID: "inline-passphrase", Hostname: "1.2.3.4", Port: 22, Username: "root", AuthMode: hosts.AuthKey},
+				Credentials: connections.Credentials{Passphrase: "secret"},
+			},
+			{
+				Host: hosts.Profile{
+					ID:            "multi-identity",
+					Hostname:      "1.2.3.4",
+					Port:          22,
+					Username:      "root",
+					AuthMode:      hosts.AuthKey,
+					IdentityFiles: []string{"/home/u/.ssh/id_ed25519", "/home/u/.ssh/id_rsa"},
+				},
+			},
 		}
 		for i, target := range cases {
 			if args, ok := buildCompressedSSHArgs(target, 54323, 8080); ok {
@@ -220,5 +241,159 @@ func TestCompressedForwarderRejectsIPv6Target(test *testing.T) {
 	<-done
 	if got := accepted.Load(); got != 1 {
 		test.Fatalf("expected exactly one relay connection for IPv4 target, got %d", got)
+	}
+}
+
+func TestBuildCompressedSSHArgsWithAgentOption(test *testing.T) {
+	target := connections.Target{Host: hosts.Profile{
+		ID:            "single-identity",
+		Hostname:      "example.internal",
+		Port:          2222,
+		Username:      "deploy",
+		AuthMode:      hosts.AuthKey,
+		IdentityFiles: []string{"/home/u/.ssh/id_ed25519"},
+	}}
+	if _, ok := buildCompressedSSHArgs(target, 54321, 8125); !ok {
+		test.Fatal("expected host with a single IdentityFiles entry to remain eligible")
+	}
+
+	args, ok := buildCompressedSSHArgsWithAgent(target, 54321, 8125, false)
+	if !ok {
+		test.Fatal("expected valid args with agent disallowed")
+	}
+	foundIdentityOption := false
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "-o" && args[i+1] == "IdentityAgent=none" {
+			foundIdentityOption = true
+		}
+	}
+	if !foundIdentityOption {
+		test.Fatalf("missing IdentityAgent=none in %v", args)
+	}
+	if len(args) < 2 || args[len(args)-2] != "--" || args[len(args)-1] != "example.internal" {
+		test.Fatalf("IdentityAgent option must precede destination: %v", args)
+	}
+
+	allowArgs, ok := buildCompressedSSHArgsWithAgent(target, 54321, 8125, true)
+	if !ok {
+		test.Fatal("expected valid args with agent allowed")
+	}
+	for i := 0; i+1 < len(allowArgs); i++ {
+		if allowArgs[i] == "-o" && allowArgs[i+1] == "IdentityAgent=none" {
+			test.Fatalf("unexpected IdentityAgent=none when agent allowed: %v", allowArgs)
+		}
+	}
+}
+
+func TestCompressedForwardChildEnvFiltersAgentOnly(test *testing.T) {
+	base := []string{"PATH=/usr/bin", "SSH_AUTH_SOCK=/tmp/agent.sock", "HOME=/home/u", "ssh_auth_sock=/tmp/other.sock", "SSH_AUTH_SOCK="}
+	filtered := compressedForwardChildEnv(base, false)
+	want := []string{"PATH=/usr/bin", "HOME=/home/u"}
+	if !slices.Equal(filtered, want) {
+		test.Fatalf("filtered environment = %v, want %v", filtered, want)
+	}
+	if len(base) != 5 || base[1] != "SSH_AUTH_SOCK=/tmp/agent.sock" {
+		test.Fatalf("input environment was mutated: %v", base)
+	}
+	if inherited := compressedForwardChildEnv(base, true); inherited != nil {
+		test.Fatalf("allowAgent=true should inherit parent environment, got %v", inherited)
+	}
+}
+
+func TestCompressedForwarderAgentIsolation(test *testing.T) {
+	if runtime.GOOS == "windows" {
+		test.Skip("POSIX shell fixture")
+	}
+	cases := []struct {
+		name            string
+		allowAgent      bool
+		wantAgentEnv    bool
+		wantIdentityOpt bool
+	}{
+		{name: "agent disallowed strips env and sets IdentityAgent=none", allowAgent: false, wantAgentEnv: false, wantIdentityOpt: true},
+		{name: "agent allowed keeps environment and default agent", allowAgent: true, wantAgentEnv: true, wantIdentityOpt: false},
+	}
+	for _, tc := range cases {
+		test.Run(tc.name, func(test *testing.T) {
+			dir := test.TempDir()
+			envCapture := filepath.Join(dir, "env.txt")
+			argsCapture := filepath.Join(dir, "args.txt")
+			script := filepath.Join(dir, "ssh")
+			content := "#!/bin/sh\nenv > \"$SSHW_TEST_ENV_CAPTURE\"\nprintf '%s\\n' \"$@\" > \"$SSHW_TEST_ARGS_CAPTURE\"\nprintf 'debug1: Entering interactive session.\\n' >&2\nexec sleep 30\n"
+			if err := os.WriteFile(script, []byte(content), 0755); err != nil {
+				test.Fatal(err)
+			}
+			test.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			test.Setenv("SSH_AUTH_SOCK", "/tmp/sshw-agent.sock")
+			test.Setenv("SSHW_TEST_ENV_CAPTURE", envCapture)
+			test.Setenv("SSHW_TEST_ARGS_CAPTURE", argsCapture)
+
+			connector := &Connector{options: Options{AllowAgent: tc.allowAgent}}
+			shared := &lease{closed: make(chan struct{})}
+			target := connections.Target{
+				Host:   hosts.Profile{ID: "sshcfg:alias", Hostname: "10.0.0.9", Port: 22, AuthMode: hosts.AuthAuto},
+				Shared: shared,
+			}
+			forwarder, ok := connector.tryOpenCompressedForwarder(context.Background(), target, 8080)
+			if !ok || forwarder == nil {
+				test.Fatal("expected compressed forwarder using fake ssh")
+			}
+			defer forwarder.Close()
+
+			envData, err := os.ReadFile(envCapture)
+			if err != nil {
+				test.Fatalf("fake ssh did not capture environment: %v", err)
+			}
+			gotAgentEnv := strings.Contains(string(envData), "SSH_AUTH_SOCK=/tmp/sshw-agent.sock")
+			if gotAgentEnv != tc.wantAgentEnv {
+				test.Fatalf("SSH_AUTH_SOCK present=%v, want %v\n%s", gotAgentEnv, tc.wantAgentEnv, envData)
+			}
+			argsData, err := os.ReadFile(argsCapture)
+			if err != nil {
+				test.Fatalf("fake ssh did not capture args: %v", err)
+			}
+			gotIdentityOpt := strings.Contains(string(argsData), "IdentityAgent=none")
+			if gotIdentityOpt != tc.wantIdentityOpt {
+				test.Fatalf("IdentityAgent=none present=%v, want %v\n%s", gotIdentityOpt, tc.wantIdentityOpt, argsData)
+			}
+		})
+	}
+}
+
+func TestCompressedForwarderCloseIsBoundedWhenExitedNeverCloses(test *testing.T) {
+	fwd := &compressedForwarder{
+		closed:       make(chan struct{}),
+		exited:       make(chan struct{}),
+		closeTimeout: 80 * time.Millisecond,
+	}
+	start := time.Now()
+	done := make(chan struct{})
+	go func() {
+		_ = fwd.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		test.Fatal("Close blocked forever waiting for exited channel")
+	}
+	if elapsed := time.Since(start); elapsed < 60*time.Millisecond {
+		test.Fatalf("Close returned before bounded timeout: %v", elapsed)
+	}
+	select {
+	case <-fwd.Done():
+	default:
+		test.Fatal("Close did not mark forwarder done after timeout")
+	}
+
+	exited := make(chan struct{})
+	close(exited)
+	quick := &compressedForwarder{closed: make(chan struct{}), exited: exited, closeTimeout: time.Second}
+	quickStart := time.Now()
+	if err := quick.Close(); err != nil {
+		test.Fatal(err)
+	}
+	if elapsed := time.Since(quickStart); elapsed > 500*time.Millisecond {
+		test.Fatalf("Close waited after exited was already closed: %v", elapsed)
 	}
 }

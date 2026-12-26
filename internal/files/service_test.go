@@ -96,15 +96,15 @@ func (m *mockRemote) Open(filename string) (io.ReadCloser, error) {
 	}
 	return io.NopCloser(bytes.NewReader(data)), nil
 }
-func (m *mockRemote) Create(string) (io.WriteCloser, error)           { return nil, errors.New("unused") }
-func (m *mockRemote) Rename(string, string) error                     { return nil }
-func (m *mockRemote) Replace(string, string) error                    { return nil }
-func (m *mockRemote) Remove(string) error                             { return nil }
-func (m *mockRemote) RemoveDirectory(string) error                    { return nil }
-func (m *mockRemote) Mkdir(string) error                              { return nil }
-func (m *mockRemote) Chmod(string, fs.FileMode) error                 { return nil }
-func (m *mockRemote) PreserveAttributes(string, fs.FileInfo) error    { return nil }
-func (m *mockRemote) Close() error                                    { m.closed.Store(true); return nil }
+func (m *mockRemote) Create(string) (io.WriteCloser, error)        { return nil, errors.New("unused") }
+func (m *mockRemote) Rename(string, string) error                  { return nil }
+func (m *mockRemote) Replace(string, string) error                 { return nil }
+func (m *mockRemote) Remove(string) error                          { return nil }
+func (m *mockRemote) RemoveDirectory(string) error                 { return nil }
+func (m *mockRemote) Mkdir(string) error                           { return nil }
+func (m *mockRemote) Chmod(string, fs.FileMode) error              { return nil }
+func (m *mockRemote) PreserveAttributes(string, fs.FileInfo) error { return nil }
+func (m *mockRemote) Close() error                                 { m.closed.Store(true); return nil }
 
 type mockConnector struct {
 	opens   atomic.Int32
@@ -254,15 +254,15 @@ func (m *archiveErrorRemote) Open(filename string) (io.ReadCloser, error) {
 	}
 	return io.NopCloser(bytes.NewReader(data)), nil
 }
-func (m *archiveErrorRemote) Create(string) (io.WriteCloser, error)           { return nil, errors.New("unused") }
-func (m *archiveErrorRemote) Rename(string, string) error                     { return nil }
-func (m *archiveErrorRemote) Replace(string, string) error                    { return nil }
-func (m *archiveErrorRemote) Remove(string) error                             { return nil }
-func (m *archiveErrorRemote) RemoveDirectory(string) error                    { return nil }
-func (m *archiveErrorRemote) Mkdir(string) error                              { return nil }
-func (m *archiveErrorRemote) Chmod(string, fs.FileMode) error                 { return nil }
-func (m *archiveErrorRemote) PreserveAttributes(string, fs.FileInfo) error    { return nil }
-func (m *archiveErrorRemote) Close() error                                    { return nil }
+func (m *archiveErrorRemote) Create(string) (io.WriteCloser, error)        { return nil, errors.New("unused") }
+func (m *archiveErrorRemote) Rename(string, string) error                  { return nil }
+func (m *archiveErrorRemote) Replace(string, string) error                 { return nil }
+func (m *archiveErrorRemote) Remove(string) error                          { return nil }
+func (m *archiveErrorRemote) RemoveDirectory(string) error                 { return nil }
+func (m *archiveErrorRemote) Mkdir(string) error                           { return nil }
+func (m *archiveErrorRemote) Chmod(string, fs.FileMode) error              { return nil }
+func (m *archiveErrorRemote) PreserveAttributes(string, fs.FileInfo) error { return nil }
+func (m *archiveErrorRemote) Close() error                                 { return nil }
 
 type toggleFailWriter struct {
 	fail atomic.Bool
@@ -2107,5 +2107,178 @@ func TestSaveDocumentMixedLineEndingsRequireExplicitLF(test *testing.T) {
 	want := "\ufeffalpha\nbeta\ngamma\ndelta"
 	if got := string(remote.files["/workspace/mixed.txt"]); got != want {
 		test.Fatalf("unexpected saved bytes: got %q, want %q", got, want)
+	}
+}
+
+type archiveRecheckRemote struct {
+	*archiveErrorRemote
+	lstatInfos map[string]fs.FileInfo
+	lstatErrs  map[string]error
+	opened     []string
+}
+
+func (m *archiveRecheckRemote) Lstat(name string) (fs.FileInfo, error) {
+	if err, ok := m.lstatErrs[name]; ok && err != nil {
+		return nil, err
+	}
+	if info, ok := m.lstatInfos[name]; ok && info != nil {
+		return info, nil
+	}
+	return m.archiveErrorRemote.Lstat(name)
+}
+
+func (m *archiveRecheckRemote) Open(name string) (io.ReadCloser, error) {
+	m.opened = append(m.opened, name)
+	return m.archiveErrorRemote.Open(name)
+}
+
+func TestWalkTreeAndArchiveSkipSpecialFiles(test *testing.T) {
+	remote := &archiveRecheckRemote{
+		archiveErrorRemote: &archiveErrorRemote{
+			dirItems: map[string][]fs.FileInfo{
+				"/workspace/dir": {
+					fakeFileInfo{name: "keep.txt", size: 5, mode: 0644},
+					fakeFileInfo{name: "pipe", mode: fs.ModeNamedPipe | 0600},
+					fakeFileInfo{name: "socket", mode: fs.ModeSocket | 0600},
+					fakeFileInfo{name: "zero", mode: fs.ModeDevice | fs.ModeCharDevice | 0666},
+					fakeFileInfo{name: "sub", mode: fs.ModeDir | 0755},
+				},
+				"/workspace/dir/sub": {
+					fakeFileInfo{name: "inner.txt", size: 3, mode: 0644},
+				},
+			},
+			openFiles: map[string][]byte{
+				"/workspace/dir/keep.txt":      []byte("hello"),
+				"/workspace/dir/sub/inner.txt": []byte("in!"),
+				// Even when bytes exist at a special path, it must never be opened.
+				"/workspace/dir/pipe": []byte("must-not-stream"),
+			},
+		},
+	}
+	service := newUploadTestService(remote)
+	defer service.Close()
+
+	var usage Usage
+	entries, err := walkTree(context.Background(), remote, "/workspace/dir", &usage)
+	if err != nil {
+		test.Fatalf("walkTree failed: %v", err)
+	}
+	if usage.Files != 2 || usage.Bytes != 8 || usage.Directories != 1 || usage.Symlinks != 0 {
+		test.Fatalf("unexpected usage for directory with special files: %+v", usage)
+	}
+	scanned := make(map[string]bool)
+	for _, entry := range entries {
+		scanned[entry.relative] = true
+	}
+	for _, skipped := range []string{"pipe", "socket", "zero"} {
+		if scanned[skipped] {
+			test.Fatalf("walkTree included special file %q in entries: %+v", skipped, entries)
+		}
+	}
+	for _, want := range []string{"keep.txt", "sub", "sub/inner.txt"} {
+		if !scanned[want] {
+			test.Fatalf("walkTree missed regular entry %q: %+v", want, entries)
+		}
+	}
+
+	inspected, err := service.Inspect(context.Background(), "owner", "term-1", "/workspace/dir")
+	if err != nil {
+		test.Fatalf("Inspect failed: %v", err)
+	}
+	if inspected.Files != 2 || inspected.Bytes != 8 || inspected.Directories != 1 || inspected.Symlinks != 0 {
+		test.Fatalf("Inspect counted special files: %+v", inspected)
+	}
+
+	var zipped bytes.Buffer
+	if err := service.Archive(context.Background(), "owner", "term-1", "/workspace/dir", func(string) io.Writer { return &zipped }); err != nil {
+		test.Fatalf("Archive failed: %v", err)
+	}
+	reader, err := zip.NewReader(bytes.NewReader(zipped.Bytes()), int64(zipped.Len()))
+	if err != nil {
+		test.Fatalf("invalid zip: %v", err)
+	}
+	names := make([]string, 0, len(reader.File))
+	for _, file := range reader.File {
+		names = append(names, file.Name)
+	}
+	wantNames := []string{"dir/keep.txt", "dir/sub/", "dir/sub/inner.txt"}
+	if strings.Join(names, ",") != strings.Join(wantNames, ",") {
+		test.Fatalf("unexpected archive entries: %v, want %v", names, wantNames)
+	}
+	for _, opened := range remote.opened {
+		switch opened {
+		case "/workspace/dir/pipe", "/workspace/dir/socket", "/workspace/dir/zero":
+			test.Fatalf("Archive opened special file %q", opened)
+		}
+	}
+}
+
+func TestArchiveLstatRecheckSkipsSwappedFiles(test *testing.T) {
+	cases := []struct {
+		name         string
+		lstatInfo    fs.FileInfo
+		lstatErr     error
+		wantSwapFile bool
+	}{
+		{name: "replaced by symlink", lstatInfo: fakeFileInfo{name: "swap.txt", mode: fs.ModeSymlink | 0777}},
+		{name: "replaced by fifo", lstatInfo: fakeFileInfo{name: "swap.txt", mode: fs.ModeNamedPipe | 0600}},
+		{name: "removed before open", lstatErr: fs.ErrNotExist},
+		{name: "still regular", lstatInfo: fakeFileInfo{name: "swap.txt", mode: 0644}, wantSwapFile: true},
+	}
+	for _, tc := range cases {
+		test.Run(tc.name, func(test *testing.T) {
+			remote := &archiveRecheckRemote{
+				archiveErrorRemote: &archiveErrorRemote{
+					dirItems: map[string][]fs.FileInfo{
+						"/workspace/dir": {
+							fakeFileInfo{name: "keep.txt", size: 2, mode: 0644},
+							fakeFileInfo{name: "swap.txt", size: 5, mode: 0644},
+						},
+					},
+					openFiles: map[string][]byte{
+						"/workspace/dir/keep.txt": []byte("ok"),
+						"/workspace/dir/swap.txt": []byte("value"),
+					},
+				},
+				lstatInfos: map[string]fs.FileInfo{
+					"/workspace/dir/keep.txt": fakeFileInfo{name: "keep.txt", size: 2, mode: 0644},
+					"/workspace/dir/swap.txt": tc.lstatInfo,
+				},
+				lstatErrs: map[string]error{
+					"/workspace/dir/swap.txt": tc.lstatErr,
+				},
+			}
+			service := newUploadTestService(remote)
+			defer service.Close()
+
+			var zipped bytes.Buffer
+			if err := service.Archive(context.Background(), "owner", "term-1", "/workspace/dir", func(string) io.Writer { return &zipped }); err != nil {
+				test.Fatalf("Archive failed: %v", err)
+			}
+			reader, err := zip.NewReader(bytes.NewReader(zipped.Bytes()), int64(zipped.Len()))
+			if err != nil {
+				test.Fatalf("invalid zip: %v", err)
+			}
+			names := make([]string, 0, len(reader.File))
+			for _, file := range reader.File {
+				names = append(names, file.Name)
+			}
+			want := []string{"dir/keep.txt"}
+			if tc.wantSwapFile {
+				want = append(want, "dir/swap.txt")
+			}
+			if strings.Join(names, ",") != strings.Join(want, ",") {
+				test.Fatalf("unexpected archive entries: %v, want %v", names, want)
+			}
+			openedSwap := false
+			for _, opened := range remote.opened {
+				if opened == "/workspace/dir/swap.txt" {
+					openedSwap = true
+				}
+			}
+			if openedSwap != tc.wantSwapFile {
+				test.Fatalf("swap.txt opened=%v, want %v (opened=%v)", openedSwap, tc.wantSwapFile, remote.opened)
+			}
+		})
 	}
 }

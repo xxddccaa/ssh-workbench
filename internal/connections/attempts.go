@@ -25,6 +25,7 @@ const (
 	promptLifetime    = 3 * time.Minute
 	finishedRetention = 2 * time.Minute
 	attemptLimit      = 32
+	finishedLimit     = 128
 	questionLimit     = 8
 	answerLimit       = 4096
 )
@@ -73,17 +74,20 @@ type Attempt struct {
 }
 
 type attempt struct {
-	view    Attempt
-	owner   string
-	changed chan struct{}
-	answers chan Answer
-	cancel  context.CancelFunc
+	view        Attempt
+	owner       string
+	changed     chan struct{}
+	answers     chan Answer
+	cancel      context.CancelFunc
+	finishedSeq uint64
+	expiry      *time.Timer
 }
 
 type Attempts struct {
-	mu       sync.Mutex
-	ctx      context.Context
-	attempts map[string]*attempt
+	mu          sync.Mutex
+	ctx         context.Context
+	attempts    map[string]*attempt
+	finishedSeq uint64
 }
 
 func NewAttempts(ctx context.Context) *Attempts {
@@ -147,12 +151,64 @@ func (registry *Attempts) finish(item *attempt, ctx context.Context, result any,
 		item.view.Error = fault.As(err)
 	}
 	registry.signalLocked(item)
+	registry.markFinishedLocked(item)
+	registry.scheduleExpiryLocked(item)
+	registry.evictFinishedLocked()
+}
+
+func (registry *Attempts) markFinishedLocked(item *attempt) {
+	if item.finishedSeq != 0 || item.view.State == AttemptConnecting || item.view.State == AttemptPrompt {
+		return
+	}
+	registry.finishedSeq++
+	item.finishedSeq = registry.finishedSeq
+}
+
+func (registry *Attempts) scheduleExpiryLocked(item *attempt) {
 	identifier := item.view.ID
-	time.AfterFunc(finishedRetention, func() {
+	if registry.attempts[identifier] != item {
+		return
+	}
+	item.expiry = time.AfterFunc(finishedRetention, func() {
 		registry.mu.Lock()
-		delete(registry.attempts, identifier)
+		if registry.attempts[identifier] == item {
+			delete(registry.attempts, identifier)
+		}
 		registry.mu.Unlock()
 	})
+}
+
+func (registry *Attempts) evictFinishedLocked() {
+	finished := 0
+	var oldest *attempt
+	for _, item := range registry.attempts {
+		if item.finishedSeq == 0 {
+			continue
+		}
+		finished++
+		if oldest == nil || item.finishedSeq < oldest.finishedSeq {
+			oldest = item
+		}
+	}
+	for finished > finishedLimit && oldest != nil {
+		delete(registry.attempts, oldest.view.ID)
+		if oldest.expiry != nil {
+			oldest.expiry.Stop()
+		}
+		finished--
+		if finished <= finishedLimit {
+			break
+		}
+		oldest = nil
+		for _, item := range registry.attempts {
+			if item.finishedSeq == 0 {
+				continue
+			}
+			if oldest == nil || item.finishedSeq < oldest.finishedSeq {
+				oldest = item
+			}
+		}
+	}
 }
 
 func (registry *Attempts) signalLocked(item *attempt) {
@@ -240,6 +296,8 @@ func (registry *Attempts) Cancel(owner, identifier string) error {
 		item.view.State = AttemptCancelled
 		item.view.Prompt = nil
 		registry.signalLocked(item)
+		registry.markFinishedLocked(item)
+		registry.evictFinishedLocked()
 	}
 	item.cancel()
 	return nil

@@ -28,9 +28,10 @@ const TreeEntryLimit = 10000
 const TreeDepthLimit = 32
 const controlIdleTTL = 60 * time.Second
 const (
-	controlSlotLimit  = 12
-	transferSlotLimit = 4
-	uploadSlotLimit   = 2
+	controlSlotLimit   = 12
+	gitStatusSlotLimit = 4
+	transferSlotLimit  = 4
+	uploadSlotLimit    = 2
 )
 
 type Entry struct {
@@ -78,15 +79,16 @@ type pooledRemote struct {
 }
 
 type Service struct {
-	connector     Connector
-	gitProber     GitProber
-	targets       TargetSource
-	controlSlots  chan struct{}
-	transferSlots chan struct{}
-	uploadSlots   chan struct{}
-	poolMu        sync.Mutex
-	idle          map[string]*pooledRemote
-	closed        bool
+	connector      Connector
+	gitProber      GitProber
+	targets        TargetSource
+	controlSlots   chan struct{}
+	gitStatusSlots chan struct{}
+	transferSlots  chan struct{}
+	uploadSlots    chan struct{}
+	poolMu         sync.Mutex
+	idle           map[string]*pooledRemote
+	closed         bool
 }
 
 func New(connector Connector, targets TargetSource) *Service {
@@ -96,13 +98,14 @@ func New(connector Connector, targets TargetSource) *Service {
 
 func NewWithGitProber(connector Connector, prober GitProber, targets TargetSource) *Service {
 	return &Service{
-		connector:     connector,
-		gitProber:     prober,
-		targets:       targets,
-		controlSlots:  make(chan struct{}, controlSlotLimit),
-		transferSlots: make(chan struct{}, transferSlotLimit),
-		uploadSlots:   make(chan struct{}, uploadSlotLimit),
-		idle:          make(map[string]*pooledRemote),
+		connector:      connector,
+		gitProber:      prober,
+		targets:        targets,
+		controlSlots:   make(chan struct{}, controlSlotLimit),
+		gitStatusSlots: make(chan struct{}, gitStatusSlotLimit),
+		transferSlots:  make(chan struct{}, transferSlotLimit),
+		uploadSlots:    make(chan struct{}, uploadSlotLimit),
+		idle:           make(map[string]*pooledRemote),
 	}
 }
 
@@ -248,6 +251,15 @@ func tryAcquireSlot(slots chan struct{}) (func(), bool) {
 	default:
 		return nil, false
 	}
+}
+
+// gitStatusSlotChannel returns the dedicated GitStatus semaphore, falling back
+// to controlSlots when a Service was constructed without initializing it.
+func (service *Service) gitStatusSlotChannel() chan struct{} {
+	if service.gitStatusSlots != nil {
+		return service.gitStatusSlots
+	}
+	return service.controlSlots
 }
 
 func (service *Service) resolveRemoteTarget(owner, terminalID string) (connections.Target, error) {
@@ -529,8 +541,10 @@ type treeEntry struct {
 	relative  string
 }
 
-// walkTree inventories a directory without following symlinks. It fails
-// rather than truncating, so callers never act on a partial picture.
+// walkTree inventories regular files, directories and symlinks without
+// following symlinks. Special files (FIFOs, sockets, devices) are skipped so
+// callers never open something that could block or stream without end. It
+// fails rather than truncating, so callers never act on a partial picture.
 func walkTree(ctx context.Context, remote Remote, root string, usage *Usage) ([]treeEntry, error) {
 	info, err := remote.Lstat(root)
 	if err != nil {
@@ -573,7 +587,7 @@ func walkTree(ctx context.Context, remote Remote, root string, usage *Usage) ([]
 					return err
 				}
 				entries = append(entries, treeEntry{path: child, directory: true, info: item, relative: childRelative})
-			default:
+			case item.Mode().IsRegular():
 				usage.Files++
 				usage.Bytes += item.Size()
 				entries = append(entries, treeEntry{path: child, info: item, relative: childRelative})
@@ -971,7 +985,19 @@ func (service *Service) Archive(ctx context.Context, owner, terminalID, director
 			if _, err := archive.CreateHeader(&zip.FileHeader{Name: name + "/", Modified: entry.info.ModTime(), Method: zip.Store}); err != nil {
 				return FileError(err)
 			}
-		default:
+		case entry.info.Mode().IsRegular():
+			// Re-check immediately before opening: a file replaced by a symlink
+			// or special file after walkTree must be skipped, never followed.
+			current, err := remote.Lstat(entry.path)
+			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					continue
+				}
+				return FileError(err)
+			}
+			if current.Mode()&fs.ModeSymlink != 0 || !current.Mode().IsRegular() {
+				continue
+			}
 			// Open the remote file before emitting its zip header so a file
 			// removed between walkTree and archival does not corrupt the stream.
 			reader, err := remote.Open(entry.path)
@@ -1002,6 +1028,8 @@ func (service *Service) Archive(ctx context.Context, owner, terminalID, director
 			if streamed > ArchiveLimit {
 				return fault.New(413, "archive_too_large", "目录总大小超过 4 GiB，请使用终端打包。")
 			}
+		default:
+			continue
 		}
 	}
 	return FileError(archive.Close())

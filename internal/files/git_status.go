@@ -323,12 +323,11 @@ func (service *Service) GitStatus(ctx context.Context, owner, terminalID, direct
 	if service.gitProber == nil {
 		return EmptyGitStatus(), nil
 	}
-	select {
-	case service.controlSlots <- struct{}{}:
-		defer func() { <-service.controlSlots }()
-	case <-ctx.Done():
-		return GitStatus{}, ctx.Err()
+	releaseSlot, err := acquireSlot(ctx, service.gitStatusSlotChannel())
+	if err != nil {
+		return GitStatus{}, err
 	}
+	defer releaseSlot()
 	probe, err := service.gitProber.ProbeGitStatus(ctx, target, directory)
 	if err != nil {
 		return GitStatus{}, err
