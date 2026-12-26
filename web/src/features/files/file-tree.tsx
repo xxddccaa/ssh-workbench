@@ -216,6 +216,16 @@ function FileTreeRows({
               draggable={entry.accessible}
               onFocus={() => onActivatePath?.(entry.path)}
               onKeyDown={(event) => {
+                if (
+                  event.target === event.currentTarget &&
+                  (event.key === 'Enter' || event.key === ' ')
+                ) {
+                  if (!entry.accessible) return
+                  event.preventDefault()
+                  if (isDir) onToggleDir(entry.path)
+                  else if (!entry.symlink) onEdit(entry.path)
+                  return
+                }
                 if (event.key !== 'F10' || !event.shiftKey) return
                 if (!entry.accessible || !onContextMenu) return
                 event.preventDefault()
@@ -246,6 +256,7 @@ function FileTreeRows({
             >
               <button
                 type="button"
+                tabIndex={-1}
                 className="file-open file-tree-open"
                 disabled={!entry.accessible || entry.symlink}
                 title={title}
@@ -314,6 +325,7 @@ function FileTreeRows({
                   {onInsertPath && (
                     <button
                       type="button"
+                      tabIndex={-1}
                       className="icon-button"
                       title="写入绝对路径到终端（也可直接拖入终端）"
                       aria-label={`插入路径 ${entry.name}`}
@@ -325,6 +337,7 @@ function FileTreeRows({
                   {onPreview && !entry.symlink && !entry.directory && isRenderablePath(entry.name) && (
                     <button
                       type="button"
+                      tabIndex={-1}
                       className="icon-button"
                       title="预览 Markdown / HTML"
                       aria-label={`预览 ${entry.name}`}
@@ -336,6 +349,7 @@ function FileTreeRows({
                   {isDir && (
                     <button
                       type="button"
+                      tabIndex={-1}
                       className="icon-button"
                       title="设为根目录"
                       aria-label={`设为根目录 ${entry.name}`}
@@ -346,6 +360,7 @@ function FileTreeRows({
                   )}
                   <button
                     type="button"
+                    tabIndex={-1}
                     className="icon-button"
                     title="复制远端路径"
                     aria-label={`复制路径 ${entry.name}`}
@@ -358,6 +373,7 @@ function FileTreeRows({
                       onDownload ? (
                         <button
                           type="button"
+                          tabIndex={-1}
                           className="icon-button"
                           title={`打包下载 ${entry.name}（zip，跳过符号链接）`}
                           aria-label={`打包下载 ${entry.name}`}
@@ -370,6 +386,7 @@ function FileTreeRows({
                           href={api.archiveURL(terminalID, entry.path)}
                           download
                           draggable={false}
+                          tabIndex={-1}
                           className="icon-button"
                           title={`打包下载 ${entry.name}（zip，跳过符号链接）`}
                           aria-label={`打包下载 ${entry.name}`}
@@ -380,6 +397,7 @@ function FileTreeRows({
                     ) : onDownload ? (
                       <button
                         type="button"
+                        tabIndex={-1}
                         className="icon-button"
                         title={`下载 ${entry.name}`}
                         aria-label={`下载 ${entry.name}`}
@@ -392,6 +410,7 @@ function FileTreeRows({
                         href={api.downloadURL(terminalID, entry.path)}
                         download
                         draggable={false}
+                        tabIndex={-1}
                         className="icon-button"
                         title={`下载 ${entry.name}`}
                         aria-label={`下载 ${entry.name}`}
@@ -403,6 +422,7 @@ function FileTreeRows({
                     <>
                       <button
                         type="button"
+                        tabIndex={-1}
                         className="icon-button"
                         title={`修改权限（${entry.mode}）`}
                         aria-label={`修改权限 ${entry.name}`}
@@ -412,6 +432,7 @@ function FileTreeRows({
                       </button>
                       <button
                         type="button"
+                        tabIndex={-1}
                         className="icon-button"
                         title={`重命名（${formatBytes(entry.size)}）`}
                         aria-label={`重命名 ${entry.name}`}
@@ -423,6 +444,7 @@ function FileTreeRows({
                   )}
                   <button
                     type="button"
+                    tabIndex={-1}
                     className="icon-button danger-hover"
                     title="删除"
                     aria-label={`删除 ${entry.name}`}

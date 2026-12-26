@@ -159,6 +159,8 @@ export function FilePanel({
   const folderPicker = useRef<HTMLInputElement>(null)
   const projectMenuRef = useRef<HTMLDivElement>(null)
   const projectTriggerRef = useRef<HTMLButtonElement>(null)
+  const projectMenuFocusIndexRef = useRef(0)
+  const projectMenuHadItemsRef = useRef(false)
   const contextMenuRef = useRef<HTMLDivElement>(null)
   const contextMenuTriggerRef = useRef<HTMLElement | null>(null)
   const callback = useRef(onDirectory)
@@ -252,11 +254,15 @@ export function FilePanel({
     folderPicker.current?.setAttribute('webkitdirectory', '')
   }, [])
   useEffect(() => {
-    if (!projectsOpen) return
-    const first = projectMenuRef.current?.querySelector<HTMLElement>(
-      '[role="menuitem"]:not([disabled])',
-    )
-    first?.focus({ preventScroll: true })
+    if (!projectsOpen) {
+      projectMenuHadItemsRef.current = false
+      projectMenuFocusIndexRef.current = 0
+      return
+    }
+    const items = projectMenuItems(projectMenuRef.current)
+    projectMenuHadItemsRef.current = items.length > 0
+    projectMenuFocusIndexRef.current = 0
+    items[0]?.focus({ preventScroll: true })
     const onDown = (event: MouseEvent) => {
       if (projectMenuRef.current && !projectMenuRef.current.contains(event.target as Node)) {
         closeProjects(false)
@@ -272,6 +278,24 @@ export function FilePanel({
       window.removeEventListener('keydown', onKey)
     }
   }, [projectsOpen])
+  useLayoutEffect(() => {
+    if (!projectsOpen) return
+    const items = projectMenuItems(projectMenuRef.current)
+    if (items.length === 0) {
+      if (projectMenuHadItemsRef.current) closeProjects(true)
+      return
+    }
+    projectMenuHadItemsRef.current = true
+    const active = document.activeElement
+    if (active instanceof HTMLElement && items.includes(active)) {
+      projectMenuFocusIndexRef.current = items.indexOf(active)
+      return
+    }
+    if (active === null || active === document.body) {
+      const index = Math.min(projectMenuFocusIndexRef.current, items.length - 1)
+      items[index]?.focus({ preventScroll: true })
+    }
+  }, [projectsOpen, pinnedProjects, recentProjects])
   useLayoutEffect(() => {
     const node = contextMenuRef.current
     if (!contextMenu || !node) return
@@ -310,6 +334,17 @@ export function FilePanel({
   function closeProjects(restoreFocus: boolean) {
     setProjectsOpen(false)
     if (restoreFocus) projectTriggerRef.current?.focus()
+  }
+  function projectMenuItems(container: HTMLElement | null): HTMLElement[] {
+    if (!container) return []
+    return Array.from(
+      container.querySelectorAll<HTMLElement>('[role="menuitem"]:not([disabled])'),
+    )
+  }
+  function rememberProjectMenuFocus(button: HTMLButtonElement) {
+    const items = projectMenuItems(projectMenuRef.current)
+    const index = items.indexOf(button)
+    if (index >= 0) projectMenuFocusIndexRef.current = index
   }
   function closeContextMenu(restoreFocus: boolean) {
     setContextMenu(null)
@@ -659,8 +694,8 @@ export function FilePanel({
                                   title="在终端执行 cd 到此目录"
                                   aria-label={`终端 cd ${projectDisplayName(project)}`}
                                   onClick={() => {
-                                    onCdTerminal(project.path)
                                     closeProjects(true)
+                                    onCdTerminal(project.path)
                                   }}
                                 >
                                   <Terminal size={12} />
@@ -689,7 +724,10 @@ export function FilePanel({
                                 className="icon-button starred"
                                 title="取消收藏"
                                 aria-label={`取消收藏 ${projectDisplayName(project)}`}
-                                onClick={() => onTogglePinProject(project.path)}
+                                onClick={(event) => {
+                                  rememberProjectMenuFocus(event.currentTarget)
+                                  onTogglePinProject(project.path)
+                                }}
                               >
                                 <Star size={12} />
                               </button>
@@ -736,8 +774,8 @@ export function FilePanel({
                                   title="在终端执行 cd 到此目录"
                                   aria-label={`终端 cd ${projectDisplayName(project)}`}
                                   onClick={() => {
-                                    onCdTerminal(project.path)
                                     closeProjects(true)
+                                    onCdTerminal(project.path)
                                   }}
                                 >
                                   <Terminal size={12} />
@@ -750,7 +788,10 @@ export function FilePanel({
                                 className="icon-button"
                                 title="收藏为项目"
                                 aria-label={`收藏项目 ${projectDisplayName(project)}`}
-                                onClick={() => onTogglePinProject(project.path)}
+                                onClick={(event) => {
+                                  rememberProjectMenuFocus(event.currentTarget)
+                                  onTogglePinProject(project.path)
+                                }}
                               >
                                 <Star size={12} />
                               </button>
@@ -762,7 +803,10 @@ export function FilePanel({
                                   className="icon-button"
                                   title="移除记录"
                                   aria-label={`移除项目记录 ${projectDisplayName(project)}`}
-                                  onClick={() => onRemoveProject(project.path)}
+                                  onClick={(event) => {
+                                    rememberProjectMenuFocus(event.currentTarget)
+                                    onRemoveProject(project.path)
+                                  }}
                                 >
                                   <X size={12} />
                                 </button>

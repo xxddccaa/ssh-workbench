@@ -2849,7 +2849,22 @@ svg {
   }
 }
 @media (hover: none) {
+  .file-row {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+  .file-open {
+    flex: 1 1 150px;
+  }
   .file-row-actions {
+    position: static;
+    transform: none;
+    flex: 1 1 auto;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    margin-left: auto;
+    padding-left: 0;
+    background: none;
     opacity: 1;
     pointer-events: auto;
   }
