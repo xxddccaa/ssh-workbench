@@ -13,7 +13,7 @@
   --text: #dbe2ec;
   --strong: #f0f4f8;
   --muted: #919eaf;
-  --dim: #748296;
+  --dim: #8694a7;
   --accent: #89d8b8;
   --accent-dark: #163d31;
   --accent-text: #12291f;
@@ -25,8 +25,7 @@
   --git-deleted: #f17474;
   --git-renamed: #4ec9b0;
   --git-conflict: #ff6b6b;
-  --git-ignored: #8c98a8;
-  --git-ignored-opacity: 0.52;
+  --git-ignored: #7e8b9d;
   --shadow: 0 24px 90px #0008;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
@@ -43,8 +42,8 @@
   --border-soft: #e4e9ef;
   --text: #374657;
   --strong: #182838;
-  --muted: #637388;
-  --dim: #6d7b8b;
+  --muted: #586575;
+  --dim: #5f6c7b;
   --accent: #217857;
   --accent-dark: #deeee7;
   --accent-text: #fff;
@@ -56,8 +55,7 @@
   --git-deleted: #cf222e;
   --git-renamed: #0e7c7b;
   --git-conflict: #d1242f;
-  --git-ignored: #6d7b8b;
-  --git-ignored-opacity: 0.52;
+  --git-ignored: #62707f;
   --shadow: 0 24px 90px #16253725;
 }
 
@@ -390,6 +388,7 @@ svg {
   margin-left: 7px;
 }
 .workbench-body {
+  position: relative;
   display: flex;
   min-height: 0;
   flex: 1;
@@ -1948,12 +1947,27 @@ svg {
   color: var(--git-conflict);
   font-weight: 550;
 }
-.file-tree-row.git-status-ignored {
-  opacity: var(--git-ignored-opacity);
+.file-tree-row.git-status-ignored .file-open,
+.file-tree-row.git-status-ignored .file-tree-label strong,
+.file-tree-row.git-status-ignored .file-tree-chevron,
+.file-tree-row.git-status-ignored .tree-icon,
+.file-tree-row.git-status-ignored .folder-icon {
+  color: var(--git-ignored);
 }
-.file-tree-row.git-status-ignored:hover,
-.file-tree-row.git-status-ignored:focus-within {
-  opacity: 0.78;
+.file-tree-row.git-status-ignored .folder-icon {
+  fill: color-mix(in srgb, var(--git-ignored), transparent 88%);
+}
+.file-tree-row.git-status-ignored:hover .file-open,
+.file-tree-row.git-status-ignored:hover .file-tree-label strong,
+.file-tree-row.git-status-ignored:hover .file-tree-chevron,
+.file-tree-row.git-status-ignored:hover .tree-icon,
+.file-tree-row.git-status-ignored:hover .folder-icon,
+.file-tree-row.git-status-ignored:focus-within .file-open,
+.file-tree-row.git-status-ignored:focus-within .file-tree-label strong,
+.file-tree-row.git-status-ignored:focus-within .file-tree-chevron,
+.file-tree-row.git-status-ignored:focus-within .tree-icon,
+.file-tree-row.git-status-ignored:focus-within .folder-icon {
+  color: var(--muted);
 }
 .file-tree-row.git-dir-bubble.git-status-modified .folder-icon {
   color: var(--git-modified);
@@ -2776,7 +2790,7 @@ svg {
   .sidebar-shell {
     position: absolute;
     left: 0;
-    top: 44px;
+    top: 0;
     bottom: 0;
     z-index: 10;
     max-width: 85vw;
@@ -2785,11 +2799,15 @@ svg {
   .file-panel.dock-right {
     position: absolute;
     right: 0;
-    top: 44px;
+    top: 0;
     bottom: 0;
     z-index: 8;
     width: 310px;
+    max-width: 85vw;
     box-shadow: -15px 0 40px #0002;
+  }
+  .peek-resize-handle {
+    display: none;
   }
   .modal {
     width: min(490px, calc(100vw - 16px));
@@ -2828,6 +2846,15 @@ svg {
   }
   .status-bar {
     gap: 10px;
+  }
+}
+@media (hover: none) {
+  .file-row-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .host-row-actions .icon-button {
+    opacity: 1;
   }
 }
 @media (prefers-reduced-motion: reduce) {

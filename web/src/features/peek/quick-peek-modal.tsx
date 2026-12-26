@@ -53,10 +53,11 @@ function defaultPeekSize(): PeekSize {
 }
 
 function clampPeekSize(size: PeekSize): PeekSize {
-  const maxWidth = Math.max(480, window.innerWidth - 32)
+  const minWidth = Math.min(480, Math.max(240, window.innerWidth - 32))
+  const maxWidth = Math.max(minWidth, window.innerWidth - 32)
   const maxHeight = Math.max(300, window.innerHeight - 32)
   return {
-    width: Math.round(Math.min(maxWidth, Math.max(480, size.width))),
+    width: Math.round(Math.min(maxWidth, Math.max(minWidth, size.width))),
     height: Math.round(Math.min(maxHeight, Math.max(300, size.height))),
   }
 }

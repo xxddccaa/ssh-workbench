@@ -1,4 +1,12 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowDown,
@@ -150,7 +158,9 @@ export function FilePanel({
   const picker = useRef<HTMLInputElement>(null)
   const folderPicker = useRef<HTMLInputElement>(null)
   const projectMenuRef = useRef<HTMLDivElement>(null)
+  const projectTriggerRef = useRef<HTMLButtonElement>(null)
   const contextMenuRef = useRef<HTMLDivElement>(null)
+  const contextMenuTriggerRef = useRef<HTMLElement | null>(null)
   const callback = useRef(onDirectory)
   callback.current = onDirectory
   const notify = useNotice()
@@ -243,13 +253,17 @@ export function FilePanel({
   }, [])
   useEffect(() => {
     if (!projectsOpen) return
+    const first = projectMenuRef.current?.querySelector<HTMLElement>(
+      '[role="menuitem"]:not([disabled])',
+    )
+    first?.focus({ preventScroll: true })
     const onDown = (event: MouseEvent) => {
       if (projectMenuRef.current && !projectMenuRef.current.contains(event.target as Node)) {
-        setProjectsOpen(false)
+        closeProjects(false)
       }
     }
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setProjectsOpen(false)
+      if (event.key === 'Escape') closeProjects(true)
     }
     window.addEventListener('mousedown', onDown)
     window.addEventListener('keydown', onKey)
@@ -268,17 +282,19 @@ export function FilePanel({
     const nextY = Math.min(Math.max(8, contextMenu.y), maxY)
     node.style.left = `${nextX}px`
     node.style.top = `${nextY}px`
+    const first = node.querySelector<HTMLElement>('[role="menuitem"]:not([disabled])')
+    first?.focus({ preventScroll: true })
   }, [contextMenu])
   useEffect(() => {
     if (!contextMenu) return
-    const closeMenu = () => setContextMenu(null)
+    const closeMenu = () => closeContextMenu(true)
     const onDown = (event: MouseEvent) => {
       if (contextMenuRef.current && !contextMenuRef.current.contains(event.target as Node)) {
-        setContextMenu(null)
+        closeContextMenu(false)
       }
     }
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setContextMenu(null)
+      if (event.key === 'Escape') closeContextMenu(true)
     }
     window.addEventListener('mousedown', onDown)
     window.addEventListener('keydown', onKey)
@@ -291,8 +307,55 @@ export function FilePanel({
       window.removeEventListener('resize', closeMenu)
     }
   }, [contextMenu])
-  function navigate(path: string) {
+  function closeProjects(restoreFocus: boolean) {
+    setProjectsOpen(false)
+    if (restoreFocus) projectTriggerRef.current?.focus()
+  }
+  function closeContextMenu(restoreFocus: boolean) {
     setContextMenu(null)
+    const trigger = contextMenuTriggerRef.current
+    if (restoreFocus && trigger?.isConnected) trigger.focus({ preventScroll: true })
+    contextMenuTriggerRef.current = null
+  }
+  function handleMenuKeyDown(
+    event: ReactKeyboardEvent<HTMLDivElement>,
+    close: (restoreFocus: boolean) => void,
+  ) {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      close(true)
+      return
+    }
+    if (event.key === 'Tab') {
+      close(false)
+      return
+    }
+    const items = Array.from(
+      event.currentTarget.querySelectorAll<HTMLElement>(
+        '[role="menuitem"]:not([disabled])',
+      ),
+    )
+    if (items.length === 0) return
+    const current =
+      document.activeElement instanceof HTMLElement ? items.indexOf(document.activeElement) : -1
+    let nextIndex: number | null = null
+    if (event.key === 'ArrowDown') {
+      nextIndex = current < 0 ? 0 : (current + 1) % items.length
+    } else if (event.key === 'ArrowUp') {
+      nextIndex = current < 0 ? items.length - 1 : (current - 1 + items.length) % items.length
+    } else if (event.key === 'Home') {
+      nextIndex = 0
+    } else if (event.key === 'End') {
+      nextIndex = items.length - 1
+    }
+    if (nextIndex === null) return
+    event.preventDefault()
+    event.stopPropagation()
+    items[nextIndex]?.focus()
+  }
+  function navigate(path: string) {
+    closeContextMenu(false)
     setDirectory(path)
     setFollow(false)
   }
@@ -305,7 +368,7 @@ export function FilePanel({
     })
   }
   async function openOperation(next: Operation) {
-    setContextMenu(null)
+    closeContextMenu(true)
     setError('')
     setName(next.kind === 'rename' ? next.entry.name : '')
     setOpenAfterCreate(false)
@@ -468,9 +531,11 @@ export function FilePanel({
           {onTogglePinProject ? (
             <>
               <button
+                ref={projectTriggerRef}
                 type="button"
                 className={`project-trigger ${projectsOpen ? 'open' : ''}`}
                 aria-expanded={projectsOpen}
+                aria-haspopup="menu"
                 aria-label="切换常用或最近项目"
                 onClick={() => setProjectsOpen((open) => !open)}
               >
@@ -544,25 +609,38 @@ export function FilePanel({
             <Link2 size={12} />
           </button>
           {onTogglePinProject && projectsOpen && (
-              <div className="project-menu" role="menu" aria-label="主机项目目录">
+              <div
+                className="project-menu"
+                role="menu"
+                aria-label="主机项目目录"
+                onKeyDown={(event) => handleMenuKeyDown(event, closeProjects)}
+              >
                 {pinnedProjects.length === 0 && recentProjects.length === 0 ? (
-                  <div className="project-menu-empty">
+                  <div className="project-menu-empty" role="none">
                     暂无记录。点右侧星标即可把常用目录收藏为项目。
                   </div>
                 ) : (
                   <>
                     {pinnedProjects.length > 0 && (
-                      <div className="project-menu-group">
-                        <div className="project-menu-title">已固定项目</div>
+                      <div className="project-menu-group" role="none">
+                        <div className="project-menu-title" role="presentation">
+                          已固定项目
+                        </div>
                         {pinnedProjects.map((project) => (
-                          <div className="project-menu-row" key={`pin-${project.path}`}>
+                          <div
+                            className="project-menu-row"
+                            role="none"
+                            key={`pin-${project.path}`}
+                          >
                             <button
                               type="button"
+                              role="menuitem"
+                              tabIndex={-1}
                               className="project-menu-open"
                               title={project.path}
                               onClick={() => {
                                 navigate(project.path)
-                                setProjectsOpen(false)
+                                closeProjects(true)
                               }}
                             >
                               <Star size={11} className="starred-inline" />
@@ -571,16 +649,18 @@ export function FilePanel({
                                 <small>{project.path}</small>
                               </span>
                             </button>
-                            <div className="project-menu-actions">
+                            <div className="project-menu-actions" role="none">
                               {onCdTerminal && (
                                 <button
                                   type="button"
+                                  role="menuitem"
+                                  tabIndex={-1}
                                   className="icon-button"
                                   title="在终端执行 cd 到此目录"
                                   aria-label={`终端 cd ${projectDisplayName(project)}`}
                                   onClick={() => {
                                     onCdTerminal(project.path)
-                                    setProjectsOpen(false)
+                                    closeProjects(true)
                                   }}
                                 >
                                   <Terminal size={12} />
@@ -589,12 +669,14 @@ export function FilePanel({
                               {onOpenInVSCode && (
                                 <button
                                   type="button"
+                                  role="menuitem"
+                                  tabIndex={-1}
                                   className="icon-button"
                                   title="用 VS Code 打开"
                                   aria-label={`VS Code 打开 ${projectDisplayName(project)}`}
                                   onClick={() => {
                                     onOpenInVSCode(project.path)
-                                    setProjectsOpen(false)
+                                    closeProjects(true)
                                   }}
                                 >
                                   <ExternalLink size={12} />
@@ -602,6 +684,8 @@ export function FilePanel({
                               )}
                               <button
                                 type="button"
+                                role="menuitem"
+                                tabIndex={-1}
                                 className="icon-button starred"
                                 title="取消收藏"
                                 aria-label={`取消收藏 ${projectDisplayName(project)}`}
@@ -615,17 +699,25 @@ export function FilePanel({
                       </div>
                     )}
                     {recentProjects.length > 0 && (
-                      <div className="project-menu-group">
-                        <div className="project-menu-title">最近打开</div>
+                      <div className="project-menu-group" role="none">
+                        <div className="project-menu-title" role="presentation">
+                          最近打开
+                        </div>
                         {recentProjects.map((project) => (
-                          <div className="project-menu-row" key={`recent-${project.path}`}>
+                          <div
+                            className="project-menu-row"
+                            role="none"
+                            key={`recent-${project.path}`}
+                          >
                             <button
                               type="button"
+                              role="menuitem"
+                              tabIndex={-1}
                               className="project-menu-open"
                               title={project.path}
                               onClick={() => {
                                 navigate(project.path)
-                                setProjectsOpen(false)
+                                closeProjects(true)
                               }}
                             >
                               <Folder size={11} className="folder-icon" />
@@ -634,16 +726,18 @@ export function FilePanel({
                                 <small>{project.path}</small>
                               </span>
                             </button>
-                            <div className="project-menu-actions">
+                            <div className="project-menu-actions" role="none">
                               {onCdTerminal && (
                                 <button
                                   type="button"
+                                  role="menuitem"
+                                  tabIndex={-1}
                                   className="icon-button"
                                   title="在终端执行 cd 到此目录"
                                   aria-label={`终端 cd ${projectDisplayName(project)}`}
                                   onClick={() => {
                                     onCdTerminal(project.path)
-                                    setProjectsOpen(false)
+                                    closeProjects(true)
                                   }}
                                 >
                                   <Terminal size={12} />
@@ -651,6 +745,8 @@ export function FilePanel({
                               )}
                               <button
                                 type="button"
+                                role="menuitem"
+                                tabIndex={-1}
                                 className="icon-button"
                                 title="收藏为项目"
                                 aria-label={`收藏项目 ${projectDisplayName(project)}`}
@@ -661,6 +757,8 @@ export function FilePanel({
                               {onRemoveProject && (
                                 <button
                                   type="button"
+                                  role="menuitem"
+                                  tabIndex={-1}
                                   className="icon-button"
                                   title="移除记录"
                                   aria-label={`移除项目记录 ${projectDisplayName(project)}`}
@@ -922,8 +1020,10 @@ export function FilePanel({
               onChmod: (entry) => void openOperation({ kind: 'chmod', entry }),
               onRename: (entry) => void openOperation({ kind: 'rename', entry }),
               onDelete: (entry) => void openOperation({ kind: 'delete', entry }),
-              onContextMenu: (entry, event) =>
-                setContextMenu({ entry, x: event.clientX, y: event.clientY }),
+              onContextMenu: (entry, event) => {
+                contextMenuTriggerRef.current = event.currentTarget ?? null
+                setContextMenu({ entry, x: event.clientX, y: event.clientY })
+              },
             }}
           />
         )}
@@ -941,7 +1041,7 @@ export function FilePanel({
           onPreview && !entry.symlink && !entry.directory && isRenderablePath(entry.name),
         )
         const closeAnd = (action: () => void) => {
-          setContextMenu(null)
+          closeContextMenu(true)
           action()
         }
         return (
@@ -952,12 +1052,14 @@ export function FilePanel({
             aria-label={`${entry.name} 操作菜单`}
             style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
             onContextMenu={(event) => event.preventDefault()}
+            onKeyDown={(event) => handleMenuKeyDown(event, closeContextMenu)}
           >
             {isDir ? (
               <>
                 <button
                   type="button"
                   role="menuitem"
+                  tabIndex={-1}
                   className="file-context-menu-item"
                   onClick={() => closeAnd(() => toggleDir(entry.path))}
                 >
@@ -967,6 +1069,7 @@ export function FilePanel({
                 <button
                   type="button"
                   role="menuitem"
+                  tabIndex={-1}
                   className="file-context-menu-item"
                   onClick={() => closeAnd(() => navigate(entry.path))}
                 >
@@ -978,6 +1081,7 @@ export function FilePanel({
               <button
                 type="button"
                 role="menuitem"
+                tabIndex={-1}
                 className="file-context-menu-item"
                 onClick={() => closeAnd(() => onEdit(entry.path))}
               >
@@ -989,6 +1093,7 @@ export function FilePanel({
               <button
                 type="button"
                 role="menuitem"
+                tabIndex={-1}
                 className="file-context-menu-item"
                 onClick={() => closeAnd(() => onPreview?.(entry.path))}
               >
@@ -1000,6 +1105,7 @@ export function FilePanel({
             <button
               type="button"
               role="menuitem"
+              tabIndex={-1}
               className="file-context-menu-item"
               onClick={() => void openOperation({ kind: 'touch', parentPath: targetDir })}
             >
@@ -1009,6 +1115,7 @@ export function FilePanel({
             <button
               type="button"
               role="menuitem"
+              tabIndex={-1}
               className="file-context-menu-item"
               onClick={() => void openOperation({ kind: 'mkdir', parentPath: targetDir })}
             >
@@ -1020,6 +1127,7 @@ export function FilePanel({
               <button
                 type="button"
                 role="menuitem"
+                tabIndex={-1}
                 className="file-context-menu-item"
                 onClick={() => closeAnd(() => onInsertPath(entry.path))}
               >
@@ -1030,6 +1138,7 @@ export function FilePanel({
             <button
               type="button"
               role="menuitem"
+              tabIndex={-1}
               className="file-context-menu-item"
               onClick={() => closeAnd(() => void copyPath(entry.path))}
             >
@@ -1042,6 +1151,7 @@ export function FilePanel({
                 <button
                   type="button"
                   role="menuitem"
+                  tabIndex={-1}
                   className="file-context-menu-item"
                   onClick={() => void openOperation({ kind: 'rename', entry })}
                 >
@@ -1051,6 +1161,7 @@ export function FilePanel({
                 <button
                   type="button"
                   role="menuitem"
+                  tabIndex={-1}
                   className="file-context-menu-item"
                   onClick={() => void openOperation({ kind: 'chmod', entry })}
                 >
@@ -1062,6 +1173,7 @@ export function FilePanel({
             <button
               type="button"
               role="menuitem"
+              tabIndex={-1}
               className="file-context-menu-item danger"
               onClick={() => void openOperation({ kind: 'delete', entry })}
             >
