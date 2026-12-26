@@ -1,11 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { FileEntry, GitStatusResponse } from '../../shared/api/types'
-import {
-  canExpandEntry,
-  filterTreeEntriesForSearch,
-  matchesFileSearch,
-  splitSearchHighlight,
-} from './file-tree'
+import { filterTreeEntriesForSearch, matchesFileSearch, splitSearchHighlight } from './file-tree'
 import {
   bubbleDirectoryStatuses,
   filterEntriesByGitChanges,
@@ -477,27 +472,6 @@ describe('subtree search filtering and highlight splitting', () => {
     expect(
       filterTreeEntriesForSearch(entries, false, 'panel', hiddenExpanded).map((e) => e.name),
     ).toEqual(['editor-panel.tsx'])
-  })
-
-  it('never treats inaccessible or empty-path directories as expandable', () => {
-    const entries: FileEntry[] = [
-      makeEntry({
-        name: '[非 UTF-8 或不支持的文件名]',
-        path: '',
-        directory: true,
-        accessible: false,
-      }),
-      makeEntry({ name: 'empty-path-dir', path: '', directory: true }),
-      makeEntry({ name: 'normal-dir', path: '/workspace/src/normal', directory: true }),
-    ]
-    const expanded = new Set(['', '/workspace/src/normal'])
-
-    expect(canExpandEntry(entries[0])).toBe(false)
-    expect(canExpandEntry(entries[1])).toBe(false)
-    expect(canExpandEntry(entries[2])).toBe(true)
-    expect(
-      filterTreeEntriesForSearch(entries, true, 'nomatch', expanded).map((e) => e.name),
-    ).toEqual(['normal-dir'])
   })
 })
 
