@@ -23,6 +23,7 @@ import (
 type Store struct {
 	database *sql.DB
 	filename string
+	chmod    func(string, os.FileMode) error
 }
 
 func Open(directory string) (*Store, error) {
@@ -116,7 +117,14 @@ func (store *Store) migrate() error {
 		if _, err := store.database.Exec("VACUUM INTO ?", backup); err != nil {
 			return fmt.Errorf("back up database before upgrade: %w", err)
 		}
-		os.Chmod(backup, 0600)
+		chmod := store.chmod
+		if chmod == nil {
+			chmod = os.Chmod
+		}
+		if err := chmod(backup, 0600); err != nil {
+			_ = os.Remove(backup)
+			return fmt.Errorf("secure database backup before upgrade: %w", err)
+		}
 	}
 	transaction, err := store.database.Begin()
 	if err != nil {

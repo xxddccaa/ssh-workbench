@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"context"
 	"io"
+	"log/slog"
 	"net"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -21,6 +23,7 @@ import (
 const (
 	compressedForwardReadyTimeout  = 6 * time.Second
 	compressedForwardShutdownGrace = 500 * time.Millisecond
+	compressedForwardCloseTimeout  = 2 * time.Second
 	compressedForwardBindAttempts  = 2
 )
 
@@ -53,10 +56,21 @@ func isSafeSSHHostToken(value string) bool {
 }
 
 func buildCompressedSSHArgs(target connections.Target, relayPort, remotePort int) ([]string, bool) {
+	return buildCompressedSSHArgsWithAgent(target, relayPort, remotePort, true)
+}
+
+func buildCompressedSSHArgsWithAgent(target connections.Target, relayPort, remotePort int, allowAgent bool) ([]string, bool) {
 	if target.Local || len(target.Hops()) != 1 {
 		return nil, false
 	}
-	if target.Host.AuthMode == hosts.AuthPassword || target.Host.AuthMode == hosts.AuthKeyboardInteractive || target.Credentials.Password != "" {
+	// Inline credentials and multiple identity files cannot be reproduced by
+	// the system ssh subprocess, so BatchMode=yes would only time out; fall
+	// back to the in-process Go SSH transport instead.
+	if target.Host.AuthMode == hosts.AuthPassword || target.Host.AuthMode == hosts.AuthKeyboardInteractive ||
+		target.Credentials.Password != "" || target.Credentials.PrivateKey != "" || target.Credentials.Passphrase != "" {
+		return nil, false
+	}
+	if len(target.Host.IdentityFiles) > 1 {
 		return nil, false
 	}
 	if relayPort < 1 || relayPort > 65535 || remotePort < 1 || remotePort > 65535 {
@@ -76,6 +90,9 @@ func buildCompressedSSHArgs(target connections.Target, relayPort, remotePort int
 		"-o", "ServerAliveCountMax=3",
 		"-N",
 		"-L", forwardSpec,
+	}
+	if !allowAgent {
+		args = append(args, "-o", "IdentityAgent=none")
 	}
 	if strings.HasPrefix(target.Host.ID, "sshcfg:") {
 		alias := strings.TrimPrefix(target.Host.ID, "sshcfg:")
@@ -110,6 +127,24 @@ func buildCompressedSSHArgs(target connections.Target, relayPort, remotePort int
 		args = append(args, "-o", "ProxyCommand="+target.Host.ProxyCommand)
 	}
 	return append(args, "--", target.Host.Hostname), true
+}
+
+// compressedForwardChildEnv returns the environment for the ssh subprocess.
+// When the server-side SSH agent is not allowed, SSH_AUTH_SOCK is removed so
+// the subprocess cannot silently authenticate with the parent's agent.
+func compressedForwardChildEnv(base []string, allowAgent bool) []string {
+	if allowAgent {
+		return nil
+	}
+	env := make([]string, 0, len(base))
+	for _, entry := range base {
+		key, _, found := strings.Cut(entry, "=")
+		if found && strings.EqualFold(key, "SSH_AUTH_SOCK") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	return env
 }
 
 func isCompressedForwardReadyLine(line string, relayPort int) bool {
@@ -150,7 +185,7 @@ func (connector *Connector) tryOpenCompressedForwarder(ctx context.Context, targ
 		return nil, false
 	}
 	for attempt := 0; attempt < compressedForwardBindAttempts; attempt++ {
-		forwarder, retryBind := startCompressedForwardAttempt(ctx, shared, sshPath, target, remotePort)
+		forwarder, retryBind := startCompressedForwardAttemptWithOptions(ctx, shared, sshPath, target, remotePort, connector.options.AllowAgent)
 		if forwarder != nil {
 			return forwarder, true
 		}
@@ -162,6 +197,10 @@ func (connector *Connector) tryOpenCompressedForwarder(ctx context.Context, targ
 }
 
 func startCompressedForwardAttempt(ctx context.Context, shared *lease, sshPath string, target connections.Target, remotePort int) (tunnels.Forwarder, bool) {
+	return startCompressedForwardAttemptWithOptions(ctx, shared, sshPath, target, remotePort, true)
+}
+
+func startCompressedForwardAttemptWithOptions(ctx context.Context, shared *lease, sshPath string, target connections.Target, remotePort int, allowAgent bool) (tunnels.Forwarder, bool) {
 	probeListener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, false
@@ -169,14 +208,17 @@ func startCompressedForwardAttempt(ctx context.Context, shared *lease, sshPath s
 	relayPort := probeListener.Addr().(*net.TCPAddr).Port
 	_ = probeListener.Close()
 
-	args, ok := buildCompressedSSHArgs(target, relayPort, remotePort)
+	args, ok := buildCompressedSSHArgsWithAgent(target, relayPort, remotePort, allowAgent)
 	if !ok {
 		return nil, false
 	}
 	cmd := exec.Command(sshPath, args...)
 	configureChildProcessGroup(cmd)
 	cmd.Stdin = nil
-	cmd.Stdout = io.Discard
+	// Leave Stdout nil so os/exec connects the child directly to the null
+	// device. Assigning io.Discard would create a copy pipe that a descendant
+	// holding stdout open could keep blocking cmd.Wait().
+	cmd.Env = compressedForwardChildEnv(os.Environ(), allowAgent)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		return nil, false
@@ -192,6 +234,7 @@ func startCompressedForwardAttempt(ctx context.Context, shared *lease, sshPath s
 		dialer:    net.Dialer{Timeout: 5 * time.Second},
 		closed:    make(chan struct{}),
 		exited:    make(chan struct{}),
+		stderr:    stderr,
 	}
 
 	ready := make(chan struct{})
@@ -245,13 +288,15 @@ func startCompressedForwardAttempt(ctx context.Context, shared *lease, sshPath s
 }
 
 type compressedForwarder struct {
-	cmd       *exec.Cmd
-	relayAddr string
-	dialer    net.Dialer
-	closed    chan struct{}
-	exited    chan struct{}
-	markOnce  sync.Once
-	closeOnce sync.Once
+	cmd          *exec.Cmd
+	relayAddr    string
+	dialer       net.Dialer
+	closed       chan struct{}
+	exited       chan struct{}
+	stderr       io.ReadCloser
+	closeTimeout time.Duration
+	markOnce     sync.Once
+	closeOnce    sync.Once
 }
 
 func (f *compressedForwarder) markClosed() {
@@ -281,8 +326,28 @@ func (f *compressedForwarder) Done() <-chan struct{} {
 
 func (f *compressedForwarder) Close() error {
 	f.closeOnce.Do(func() {
+		timeout := compressedForwardCloseTimeout
+		if f.closeTimeout > 0 {
+			timeout = f.closeTimeout
+		}
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
 		terminateProcessGroup(f.cmd, f.exited, compressedForwardShutdownGrace)
-		<-f.exited
+		select {
+		case <-f.exited:
+		case <-timer.C:
+			select {
+			case <-f.exited:
+			default:
+				// A grandchild that inherited the stderr pipe can keep the reader
+				// open after the ssh process is gone; release the forwarder at a
+				// bounded deadline instead of blocking Close forever.
+				slog.Warn("compressed forward process did not exit before close timeout; releasing", "timeout", timeout)
+				if f.stderr != nil {
+					_ = f.stderr.Close()
+				}
+			}
+		}
 		f.markClosed()
 	})
 	return nil
