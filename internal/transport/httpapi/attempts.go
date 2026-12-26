@@ -23,13 +23,18 @@ func (server *Server) startAttempt(response http.ResponseWriter, request *http.R
 			writeError(response, fault.New(403, "proxy_command_disabled", "远程模式禁止配置 ProxyCommand。"))
 			return
 		}
+		identityFile := valueOf(input.QuickConnect.IdentityFile)
+		if identityFile != "" && (server.config.Remote || !server.config.LocalFiles) {
+			writeError(response, fault.New(403, "identity_file_disabled", "远程模式不读取服务端本机私钥文件。"))
+			return
+		}
 		launchRequest.QuickConnect = &launch.QuickConnect{
 			Name:         valueOf(input.QuickConnect.Name),
 			Hostname:     input.QuickConnect.Hostname,
 			Port:         valueOf(input.QuickConnect.Port),
 			Username:     valueOf(input.QuickConnect.Username),
 			AuthMode:     string(valueOf(input.QuickConnect.AuthMode)),
-			IdentityFile: valueOf(input.QuickConnect.IdentityFile),
+			IdentityFile: identityFile,
 			ProxyCommand: proxyCommand,
 		}
 	}

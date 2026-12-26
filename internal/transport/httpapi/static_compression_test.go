@@ -1,4 +1,4 @@
-package httpapi_test
+package httpapi
 
 import (
 	"bytes"
@@ -11,28 +11,26 @@ import (
 	"testing"
 	"testing/fstest"
 	"time"
-
-	"sshworkbench/internal/transport/httpapi"
 )
 
 func newStaticCompressionServer(t *testing.T) (*httptest.Server, map[string][]byte) {
 	t.Helper()
 	modTime := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	assets := map[string][]byte{
-		"index.html":                  []byte("<!doctype html><html><body>" + strings.Repeat("hello world ", 40) + "</body></html>"),
-		"assets/app-abc123.js":        []byte("export const payload = '" + strings.Repeat("monaco-chunk-", 80) + "';\n"),
-		"assets/large-abc123.js":      []byte("export const large = '" + strings.Repeat("ssh-workbench-static-gzip-", 4000) + "';\n"),
-		"assets/app-abc123.css":       []byte("body { color: #111; }\n" + strings.Repeat(".editor { display: block; }\n", 30)),
-		"assets/icon-abc123.svg":      []byte("<svg xmlns='http://www.w3.org/2000/svg'><path d='" + strings.Repeat("M0 0L10 10", 20) + "'/></svg>"),
-		"assets/meta-abc123.json":     []byte(`{"items":[` + strings.Repeat(`"entry",`, 20) + `"end"]}`),
-		"manifest.webmanifest":        []byte(`{"name":"SSH Workbench","short_name":"sshw","display":"standalone"}`),
-		"assets/empty.js":             []byte{},
-		"assets/logo-abc123.png":      []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0},
-		"assets/font-abc123.woff2":    []byte{'w', 'O', 'F', '2', 0, 1, 0, 0, 1, 2, 3, 4},
-		"assets/bundle-abc123.js.gz":  []byte{0x1f, 0x8b, 0x08, 0x00},
-		"assets/bundle-abc123.js.br":  []byte{0x0b, 0x02, 0x80, 0x74},
-		"assets/favicon-abc123.ico":   []byte{0x00, 0x00, 0x01, 0x00},
-		"assets/photo-abc123.webp":    []byte("RIFF\x10\x00\x00\x00WEBPVP8 "),
+		"index.html":                 []byte("<!doctype html><html><body>" + strings.Repeat("hello world ", 40) + "</body></html>"),
+		"assets/app-abc123.js":       []byte("export const payload = '" + strings.Repeat("monaco-chunk-", 80) + "';\n"),
+		"assets/large-abc123.js":     []byte("export const large = '" + strings.Repeat("ssh-workbench-static-gzip-", 4000) + "';\n"),
+		"assets/app-abc123.css":      []byte("body { color: #111; }\n" + strings.Repeat(".editor { display: block; }\n", 30)),
+		"assets/icon-abc123.svg":     []byte("<svg xmlns='http://www.w3.org/2000/svg'><path d='" + strings.Repeat("M0 0L10 10", 20) + "'/></svg>"),
+		"assets/meta-abc123.json":    []byte(`{"items":[` + strings.Repeat(`"entry",`, 20) + `"end"]}`),
+		"manifest.webmanifest":       []byte(`{"name":"SSH Workbench","short_name":"sshw","display":"standalone"}`),
+		"assets/empty.js":            []byte{},
+		"assets/logo-abc123.png":     []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0},
+		"assets/font-abc123.woff2":   []byte{'w', 'O', 'F', '2', 0, 1, 0, 0, 1, 2, 3, 4},
+		"assets/bundle-abc123.js.gz": []byte{0x1f, 0x8b, 0x08, 0x00},
+		"assets/bundle-abc123.js.br": []byte{0x0b, 0x02, 0x80, 0x74},
+		"assets/favicon-abc123.ico":  []byte{0x00, 0x00, 0x01, 0x00},
+		"assets/photo-abc123.webp":   []byte("RIFF\x10\x00\x00\x00WEBPVP8 "),
 	}
 	mapFS := make(fstest.MapFS, len(assets))
 	for name, data := range assets {
@@ -40,7 +38,7 @@ func newStaticCompressionServer(t *testing.T) (*httptest.Server, map[string][]by
 	}
 	server := httptest.NewUnstartedServer(nil)
 	origin := "http://" + server.Listener.Addr().String()
-	handler, err := httpapi.New(httpapi.Config{Origin: origin, RequireAuth: false, Version: "test"}, httpapi.Services{}, mapFS)
+	handler, err := New(Config{Origin: origin, RequireAuth: false, Version: "test"}, Services{}, mapFS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,4 +275,80 @@ func TestStaticGzipHeadAndBinaryAndNotFound(t *testing.T) {
 			t.Fatalf("404 response must not be gzip encoded, got %q", got)
 		}
 	})
+}
+
+func TestStaticGzipCacheBounds(t *testing.T) {
+	cache := newStaticGzipCache()
+	entry := make([]byte, staticGzipMaxEntrySize)
+	limit := staticGzipMaxCacheSize / staticGzipMaxEntrySize
+	for index := 0; index < limit; index++ {
+		name := "assets/entry-" + strconv.Itoa(index) + ".js"
+		if !cache.put(name, entry) {
+			t.Fatalf("cache rejected entry %d before reaching total budget", index)
+		}
+	}
+	if cache.total != staticGzipMaxCacheSize {
+		t.Fatalf("cache total = %d, want %d", cache.total, staticGzipMaxCacheSize)
+	}
+	if cache.put("assets/entry-0.js", entry) {
+		t.Fatal("cache accepted duplicate entry")
+	}
+	if cache.put("assets/overflow.js", entry) {
+		t.Fatal("cache exceeded total budget")
+	}
+	if cache.total != staticGzipMaxCacheSize {
+		t.Fatalf("cache total changed after duplicate/overflow: %d", cache.total)
+	}
+	if cache.put("assets/too-large.js", make([]byte, staticGzipMaxEntrySize+1)) {
+		t.Fatal("cache accepted entry larger than per-entry budget")
+	}
+	if cache.put("assets/empty.js", nil) {
+		t.Fatal("cache accepted empty payload")
+	}
+	if first, ok := cache.get("assets/entry-0.js"); !ok || len(first) != staticGzipMaxEntrySize {
+		t.Fatal("missing cached entry")
+	}
+}
+
+func TestStaticGzipCacheServesEmbeddedAssetsWithoutRecompressing(t *testing.T) {
+	modTime := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	smallData := []byte("export const value = '" + strings.Repeat("cached-static-", 500) + "';\n")
+	largeData := bytes.Repeat([]byte("a"), staticGzipMaxSourceSize+1)
+	assets := fstest.MapFS{
+		"assets/app.js":  {Data: smallData, ModTime: modTime},
+		"assets/huge.js": {Data: largeData, ModTime: modTime},
+	}
+	server := &Server{assets: assets, gzipCache: newStaticGzipCache()}
+	get := func(route string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8622"+route, nil)
+		request.Header.Set("Accept-Encoding", "gzip")
+		recorder := httptest.NewRecorder()
+		server.static(recorder, request)
+		return recorder
+	}
+	first := get("/assets/app.js")
+	if first.Code != http.StatusOK || first.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("first compressed request failed: status=%d encoding=%q", first.Code, first.Header().Get("Content-Encoding"))
+	}
+	cached, ok := server.gzipCache.get("assets/app.js")
+	if !ok || !bytes.Equal(cached, first.Body.Bytes()) {
+		t.Fatal("embedded static asset was not cached")
+	}
+	second := get("/assets/app.js")
+	if second.Code != http.StatusOK || !bytes.Equal(second.Body.Bytes(), cached) {
+		t.Fatal("second request did not serve cached compressed bytes")
+	}
+	if !bytes.Equal(gunzipBytes(t, second.Body.Bytes()), smallData) {
+		t.Fatal("cached gzip payload does not decode to original asset")
+	}
+	huge := get("/assets/huge.js")
+	if huge.Code != http.StatusOK || huge.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("oversized asset fallback failed: status=%d encoding=%q", huge.Code, huge.Header().Get("Content-Encoding"))
+	}
+	if _, ok := server.gzipCache.get("assets/huge.js"); ok {
+		t.Fatal("asset larger than source limit was cached")
+	}
+	if !bytes.Equal(gunzipBytes(t, huge.Body.Bytes()), largeData) {
+		t.Fatal("oversized asset fallback payload mismatch")
+	}
 }

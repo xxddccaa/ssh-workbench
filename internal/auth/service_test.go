@@ -100,6 +100,38 @@ func TestPasswordHashAndRateLimit(test *testing.T) {
 	}
 }
 
+func TestLoginBusyDoesNotConsumeRateLimit(test *testing.T) {
+	password := "owner-password-long"
+	hash, err := HashPassword(password)
+	if err != nil {
+		test.Fatal(err)
+	}
+	service := New(true, hash, nil)
+	defer service.Close()
+	service.passwordWorkers <- struct{}{}
+	service.passwordWorkers <- struct{}{}
+	if _, _, err := service.Login("192.0.2.50", password); fault.As(err).Status != 429 || fault.As(err).Code != "login_busy" {
+		test.Fatalf("expected 429 login_busy, got %v", err)
+	}
+	<-service.passwordWorkers
+	<-service.passwordWorkers
+	service.mu.Lock()
+	history, exists := service.attempts["192.0.2.50"]
+	service.mu.Unlock()
+	if exists && history.count != 0 {
+		test.Fatalf("login_busy consumed per-IP quota: %+v", history)
+	}
+	for attempt := 0; attempt < perIPLimit; attempt++ {
+		_, _, err := service.Login("192.0.2.50", "wrong-password")
+		if problem := fault.As(err); problem.Status != 401 || problem.Code != "invalid_password" {
+			test.Fatalf("attempt %d: expected 401 invalid_password, got %+v", attempt+1, problem)
+		}
+	}
+	if _, _, err := service.Login("192.0.2.50", password); fault.As(err).Status != 429 || fault.As(err).Code != "login_rate_limited" {
+		test.Fatalf("expected 429 login_rate_limited after full quota, got %v", err)
+	}
+}
+
 func TestManyAddressesCannotLockTheOwnerOut(test *testing.T) {
 	password := "owner-password-long"
 	hash, err := HashPassword(password)

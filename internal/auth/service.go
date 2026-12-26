@@ -213,6 +213,16 @@ func (service *Service) Login(address, password string) (string, Session, error)
 	case service.passwordWorkers <- struct{}{}:
 		defer func() { <-service.passwordWorkers }()
 	default:
+		service.mu.Lock()
+		if current, ok := service.attempts[address]; ok {
+			if current.count <= 1 {
+				delete(service.attempts, address)
+			} else {
+				current.count--
+				service.attempts[address] = current
+			}
+		}
+		service.mu.Unlock()
 		return "", Session{}, fault.New(429, "login_busy", "登录服务繁忙，请稍后重试。")
 	}
 	if !VerifyPassword(service.passwordHash, password) {

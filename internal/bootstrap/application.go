@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"sshworkbench/internal/adapters/localpty"
@@ -70,8 +71,12 @@ type Ready struct {
 var ErrAlreadyRunning = platform.ErrAlreadyRunning
 
 func (config Config) Validate() error {
-	if _, _, err := net.SplitHostPort(config.Listen); err != nil {
+	host, _, err := net.SplitHostPort(config.Listen)
+	if err != nil {
 		return fmt.Errorf("invalid listen address: %w", err)
+	}
+	if !config.Remote && !config.Auth && !isLoopbackHost(host) {
+		return fmt.Errorf("non-loopback listen address %q requires --auth or --remote", config.Listen)
 	}
 	if config.Remote {
 		origin, err := url.Parse(config.Origin)
@@ -89,6 +94,14 @@ func (config Config) Validate() error {
 		return errors.New("terminal limits and durations must be non-negative")
 	}
 	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func Run(ctx context.Context, config Config, onReady func(Ready)) error {

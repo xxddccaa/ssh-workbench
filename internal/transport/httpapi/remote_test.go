@@ -156,6 +156,28 @@ Host jump-via-proxy
 		test.Fatalf("expected proxy_command_disabled on quickConnect attempt, got %s err=%v", attemptErrBody, err)
 	}
 
+	identityErrBody, _ := fixture.call("POST", "/api/v1/attempts", map[string]any{
+		"purpose": "terminal",
+		"quickConnect": map[string]any{
+			"hostname":     "127.0.0.1",
+			"port":         22,
+			"username":     "u",
+			"authMode":     "key",
+			"identityFile": "~/.ssh/id_ed25519",
+		},
+		"rows":        24,
+		"cols":        80,
+		"credentials": map[string]string{},
+	}, 403)
+	var identityErr struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(identityErrBody, &identityErr); err != nil || identityErr.Error.Code != "identity_file_disabled" {
+		test.Fatalf("expected identity_file_disabled on quickConnect attempt, got %s err=%v", identityErrBody, err)
+	}
+
 	// Whitespace-only proxyCommand must not be rejected with proxy_command_disabled.
 	closedPort := closedLoopbackPort(test)
 	blankBody, _ := fixture.call("POST", "/api/v1/attempts", map[string]any{
@@ -217,6 +239,12 @@ func TestRemoteTLSRequiresLoginAndDisablesLocalCapabilities(test *testing.T) {
 	fixture.call("POST", "/api/v1/auth/bootstrap", map[string]string{"token": "wrong"}, 401)
 	fixture.call("POST", "/api/v1/auth/login", map[string]string{"password": "wrong"}, 401)
 	body, headers := fixture.call("POST", "/api/v1/auth/login", map[string]string{"password": password}, 200)
+	if got := headers.Get("Strict-Transport-Security"); got != "max-age=31536000; includeSubDomains" {
+		test.Fatalf("remote HSTS mismatch: %q", got)
+	}
+	if csp := headers.Get("Content-Security-Policy"); !strings.Contains(csp, "connect-src 'self' wss://"+server.Listener.Addr().String()+";") {
+		test.Fatalf("remote CSP connect-src not narrowed to origin host: %q", csp)
+	}
 	cookie := headers.Get("Set-Cookie")
 	for _, required := range []string{"__Host-sshwb_session=", "Secure", "HttpOnly", "SameSite=Strict", "Path=/"} {
 		if !strings.Contains(cookie, required) {
@@ -256,6 +284,85 @@ func TestRemoteTLSRequiresLoginAndDisablesLocalCapabilities(test *testing.T) {
 	fixture.call("GET", "/api/v1/local-documents/anything", nil, 403)
 	fixture.call("POST", "/api/v1/attempts", map[string]any{"purpose": "terminal", "hostId": "local:shell", "rows": 24, "cols": 80, "credentials": map[string]string{}}, 403)
 	assertImportAndQuickConnectProxyBlocked(test, fixture)
+}
+
+func TestDirectOpenRejectsNonLoopbackHostAndKeepsCSPCompatible(test *testing.T) {
+	origin := "http://127.0.0.1:8622"
+	handler, err := httpapi.New(httpapi.Config{Origin: origin, RequireAuth: false, Version: "test"}, httpapi.Services{}, fstest.MapFS{
+		"index.html": {Data: []byte("<!doctype html><title>Direct</title>")},
+	})
+	if err != nil {
+		test.Fatal(err)
+	}
+	request := func(host, requestOrigin string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, origin+"/", nil)
+		req.Host = host
+		if requestOrigin != "" {
+			req.Header.Set("Origin", requestOrigin)
+		}
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+		return recorder
+	}
+	for _, host := range []string{"127.0.0.1:8622", "127.0.0.1", "localhost:8622", "localhost", "[::1]:8622"} {
+		if recorder := request(host, ""); recorder.Code != http.StatusOK {
+			test.Fatalf("loopback Host %q rejected: %d %s", host, recorder.Code, recorder.Body.String())
+		}
+	}
+	for _, host := range []string{"evil.example", "evil.example:8622", "localhost.evil.example", "127.0.0.1.evil.example", "0.0.0.0:8622", ""} {
+		recorder := request(host, "")
+		if recorder.Code != http.StatusForbidden {
+			test.Fatalf("non-loopback Host %q was not rejected: %d %s", host, recorder.Code, recorder.Body.String())
+		}
+		var problem struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(recorder.Body.Bytes(), &problem); err != nil || problem.Error.Code != "invalid_host_header" {
+			test.Fatalf("unexpected rejection for Host %q: %s err=%v", host, recorder.Body.String(), err)
+		}
+	}
+	if recorder := request("127.0.0.1:8622", "https://evil.example"); recorder.Code != http.StatusForbidden {
+		test.Fatalf("cross-origin direct-open request not rejected: %d", recorder.Code)
+	}
+	if recorder := request("127.0.0.1:8622", origin); recorder.Code != http.StatusOK {
+		test.Fatalf("same-origin direct-open request rejected: %d %s", recorder.Code, recorder.Body.String())
+	}
+	recorder := request("127.0.0.1:8622", "")
+	if got := recorder.Header().Get("Strict-Transport-Security"); got != "" {
+		test.Fatalf("non-remote response must not set HSTS: %q", got)
+	}
+	if csp := recorder.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "connect-src 'self' ws: wss:;") {
+		test.Fatalf("non-remote CSP connect-src changed: %q", csp)
+	}
+
+	configured, err := httpapi.New(httpapi.Config{Origin: "http://workbench.internal:8622", DevOrigin: "http://127.0.0.1:5173", RequireAuth: false, Version: "test"}, httpapi.Services{}, fstest.MapFS{
+		"index.html": {Data: []byte("<!doctype html><title>Configured</title>")},
+	})
+	if err != nil {
+		test.Fatal(err)
+	}
+	for _, tc := range []struct {
+		host   string
+		origin string
+		status int
+	}{
+		{host: "workbench.internal:8622", status: http.StatusOK},
+		{host: "127.0.0.1:5173", origin: "http://127.0.0.1:5173", status: http.StatusOK},
+		{host: "unconfigured.internal:8622", status: http.StatusForbidden},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://workbench.internal:8622/", nil)
+		req.Host = tc.host
+		if tc.origin != "" {
+			req.Header.Set("Origin", tc.origin)
+		}
+		rec := httptest.NewRecorder()
+		configured.ServeHTTP(rec, req)
+		if rec.Code != tc.status {
+			test.Fatalf("configured origin host=%q origin=%q: wanted %d, got %d %s", tc.host, tc.origin, tc.status, rec.Code, rec.Body.String())
+		}
+	}
 }
 
 func TestDisableLocalSSHBlocksImportAndQuickConnectProxyCommand(test *testing.T) {

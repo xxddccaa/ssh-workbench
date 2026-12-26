@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"net/url"
+	"path"
+	"strings"
 	"testing"
 	"time"
 
@@ -163,4 +166,72 @@ func TestWebSocketControlFrameWriteTimeout(test *testing.T) {
 			test.Fatalf("expected context.Canceled, got %v", err)
 		}
 	})
+}
+
+func matchesOriginPattern(patterns []string, host string) bool {
+	for _, pattern := range patterns {
+		if matched, err := path.Match(strings.ToLower(pattern), strings.ToLower(host)); err == nil && matched {
+			return true
+		}
+	}
+	return false
+}
+
+func TestDirectOpenWebSocketOriginPatterns(test *testing.T) {
+	origin, err := url.Parse("http://127.0.0.1:8622")
+	if err != nil {
+		test.Fatal(err)
+	}
+	server := &Server{
+		config:  Config{Origin: origin.String(), DevOrigin: "http://127.0.0.1:5173", RequireAuth: false, Remote: false},
+		origin:  origin,
+		origins: map[string]bool{origin.String(): true, "http://127.0.0.1:5173": true},
+	}
+	patterns := server.originPatterns()
+	for _, pattern := range patterns {
+		if pattern == "*" {
+			test.Fatal("direct-open WebSocket origin patterns must not include wildcard")
+		}
+	}
+	for _, host := range []string{"127.0.0.1:8622", "127.0.0.1:5173", "127.0.0.1", "localhost:3000", "localhost", "[::1]:8622", "[::1]"} {
+		if !matchesOriginPattern(patterns, host) {
+			test.Fatalf("loopback origin host %q not allowed by %v", host, patterns)
+		}
+	}
+	for _, host := range []string{"evil.example", "evil.example:8622", "127.0.0.1.evil.example", "localhost.evil.example", "0.0.0.0:8622"} {
+		if matchesOriginPattern(patterns, host) {
+			test.Fatalf("non-loopback origin host %q allowed by %v", host, patterns)
+		}
+	}
+
+	configuredOrigin, err := url.Parse("http://workbench.internal:8622")
+	if err != nil {
+		test.Fatal(err)
+	}
+	configured := &Server{
+		config:  Config{Origin: configuredOrigin.String(), RequireAuth: false, Remote: false},
+		origin:  configuredOrigin,
+		origins: map[string]bool{configuredOrigin.String(): true},
+	}
+	configuredPatterns := configured.originPatterns()
+	if !matchesOriginPattern(configuredPatterns, "workbench.internal:8622") {
+		test.Fatalf("configured origin host not allowed by %v", configuredPatterns)
+	}
+	if matchesOriginPattern(configuredPatterns, "evil.example") {
+		test.Fatalf("unexpected origin host allowed by %v", configuredPatterns)
+	}
+
+	remoteOrigin, err := url.Parse("https://[::1]:8622")
+	if err != nil {
+		test.Fatal(err)
+	}
+	remote := &Server{
+		config:  Config{Origin: remoteOrigin.String(), RequireAuth: true, Remote: true},
+		origin:  remoteOrigin,
+		origins: map[string]bool{remoteOrigin.String(): true},
+	}
+	remotePatterns := remote.originPatterns()
+	if matchesOriginPattern(remotePatterns, "evil.example") || !matchesOriginPattern(remotePatterns, "[::1]:8622") {
+		test.Fatalf("remote origin patterns mismatch: %v", remotePatterns)
+	}
 }

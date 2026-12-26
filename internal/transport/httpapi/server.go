@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/subtle"
@@ -67,10 +68,11 @@ type Services struct {
 
 type Server struct {
 	Services
-	config  Config
-	origin  *url.URL
-	origins map[string]bool
-	assets  fs.FS
+	config    Config
+	origin    *url.URL
+	origins   map[string]bool
+	assets    fs.FS
+	gzipCache *staticGzipCache
 }
 
 type sessionKey struct{}
@@ -86,7 +88,7 @@ func New(config Config, services Services, assets fs.FS) (http.Handler, error) {
 			return nil, errors.New("remote mode requires HTTPS")
 		}
 	}
-	server := &Server{Services: services, config: config, origin: origin, origins: map[string]bool{config.Origin: true}, assets: assets}
+	server := &Server{Services: services, config: config, origin: origin, origins: map[string]bool{config.Origin: true}, assets: assets, gzipCache: newStaticGzipCache()}
 	if config.DevOrigin != "" {
 		development, err := url.Parse(config.DevOrigin)
 		if config.Remote || err != nil || development.Scheme != "http" || development.Hostname() != "127.0.0.1" || development.Path != "" || development.RawQuery != "" || development.User != nil || development.Fragment != "" {
@@ -174,7 +176,10 @@ func (server *Server) boundary(next http.Handler) http.Handler {
 		response.Header().Set("X-Content-Type-Options", "nosniff")
 		response.Header().Set("Referrer-Policy", "no-referrer")
 		response.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
-		response.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws: wss:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+		if server.config.Remote {
+			response.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		response.Header().Set("Content-Security-Policy", server.contentSecurityPolicy())
 		response.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 		response.Header().Set("Cache-Control", "no-store")
 		if server.config.RequireAuth {
@@ -193,12 +198,59 @@ func (server *Server) boundary(next http.Handler) http.Handler {
 				writeError(response, fault.New(403, "https_required", "远程访问必须使用 HTTPS。"))
 				return
 			}
-		} else if origin := request.Header.Get("Origin"); origin != "" && !server.origins[origin] && !sameHostOrigin(origin, request.Host) {
-			writeError(response, fault.New(403, "invalid_origin", "已拒绝来自其他网页的请求。"))
-			return
+		} else {
+			if !server.config.Remote && !server.directOpenHostAllowed(request.Host) {
+				writeError(response, fault.New(403, "invalid_host_header", "本地直连模式仅允许通过回环地址或已配置的源访问。"))
+				return
+			}
+			if origin := request.Header.Get("Origin"); origin != "" && !server.origins[origin] && !sameHostOrigin(origin, request.Host) {
+				writeError(response, fault.New(403, "invalid_origin", "已拒绝来自其他网页的请求。"))
+				return
+			}
 		}
 		next.ServeHTTP(response, request)
 	})
+}
+
+func (server *Server) contentSecurityPolicy() string {
+	connectSources := "'self' ws: wss:"
+	if server.config.Remote {
+		connectSources = "'self' wss://" + server.origin.Host
+	}
+	return "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src " + connectSources + "; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+}
+
+func requestHostname(hostport string) (string, bool) {
+	parsed, err := url.Parse("http://" + hostport)
+	if err != nil || parsed.User != nil || parsed.Host == "" || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", false
+	}
+	return parsed.Hostname(), true
+}
+
+func isLoopbackHostname(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func (server *Server) directOpenHostAllowed(requestHost string) bool {
+	host, ok := requestHostname(requestHost)
+	if !ok {
+		return false
+	}
+	if isLoopbackHostname(host) {
+		return true
+	}
+	for origin := range server.origins {
+		parsed, err := url.Parse(origin)
+		if err == nil && parsed.Hostname() != "" && strings.EqualFold(parsed.Hostname(), host) {
+			return true
+		}
+	}
+	return false
 }
 
 func sameHostOrigin(rawOrigin, requestHost string) bool {
@@ -334,6 +386,87 @@ func (server *Server) logout(response http.ResponseWriter, request *http.Request
 	response.WriteHeader(http.StatusNoContent)
 }
 
+const (
+	staticGzipMaxSourceSize = 8 << 20
+	staticGzipMaxEntrySize  = 4 << 20
+	staticGzipMaxCacheSize  = 32 << 20
+)
+
+type staticGzipCache struct {
+	mu      sync.Mutex
+	entries map[string][]byte
+	total   int
+}
+
+func newStaticGzipCache() *staticGzipCache {
+	return &staticGzipCache{entries: make(map[string][]byte)}
+}
+
+func (cache *staticGzipCache) get(filename string) ([]byte, bool) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	data, ok := cache.entries[filename]
+	return data, ok
+}
+
+func (cache *staticGzipCache) put(filename string, data []byte) bool {
+	if len(data) == 0 || len(data) > staticGzipMaxEntrySize {
+		return false
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if _, exists := cache.entries[filename]; exists {
+		return false
+	}
+	if cache.total+len(data) > staticGzipMaxCacheSize {
+		return false
+	}
+	cache.entries[filename] = data
+	cache.total += len(data)
+	return true
+}
+
+func compressStaticAsset(data []byte) ([]byte, error) {
+	var buffer bytes.Buffer
+	writer := staticGzipPool.Get().(*gzip.Writer)
+	writer.Reset(&buffer)
+	_, writeErr := writer.Write(data)
+	closeErr := writer.Close()
+	writer.Reset(io.Discard)
+	staticGzipPool.Put(writer)
+	if writeErr != nil {
+		return nil, writeErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	return buffer.Bytes(), nil
+}
+
+func (server *Server) compressedStaticAsset(filename string, info fs.FileInfo) ([]byte, bool) {
+	if server.gzipCache == nil {
+		return nil, false
+	}
+	if cached, ok := server.gzipCache.get(filename); ok {
+		return cached, true
+	}
+	if info.Size() < 0 || info.Size() > staticGzipMaxSourceSize {
+		return nil, false
+	}
+	data, err := fs.ReadFile(server.assets, filename)
+	if err != nil {
+		return nil, false
+	}
+	compressed, err := compressStaticAsset(data)
+	if err != nil || len(compressed) == 0 {
+		return nil, false
+	}
+	if len(compressed) <= staticGzipMaxEntrySize {
+		server.gzipCache.put(filename, compressed)
+	}
+	return compressed, true
+}
+
 var staticGzipPool = sync.Pool{
 	New: func() any {
 		writer, _ := gzip.NewWriterLevel(io.Discard, gzip.DefaultCompression)
@@ -453,6 +586,79 @@ func (w *gzipResponseWriter) Close() error {
 	return err
 }
 
+// precompressedResponseWriter serves a cached gzip payload while preserving
+// http.FileServer's content-type, conditional request, and HEAD behaviour.
+type precompressedResponseWriter struct {
+	rw          http.ResponseWriter
+	body        []byte
+	isHead      bool
+	wroteHeader bool
+	compress    bool
+	sent        bool
+}
+
+func (w *precompressedResponseWriter) Header() http.Header {
+	return w.rw.Header()
+}
+
+func (w *precompressedResponseWriter) WriteHeader(status int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	if status == http.StatusOK && w.rw.Header().Get("Content-Encoding") == "" {
+		w.rw.Header().Del("Content-Length")
+		w.rw.Header().Set("Content-Encoding", "gzip")
+		w.compress = true
+	}
+	w.rw.WriteHeader(status)
+}
+
+func (w *precompressedResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if !w.compress {
+		return w.rw.Write(p)
+	}
+	if w.isHead {
+		return len(p), nil
+	}
+	if !w.sent {
+		w.sent = true
+		written, err := w.rw.Write(w.body)
+		if err != nil {
+			return 0, err
+		}
+		if written != len(w.body) {
+			return 0, io.ErrShortWrite
+		}
+	}
+	return len(p), nil
+}
+
+func (w *precompressedResponseWriter) Unwrap() http.ResponseWriter {
+	return w.rw
+}
+
+func (w *precompressedResponseWriter) Close() error {
+	if !w.compress || w.isHead || w.sent {
+		return nil
+	}
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	w.sent = true
+	written, err := w.rw.Write(w.body)
+	if err != nil {
+		return err
+	}
+	if written != len(w.body) {
+		return io.ErrShortWrite
+	}
+	return nil
+}
+
 func (server *Server) static(response http.ResponseWriter, request *http.Request) {
 	filename := strings.TrimPrefix(request.URL.Path, "/")
 	if filename == "" || filename == "editor" || filename == "local-editor" {
@@ -462,7 +668,8 @@ func (server *Server) static(response http.ResponseWriter, request *http.Request
 		http.NotFound(response, request)
 		return
 	}
-	if _, err := fs.Stat(server.assets, filename); err != nil {
+	info, err := fs.Stat(server.assets, filename)
+	if err != nil {
 		if filename == "index.html" {
 			http.Error(response, "Frontend not built. Run: cd web && npm ci && npm run build", 503)
 		} else {
@@ -485,12 +692,22 @@ func (server *Server) static(response http.ResponseWriter, request *http.Request
 	if isCompressibleStaticAsset(filename) {
 		addVary(response.Header(), "Accept-Encoding")
 		if request.Header.Get("Range") == "" && acceptsGzip(request.Header) {
-			gw := &gzipResponseWriter{
-				rw:     response,
-				isHead: request.Method == http.MethodHead,
+			if compressed, ok := server.compressedStaticAsset(filename, info); ok {
+				pw := &precompressedResponseWriter{
+					rw:     response,
+					body:   compressed,
+					isHead: request.Method == http.MethodHead,
+				}
+				defer pw.Close()
+				target = pw
+			} else {
+				gw := &gzipResponseWriter{
+					rw:     response,
+					isHead: request.Method == http.MethodHead,
+				}
+				defer gw.Close()
+				target = gw
 			}
-			defer gw.Close()
-			target = gw
 		}
 	}
 	http.FileServerFS(server.assets).ServeHTTP(target, clone)
