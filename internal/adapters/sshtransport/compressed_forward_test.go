@@ -2,14 +2,17 @@ package sshtransport
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -17,6 +20,52 @@ import (
 	"sshworkbench/internal/fault"
 	"sshworkbench/internal/hosts"
 )
+
+// TestMain doubles as the fake ssh subprocess for
+// TestCompressedForwarderReapsExitedAfterCloseTimeout: with
+// SSHW_TEST_FAKE_SSH_MODE=relay the test binary acts as the relay process and
+// starts a descendant in its own process group; with =descendant it holds the
+// inherited stdout and stderr descriptors open until the test kills it.
+func TestMain(main *testing.M) {
+	switch os.Getenv("SSHW_TEST_FAKE_SSH_MODE") {
+	case "relay":
+		runFakeSSHRelay()
+	case "descendant":
+		time.Sleep(time.Minute)
+		os.Exit(0)
+	}
+	os.Exit(main.Run())
+}
+
+func runFakeSSHRelay() {
+	descendant := exec.Command(os.Args[0], "descendant")
+	env := make([]string, 0, len(os.Environ())+1)
+	for _, entry := range os.Environ() {
+		if strings.HasPrefix(entry, "SSHW_TEST_FAKE_SSH_MODE=") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	descendant.Env = append(env, "SSHW_TEST_FAKE_SSH_MODE=descendant")
+	descendant.Stdin = nil
+	descendant.Stdout = os.Stdout
+	descendant.Stderr = os.Stderr
+	// Explicitly move the descendant into its own process group so it
+	// survives termination of the relay's process group while keeping the
+	// inherited stdout/stderr descriptors open.
+	configureChildProcessGroup(descendant)
+	if err := descendant.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "fake ssh relay: start descendant: %v\n", err)
+		os.Exit(2)
+	}
+	if err := os.WriteFile(os.Getenv("SSHW_TEST_DESCENDANT_PID"), []byte(strconv.Itoa(descendant.Process.Pid)+"\n"), 0600); err != nil {
+		fmt.Fprintf(os.Stderr, "fake ssh relay: record descendant pid: %v\n", err)
+		os.Exit(3)
+	}
+	fmt.Fprintln(os.Stderr, "debug1: Entering interactive session.")
+	time.Sleep(time.Minute)
+	os.Exit(0)
+}
 
 func TestBuildCompressedSSHArgs(test *testing.T) {
 	test.Run("sshcfg alias uses OpenSSH config with compression and strict safety flags", func(test *testing.T) {
@@ -373,21 +422,19 @@ func TestCompressedForwarderAgentIsolation(test *testing.T) {
 
 func TestCompressedForwarderReapsExitedAfterCloseTimeout(test *testing.T) {
 	if runtime.GOOS == "windows" {
-		test.Skip("POSIX shell fixture")
+		test.Skip("POSIX process-group fixture")
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		test.Fatal(err)
 	}
 	dir := test.TempDir()
 	pidFile := filepath.Join(dir, "descendant.pid")
-	script := filepath.Join(dir, "ssh")
-	content := "#!/bin/sh\n" +
-		"set -m\n" +
-		"sleep 30 &\n" +
-		"printf '%s\\n' \"$!\" > \"$SSHW_TEST_DESCENDANT_PID\"\n" +
-		"printf 'debug1: Entering interactive session.\\n' >&2\n" +
-		"exec sleep 30\n"
-	if err := os.WriteFile(script, []byte(content), 0755); err != nil {
+	if err := os.Symlink(executable, filepath.Join(dir, "ssh")); err != nil {
 		test.Fatal(err)
 	}
 	test.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	test.Setenv("SSHW_TEST_FAKE_SSH_MODE", "relay")
 	test.Setenv("SSHW_TEST_DESCENDANT_PID", pidFile)
 
 	connector := &Connector{}
@@ -422,22 +469,40 @@ func TestCompressedForwarderReapsExitedAfterCloseTimeout(test *testing.T) {
 		_ = descendant.Kill()
 		_, _ = descendant.Wait()
 	})
+	if err := descendant.Signal(syscall.Signal(0)); err != nil {
+		test.Fatalf("descendant %d is not running before Close: %v", pid, err)
+	}
+	select {
+	case <-forwarder.exited:
+		test.Fatal("relay exited before Close; fixture never exercised the close timeout")
+	default:
+	}
 
 	// Keep the test quick while still exercising the bounded Close timeout:
-	// the background descendant lives in its own process group and keeps the
-	// inherited stdio descriptors open after the direct process is killed.
-	forwarder.closeTimeout = 150 * time.Millisecond
+	// the descendant lives in its own process group and keeps the inherited
+	// stdout/stderr descriptors open after the relay process is killed.
+	forwarder.closeTimeout = 200 * time.Millisecond
 	closeStart := time.Now()
 	if err := forwarder.Close(); err != nil {
 		test.Fatal(err)
 	}
-	if elapsed := time.Since(closeStart); elapsed > 3*time.Second {
+	elapsed := time.Since(closeStart)
+	if elapsed < forwarder.closeTimeout {
+		test.Fatalf("Close returned after %v, before the %v timeout: the descendant did not hold the relay's descriptors", elapsed, forwarder.closeTimeout)
+	}
+	if elapsed > 3*time.Second {
 		test.Fatalf("Close took too long: %v", elapsed)
+	}
+	if err := descendant.Signal(syscall.Signal(0)); err != nil {
+		test.Fatalf("descendant %d did not survive relay termination: %v", pid, err)
 	}
 	select {
 	case <-forwarder.exited:
 	case <-time.After(2 * time.Second):
 		test.Fatal("exited channel stayed open after Close; inherited stdout/stderr blocked cmd.Wait")
+	}
+	if forwarder.cmd.ProcessState == nil {
+		test.Fatal("relay process was not reaped after exited closed")
 	}
 }
 

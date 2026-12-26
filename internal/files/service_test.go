@@ -10,6 +10,7 @@ import (
 	"net"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2160,7 +2161,7 @@ func TestWalkTreeAndArchiveSkipSpecialFiles(test *testing.T) {
 	defer service.Close()
 
 	var usage Usage
-	entries, err := walkTree(context.Background(), remote, "/workspace/dir", &usage)
+	entries, err := walkTree(context.Background(), remote, "/workspace/dir", &usage, walkAllEntries)
 	if err != nil {
 		test.Fatalf("walkTree failed: %v", err)
 	}
@@ -2175,6 +2176,27 @@ func TestWalkTreeAndArchiveSkipSpecialFiles(test *testing.T) {
 		if !scanned[want] {
 			test.Fatalf("walkTree missed entry %q: %+v", want, entries)
 		}
+	}
+
+	var archiveUsage Usage
+	archiveEntries, err := walkTree(context.Background(), remote, "/workspace/dir", &archiveUsage, walkArchiveEntries)
+	if err != nil {
+		test.Fatalf("archive walkTree failed: %v", err)
+	}
+	if archiveUsage.Files != 2 || archiveUsage.Bytes != 8 || archiveUsage.Directories != 1 || archiveUsage.Symlinks != 0 {
+		test.Fatalf("archive walkTree should skip special files: %+v", archiveUsage)
+	}
+	archived := make(map[string]bool)
+	for _, entry := range archiveEntries {
+		archived[entry.relative] = true
+	}
+	for _, special := range []string{"pipe", "socket", "zero"} {
+		if archived[special] {
+			test.Fatalf("archive walkTree included special file %q: %+v", special, archiveEntries)
+		}
+	}
+	if len(archiveEntries) != 3 {
+		test.Fatalf("archive walkTree entries = %+v, want keep.txt, sub, sub/inner.txt", archiveEntries)
 	}
 
 	inspected, err := service.Inspect(context.Background(), "owner", "term-1", "/workspace/dir")
@@ -2206,6 +2228,45 @@ func TestWalkTreeAndArchiveSkipSpecialFiles(test *testing.T) {
 		case "/workspace/dir/pipe", "/workspace/dir/socket", "/workspace/dir/zero":
 			test.Fatalf("Archive opened special file %q", opened)
 		}
+	}
+}
+
+func TestArchiveExcludesSpecialFilesFromEntryLimit(test *testing.T) {
+	items := make([]fs.FileInfo, 0, TreeEntryLimit+1)
+	items = append(items, fakeFileInfo{name: "keep.txt", size: 5, mode: 0644})
+	for index := 0; index < TreeEntryLimit; index++ {
+		items = append(items, fakeFileInfo{name: "fifo-" + strconv.Itoa(index), mode: fs.ModeNamedPipe | 0600})
+	}
+	remote := &archiveRecheckRemote{
+		archiveErrorRemote: &archiveErrorRemote{
+			dirItems: map[string][]fs.FileInfo{
+				"/workspace/dir": items,
+			},
+			openFiles: map[string][]byte{
+				"/workspace/dir/keep.txt": []byte("hello"),
+			},
+		},
+	}
+	service := newUploadTestService(remote)
+	defer service.Close()
+
+	var zipped bytes.Buffer
+	if err := service.Archive(context.Background(), "owner", "term-1", "/workspace/dir", func(string) io.Writer { return &zipped }); err != nil {
+		test.Fatalf("Archive failed with %d FIFOs alongside one regular file: %v", TreeEntryLimit, err)
+	}
+	reader, err := zip.NewReader(bytes.NewReader(zipped.Bytes()), int64(zipped.Len()))
+	if err != nil {
+		test.Fatalf("invalid zip: %v", err)
+	}
+	names := make([]string, 0, len(reader.File))
+	for _, file := range reader.File {
+		names = append(names, file.Name)
+	}
+	if strings.Join(names, ",") != "dir/keep.txt" {
+		test.Fatalf("unexpected archive entries: %v, want [dir/keep.txt]", names)
+	}
+	if strings.Join(remote.opened, ",") != "/workspace/dir/keep.txt" {
+		test.Fatalf("Archive opened unexpected files: %v", remote.opened)
 	}
 }
 

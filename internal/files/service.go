@@ -541,13 +541,28 @@ type treeEntry struct {
 	relative  string
 }
 
+// walkFilter selects whether special files (FIFOs, sockets, devices) join the
+// walkTree inventory.
+type walkFilter bool
+
+const (
+	// walkAllEntries keeps special files so Inspect and recursive delete
+	// confirm and unlink every entry in the tree.
+	walkAllEntries walkFilter = true
+	// walkArchiveEntries drops special files: Archive never packs them, so
+	// they must not count toward its entry limit or inventory at all.
+	walkArchiveEntries walkFilter = false
+)
+
 // walkTree inventories directories, symlinks and non-directory entries without
-// following symlinks. Special files (FIFOs, sockets, devices) stay in the
-// inventory so Inspect and recursive delete account for and unlink them, while
-// only regular files contribute Bytes; Archive filters them out before opening
-// anything. It fails rather than truncating, so callers never act on a partial
-// picture.
-func walkTree(ctx context.Context, remote Remote, root string, usage *Usage) ([]treeEntry, error) {
+// following symlinks. With walkAllEntries, special files (FIFOs, sockets,
+// devices) stay in the inventory so Inspect and recursive delete account for
+// and unlink them; only regular files contribute Bytes. With
+// walkArchiveEntries, special files are skipped entirely before the entry
+// limit is checked, so a directory full of FIFOs cannot make Archive fail with
+// tree_too_large. It fails rather than truncating, so callers never act on a
+// partial picture.
+func walkTree(ctx context.Context, remote Remote, root string, usage *Usage, filter walkFilter) ([]treeEntry, error) {
 	info, err := remote.Lstat(root)
 	if err != nil {
 		return nil, err
@@ -569,6 +584,11 @@ func walkTree(ctx context.Context, remote Remote, root string, usage *Usage) ([]
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			mode := item.Mode()
+			isSpecial := mode&fs.ModeSymlink == 0 && !item.IsDir() && !mode.IsRegular()
+			if isSpecial && filter == walkArchiveEntries {
+				continue
+			}
 			if len(entries) >= TreeEntryLimit {
 				return fault.New(413, "tree_too_large", "目录超过 10,000 项，请使用终端处理。")
 			}
@@ -580,7 +600,7 @@ func walkTree(ctx context.Context, remote Remote, root string, usage *Usage) ([]
 			child := path.Join(directory, name)
 			childRelative := path.Join(relative, name)
 			switch {
-			case item.Mode()&fs.ModeSymlink != 0:
+			case mode&fs.ModeSymlink != 0:
 				usage.Symlinks++
 				entries = append(entries, treeEntry{path: child, info: item, relative: childRelative})
 			case item.IsDir():
@@ -591,7 +611,7 @@ func walkTree(ctx context.Context, remote Remote, root string, usage *Usage) ([]
 				entries = append(entries, treeEntry{path: child, directory: true, info: item, relative: childRelative})
 			default:
 				usage.Files++
-				if item.Mode().IsRegular() {
+				if mode.IsRegular() {
 					usage.Bytes += item.Size()
 				}
 				entries = append(entries, treeEntry{path: child, info: item, relative: childRelative})
@@ -611,7 +631,7 @@ func (service *Service) Inspect(ctx context.Context, owner, terminalID, director
 	var usage Usage
 	err := service.withControl(ctx, owner, terminalID, true, func(remote Remote) error {
 		next := Usage{Path: directory}
-		if _, err := walkTree(ctx, remote, directory, &next); err != nil {
+		if _, err := walkTree(ctx, remote, directory, &next, walkAllEntries); err != nil {
 			return FileError(err)
 		}
 		usage = next
@@ -625,7 +645,7 @@ func (service *Service) Inspect(ctx context.Context, owner, terminalID, director
 // if the tree changed since then nothing is deleted.
 func removeTree(ctx context.Context, remote Remote, root string, expected int) error {
 	var usage Usage
-	entries, err := walkTree(ctx, remote, root, &usage)
+	entries, err := walkTree(ctx, remote, root, &usage, walkAllEntries)
 	if err != nil {
 		return err
 	}
@@ -948,9 +968,10 @@ func (service *Service) Download(ctx context.Context, owner, terminalID, filenam
 	return FileError(err)
 }
 
-// Archive streams a directory as a zip file. Symlinks are skipped (never
-// followed); limits are checked on a complete inventory before any bytes are
-// written, so an oversized tree fails with a normal error response.
+// Archive streams a directory as a zip file. Symlinks and special files are
+// skipped (never followed or opened, and excluded from the archive inventory);
+// limits are checked on a complete inventory before any bytes are written, so
+// an oversized tree fails with a normal error response.
 func (service *Service) Archive(ctx context.Context, owner, terminalID, directory string, begin func(string) io.Writer) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Hour)
 	defer cancel()
@@ -966,7 +987,7 @@ func (service *Service) Archive(ctx context.Context, owner, terminalID, director
 	}
 	defer release()
 	var usage Usage
-	entries, err := walkTree(ctx, remote, directory, &usage)
+	entries, err := walkTree(ctx, remote, directory, &usage, walkArchiveEntries)
 	if err != nil {
 		return FileError(err)
 	}
