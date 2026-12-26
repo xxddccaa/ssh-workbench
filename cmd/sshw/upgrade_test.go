@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -57,8 +58,10 @@ func TestFindChecksumAndExtractBinary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mode := tarInfo.Mode().Perm(); mode != 0o755 {
-		t.Fatalf("staged tar binary mode = %o, want 755", mode)
+	if runtime.GOOS != "windows" {
+		if mode := tarInfo.Mode().Perm(); mode != 0o755 {
+			t.Fatalf("staged tar binary mode = %o, want 755", mode)
+		}
 	}
 
 	var zipBuf bytes.Buffer
@@ -416,8 +419,10 @@ func TestDownloadArchiveWithProgressStreamsToDiskAndCleansUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mode := info.Mode().Perm(); mode != 0o600 {
-		t.Fatalf("archive temp mode = %o, want 600", mode)
+	if runtime.GOOS != "windows" {
+		if mode := info.Mode().Perm(); mode != 0o600 {
+			t.Fatalf("archive temp mode = %o, want 600", mode)
+		}
 	}
 	if out := progress.String(); !strings.Contains(out, "100%") {
 		t.Fatalf("progress output missing completion: %q", out)
@@ -462,18 +467,25 @@ func TestReplaceBinarySyncsAndInstallsStagedFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mode := info.Mode().Perm(); mode != 0o755 {
-		t.Fatalf("target mode = %o, want 755", mode)
-	}
 	if _, err := os.Stat(staged); !os.IsNotExist(err) {
 		t.Fatalf("staged file still present after rename: %v", err)
 	}
-	entries, err := os.ReadDir(directory)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 || entries[0].Name() != "sshw" {
-		t.Fatalf("unexpected files after replace: %v", entries)
+	if runtime.GOOS == "windows" {
+		backup, backupErr := os.ReadFile(target + ".old")
+		if backupErr != nil || string(backup) != "old-binary" {
+			t.Fatalf("expected Windows .old backup with previous binary: %q, %v", backup, backupErr)
+		}
+	} else {
+		if mode := info.Mode().Perm(); mode != 0o755 {
+			t.Fatalf("target mode = %o, want 755", mode)
+		}
+		entries, err := os.ReadDir(directory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 || entries[0].Name() != "sshw" {
+			t.Fatalf("unexpected files after replace: %v", entries)
+		}
 	}
 }
 
@@ -513,13 +525,21 @@ func TestCleanupStaleWindowsBackups(t *testing.T) {
 	staleUnique := target + ".old.11.22"
 	keep := target + ".old.33.44"
 	unrelated := filepath.Join(directory, "other.old")
-	for _, path := range []string{target, staleDefault, staleUnique, keep, unrelated} {
+	notGeneratedNotes := target + ".old-notes"
+	notGeneratedNonNumeric := target + ".old.abc.123"
+	notGeneratedExtraPart := target + ".old.1.2.3"
+	notGeneratedTimestamp := target + ".old.1."
+	preserved := []string{target, keep, unrelated, notGeneratedNotes, notGeneratedNonNumeric, notGeneratedExtraPart, notGeneratedTimestamp}
+	for _, path := range []string{staleDefault, staleUnique} {
+		preserved = append(preserved, path)
+	}
+	for _, path := range preserved {
 		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	cleanupStaleWindowsBackups(target, keep)
-	for _, path := range []string{target, keep, unrelated} {
+	for _, path := range []string{target, keep, unrelated, notGeneratedNotes, notGeneratedNonNumeric, notGeneratedExtraPart, notGeneratedTimestamp} {
 		if _, err := os.Stat(path); err != nil {
 			t.Fatalf("expected %s to remain: %v", path, err)
 		}
@@ -529,6 +549,25 @@ func TestCleanupStaleWindowsBackups(t *testing.T) {
 			t.Fatalf("expected %s to be removed, err=%v", path, err)
 		}
 	}
+
+	t.Run("preserves matching directories", func(t *testing.T) {
+		root := t.TempDir()
+		exe := filepath.Join(root, "sshw.exe")
+		backupDir := exe + ".old"
+		uniqueDir := exe + ".old.11.22"
+		for _, dir := range []string{backupDir, uniqueDir} {
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cleanupStaleWindowsBackups(exe, "")
+		for _, dir := range []string{backupDir, uniqueDir} {
+			info, err := os.Stat(dir)
+			if err != nil || !info.IsDir() {
+				t.Fatalf("expected directory %s to remain: %v", dir, err)
+			}
+		}
+	})
 }
 
 func TestUpgradeRunningServerHint(t *testing.T) {
@@ -536,33 +575,60 @@ func TestUpgradeRunningServerHint(t *testing.T) {
 		name     string
 		goos     string
 		pid      int
+		managed  bool
 		contains []string
+		excludes []string
 	}{
 		{
-			name:     "darwin",
+			name:     "darwin launch agent",
 			goos:     "darwin",
 			pid:      123,
-			contains: []string{"PID 123", "launchctl kickstart -k gui/$(id -u)/com.sshworkbench.sshw"},
+			managed:  true,
+			contains: []string{"PID 123", "LaunchAgent", "launchctl kickstart -k gui/$(id -u)/com.sshworkbench.sshw"},
 		},
 		{
-			name:     "linux",
+			name:     "linux systemd user service",
 			goos:     "linux",
 			pid:      456,
-			contains: []string{"PID 456", "systemctl --user restart sshw.service"},
+			managed:  true,
+			contains: []string{"PID 456", "systemd", "systemctl --user restart sshw.service"},
+		},
+		{
+			name:     "darwin ordinary daemon",
+			goos:     "darwin",
+			pid:      789,
+			managed:  false,
+			contains: []string{"PID 789", "停止", "原启动参数"},
+			excludes: []string{"launchctl"},
+		},
+		{
+			name:     "linux ordinary daemon",
+			goos:     "linux",
+			pid:      321,
+			managed:  false,
+			contains: []string{"PID 321", "停止", "原启动参数"},
+			excludes: []string{"systemctl"},
 		},
 		{
 			name:     "windows without pid",
 			goos:     "windows",
 			pid:      0,
-			contains: []string{"重启服务"},
+			managed:  false,
+			contains: []string{"原启动参数"},
+			excludes: []string{"launchctl", "systemctl"},
 		},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			hint := upgradeRunningServerHint(testCase.goos, testCase.pid)
+			hint := upgradeRunningServerHint(testCase.goos, testCase.pid, testCase.managed)
 			for _, want := range testCase.contains {
 				if !strings.Contains(hint, want) {
 					t.Fatalf("hint %q missing %q", hint, want)
+				}
+			}
+			for _, unwanted := range testCase.excludes {
+				if strings.Contains(hint, unwanted) {
+					t.Fatalf("hint %q should not contain %q", hint, unwanted)
 				}
 			}
 			if testCase.pid == 0 && strings.Contains(hint, "PID") {
@@ -570,4 +636,52 @@ func TestUpgradeRunningServerHint(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAutostartMatchesPID(t *testing.T) {
+	cases := []struct {
+		name  string
+		state autostartState
+		pid   int
+		want  bool
+	}{
+		{name: "matching managed pid", state: autostartState{Loaded: true, PID: 123}, pid: 123, want: true},
+		{name: "mismatched pid", state: autostartState{Loaded: true, PID: 123}, pid: 456, want: false},
+		{name: "service not loaded", state: autostartState{Loaded: false, PID: 123}, pid: 123, want: false},
+		{name: "unknown service pid", state: autostartState{Loaded: true, PID: 0}, pid: 123, want: false},
+		{name: "unknown running pid", state: autostartState{Loaded: true, PID: 123}, pid: 0, want: false},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			if got := autostartMatchesPID(testCase.state, testCase.pid); got != testCase.want {
+				t.Fatalf("autostartMatchesPID(%+v, %d) = %v, want %v", testCase.state, testCase.pid, got, testCase.want)
+			}
+		})
+	}
+}
+
+func TestUpgradeProbeDataDir(t *testing.T) {
+	directory := t.TempDir()
+	configured := filepath.Join(directory, "custom-data")
+	if got := upgradeProbeDataDir(configured); got != configured {
+		t.Fatalf("explicit data dir = %q, want %q", got, configured)
+	}
+	relative := "relative-upgrade-data"
+	wantAbsolute := filepath.Join(mustWorkingDirectory(t), relative)
+	if got := upgradeProbeDataDir(relative); got != wantAbsolute {
+		t.Fatalf("relative data dir = %q, want %q", got, wantAbsolute)
+	}
+	defaultDir := upgradeProbeDataDir("")
+	if filepath.Base(defaultDir) != "ssh-workbench" {
+		t.Fatalf("default data dir = %q, want ssh-workbench suffix", defaultDir)
+	}
+}
+
+func mustWorkingDirectory(t *testing.T) string {
+	t.Helper()
+	directory, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return directory
 }

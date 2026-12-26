@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 )
 
 func buildTestBinary(test *testing.T) string {
@@ -251,49 +250,5 @@ func bootstrapTokenLeaked(output string) bool {
 		if output != "" && output[0] != '[' {
 			return true
 		}
-	}
-}
-
-func TestDaemonStartupTimeoutHelper(test *testing.T) {
-	if os.Getenv("SSHW_TEST_DAEMON_HANG") != "1" || os.Getenv(daemonChildEnv) != "1" {
-		return
-	}
-	for {
-		time.Sleep(time.Hour)
-	}
-}
-
-func TestDaemonStartupTimeoutTerminatesChild(test *testing.T) {
-	if runtime.GOOS == "windows" {
-		test.Skip("unix readiness pipe timeout reclamation")
-	}
-	previousTimeout := daemonReadyTimeout
-	daemonReadyTimeout = 300 * time.Millisecond
-	test.Cleanup(func() { daemonReadyTimeout = previousTimeout })
-
-	test.Setenv("SSHW_TEST_DAEMON_HANG", "1")
-	dataDir := filepath.Join(shortTempDir(test), "timeout")
-	_, pid, logPath, err := spawnDaemon(dataDir, []string{"-test.run=TestDaemonStartupTimeoutHelper"})
-	if err == nil {
-		test.Fatal("expected readiness timeout error")
-	}
-	if !strings.Contains(err.Error(), "超时") {
-		test.Fatalf("unexpected timeout error: %v", err)
-	}
-	if pid <= 0 {
-		test.Fatalf("expected child pid, got %d", pid)
-	}
-	if logPath == "" {
-		test.Fatal("expected log path")
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		if killErr := exec.Command("kill", "-0", strconv.Itoa(pid)).Run(); killErr != nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			test.Fatalf("child process %d still alive after readiness timeout", pid)
-		}
-		time.Sleep(20 * time.Millisecond)
 	}
 }

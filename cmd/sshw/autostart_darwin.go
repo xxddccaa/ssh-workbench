@@ -64,9 +64,10 @@ func installAutostart(spec autostartSpec) (string, error) {
 }
 
 type launchAgentOperations struct {
-	lint   func(path string) error
-	run    func(arguments ...string) (string, error)
-	rename func(oldPath, newPath string) error
+	lint    func(path string) error
+	run     func(arguments ...string) (string, error)
+	rename  func(oldPath, newPath string) error
+	restore func(plistPath string, content []byte, mode os.FileMode) error
 }
 
 func defaultLaunchAgentOperations() launchAgentOperations {
@@ -78,13 +79,22 @@ func defaultLaunchAgentOperations() launchAgentOperations {
 			}
 			return nil
 		},
-		run:    runLaunchctl,
-		rename: os.Rename,
+		run:     runLaunchctl,
+		rename:  os.Rename,
+		restore: restoreLaunchAgentPlist,
 	}
 }
 
 func ensurePrivateLogFile(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	if info, err := os.Stat(path); err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("log path is not a regular file: %s", path)
+		}
+		return os.Chmod(path, 0600)
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
@@ -132,27 +142,49 @@ func installLaunchAgentPlist(plistPath string, data []byte, operations launchAge
 	if err := operations.lint(temporaryPath); err != nil {
 		return err
 	}
-	rollback := func() {
+	rollbackNotReplaced := func() error {
 		if backup != nil {
-			if err := restoreLaunchAgentPlist(plistPath, backup, backupMode); err == nil {
-				_, _ = operations.run("bootstrap", launchdDomain(), plistPath)
+			if output, err := operations.run("bootstrap", launchdDomain(), plistPath); err != nil {
+				return fmt.Errorf("reload previous LaunchAgent: %s: %w", output, err)
 			}
-			return
 		}
-		_ = os.Remove(plistPath)
+		return nil
+	}
+	rollbackReplaced := func() error {
+		if backup != nil {
+			if err := operations.restore(plistPath, backup, backupMode); err != nil {
+				return fmt.Errorf("restore previous LaunchAgent plist: %w", err)
+			}
+			if output, err := operations.run("bootstrap", launchdDomain(), plistPath); err != nil {
+				return fmt.Errorf("reload previous LaunchAgent: %s: %w", output, err)
+			}
+			return nil
+		}
+		if err := os.Remove(plistPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove new LaunchAgent plist: %w", err)
+		}
+		return nil
 	}
 	_, _ = operations.run("bootout", launchdService())
 	if err := operations.rename(temporaryPath, plistPath); err != nil {
-		rollback()
+		if rollbackErr := rollbackNotReplaced(); rollbackErr != nil {
+			return errors.Join(err, rollbackErr)
+		}
 		return err
 	}
 	if output, err := operations.run("enable", launchdService()); err != nil {
-		rollback()
-		return fmt.Errorf("launchctl enable failed: %s: %w", output, err)
+		installErr := fmt.Errorf("launchctl enable failed: %s: %w", output, err)
+		if rollbackErr := rollbackReplaced(); rollbackErr != nil {
+			return errors.Join(installErr, rollbackErr)
+		}
+		return installErr
 	}
 	if output, err := operations.run("bootstrap", launchdDomain(), plistPath); err != nil {
-		rollback()
-		return fmt.Errorf("launchctl bootstrap failed: %s: %w", output, err)
+		installErr := fmt.Errorf("launchctl bootstrap failed: %s: %w", output, err)
+		if rollbackErr := rollbackReplaced(); rollbackErr != nil {
+			return errors.Join(installErr, rollbackErr)
+		}
+		return installErr
 	}
 	return nil
 }

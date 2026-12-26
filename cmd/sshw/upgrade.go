@@ -66,6 +66,7 @@ func upgradeCommand(arguments []string) error {
 	flags := flag.NewFlagSet("upgrade", flag.ContinueOnError)
 	repo := flags.String("repo", defaultRepo, "GitHub repository (owner/name)")
 	targetVersion := flags.String("version", "", "target release tag (default: latest)")
+	dataDir := flags.String("data-dir", "", "application data directory to inspect for a running server")
 	if err := flags.Parse(arguments); err != nil {
 		return err
 	}
@@ -136,9 +137,10 @@ func upgradeCommand(arguments []string) error {
 		return err
 	}
 	fmt.Printf("升级完成：%s -> %s (%s)\n", version, ver, executable)
-	if dataDirectory, dirErr := upgradeDefaultDataDir(); dirErr == nil {
-		if response, running := runningServerStatus(dataDirectory); running {
-			fmt.Println(upgradeRunningServerHint(runtime.GOOS, response.PID))
+	if probeDirectory := upgradeProbeDataDir(*dataDir); probeDirectory != "" {
+		if response, running := runningServerStatus(probeDirectory); running {
+			managed := runningServerManagedByAutostart(response.PID)
+			fmt.Println(upgradeRunningServerHint(runtime.GOOS, response.PID, managed))
 		}
 	}
 	return nil
@@ -152,19 +154,46 @@ func upgradeDefaultDataDir() (string, error) {
 	return filepath.Join(configDirectory, "ssh-workbench"), nil
 }
 
-func upgradeRunningServerHint(goos string, pid int) string {
+func upgradeProbeDataDir(configured string) string {
+	if trimmed := strings.TrimSpace(configured); trimmed != "" {
+		if absolute, err := filepath.Abs(trimmed); err == nil {
+			return absolute
+		}
+		return trimmed
+	}
+	resolved, err := upgradeDefaultDataDir()
+	if err != nil {
+		return ""
+	}
+	return resolved
+}
+
+func runningServerManagedByAutostart(pid int) bool {
+	state, err := queryAutostart()
+	if err != nil {
+		return false
+	}
+	return autostartMatchesPID(state, pid)
+}
+
+func autostartMatchesPID(state autostartState, pid int) bool {
+	return pid > 0 && state.Loaded && state.PID > 0 && state.PID == pid
+}
+
+func upgradeRunningServerHint(goos string, pid int, managedByAutostart bool) string {
 	pidText := ""
 	if pid > 0 {
 		pidText = fmt.Sprintf(" (PID %d)", pid)
 	}
-	switch goos {
-	case "darwin":
-		return fmt.Sprintf("检测到后台服务仍在运行%s，请重启服务以应用新版本：launchctl kickstart -k gui/$(id -u)/com.sshworkbench.sshw", pidText)
-	case "linux":
-		return fmt.Sprintf("检测到后台服务仍在运行%s，请重启服务以应用新版本：systemctl --user restart sshw.service", pidText)
-	default:
-		return fmt.Sprintf("检测到后台服务仍在运行%s，请重启服务以应用新版本。", pidText)
+	if managedByAutostart {
+		switch goos {
+		case "darwin":
+			return fmt.Sprintf("检测到后台服务仍在运行%s，且由 LaunchAgent 托管。请重启服务以应用新版本：launchctl kickstart -k gui/$(id -u)/com.sshworkbench.sshw", pidText)
+		case "linux":
+			return fmt.Sprintf("检测到后台服务仍在运行%s，且由 systemd 用户服务托管。请重启服务以应用新版本：systemctl --user restart sshw.service", pidText)
+		}
 	}
+	return fmt.Sprintf("检测到后台服务仍在运行%s。请先停止该进程（如 `sshw stop`），再使用原启动参数重新启动以应用新版本。", pidText)
 }
 
 func verifyArchiveChecksumDigest(actualHex string, sumsBytes []byte, archiveName string) error {
@@ -711,8 +740,11 @@ func cleanupStaleWindowsBackups(target, keep string) {
 		return
 	}
 	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			continue
+		}
 		name := entry.Name()
-		if !strings.HasPrefix(name, base+".old") {
+		if !isStaleWindowsBackup(name, base) {
 			continue
 		}
 		candidate := filepath.Join(directory, name)
@@ -721,6 +753,31 @@ func cleanupStaleWindowsBackups(target, keep string) {
 		}
 		_ = os.Remove(candidate)
 	}
+}
+
+func isStaleWindowsBackup(name, base string) bool {
+	if name == base+".old" {
+		return true
+	}
+	suffix, ok := strings.CutPrefix(name, base+".old.")
+	if !ok {
+		return false
+	}
+	parts := strings.Split(suffix, ".")
+	if len(parts) != 2 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" {
+			return false
+		}
+		for _, character := range part {
+			if character < '0' || character > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func syncDirectoryBestEffort(directory string) {

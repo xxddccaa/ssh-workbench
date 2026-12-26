@@ -158,6 +158,31 @@ func TestEnsurePrivateLogFile(t *testing.T) {
 	if string(content) != "keep-log-content" {
 		t.Fatalf("log content changed: %q", content)
 	}
+
+	readOnly := filepath.Join(root, "readonly.log")
+	if err := os.WriteFile(readOnly, []byte("readonly-log-content"), 0400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(readOnly, 0400); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePrivateLogFile(readOnly); err != nil {
+		t.Fatalf("tighten read-only log failed: %v", err)
+	}
+	info, err = os.Stat(readOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0600 {
+		t.Fatalf("read-only log mode = %o, want 600", mode)
+	}
+	content, err = os.ReadFile(readOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "readonly-log-content" {
+		t.Fatalf("read-only log content changed: %q", content)
+	}
 }
 
 func TestInstallLaunchAgentPlistRollsBackOnFailure(t *testing.T) {
@@ -172,6 +197,7 @@ func TestInstallLaunchAgentPlistRollsBackOnFailure(t *testing.T) {
 			}
 			var commands []string
 			bootstrapAttempts := 0
+			restoreCalls := 0
 			operations := launchAgentOperations{
 				lint: func(string) error { return nil },
 				run: func(arguments ...string) (string, error) {
@@ -195,6 +221,10 @@ func TestInstallLaunchAgentPlistRollsBackOnFailure(t *testing.T) {
 						return errors.New("rename boom")
 					}
 					return os.Rename(oldPath, newPath)
+				},
+				restore: func(plistPath string, content []byte, mode os.FileMode) error {
+					restoreCalls++
+					return restoreLaunchAgentPlist(plistPath, content, mode)
 				},
 			}
 			if err := installLaunchAgentPlist(plistPath, []byte(newPlist), operations); err == nil {
@@ -229,6 +259,11 @@ func TestInstallLaunchAgentPlistRollsBackOnFailure(t *testing.T) {
 				if len(commands) != 2 || commands[0] != "bootout" {
 					t.Fatalf("unexpected commands for rename failure: %v", commands)
 				}
+				if restoreCalls != 0 {
+					t.Fatalf("rename failure should reload the untouched plist without rewriting it, restore called %d times", restoreCalls)
+				}
+			} else if restoreCalls != 1 {
+				t.Fatalf("expected one plist restore after %s failure, got %d", failStep, restoreCalls)
 			}
 		})
 	}
@@ -244,7 +279,8 @@ func TestInstallLaunchAgentPlistRollsBackOnFailure(t *testing.T) {
 				}
 				return "", nil
 			},
-			rename: os.Rename,
+			rename:  os.Rename,
+			restore: restoreLaunchAgentPlist,
 		}
 		if err := installLaunchAgentPlist(plistPath, []byte(newPlist), operations); err == nil {
 			t.Fatal("expected install failure")
@@ -274,7 +310,8 @@ func TestInstallLaunchAgentPlistRollsBackOnFailure(t *testing.T) {
 				commands = append(commands, arguments[0])
 				return "", nil
 			},
-			rename: os.Rename,
+			rename:  os.Rename,
+			restore: restoreLaunchAgentPlist,
 		}
 		if err := installLaunchAgentPlist(plistPath, []byte(newPlist), operations); err != nil {
 			t.Fatal(err)
@@ -288,6 +325,110 @@ func TestInstallLaunchAgentPlistRollsBackOnFailure(t *testing.T) {
 		}
 		if strings.Join(commands, ",") != "bootout,enable,bootstrap" {
 			t.Fatalf("unexpected commands: %v", commands)
+		}
+	})
+
+	t.Run("rename failure reports reload failure", func(t *testing.T) {
+		directory := t.TempDir()
+		plistPath := filepath.Join(directory, "com.sshworkbench.sshw.plist")
+		if err := os.WriteFile(plistPath, []byte(oldPlist), 0644); err != nil {
+			t.Fatal(err)
+		}
+		var commands []string
+		operations := launchAgentOperations{
+			lint: func(string) error { return nil },
+			run: func(arguments ...string) (string, error) {
+				commands = append(commands, arguments[0])
+				if arguments[0] == "bootstrap" {
+					return "reload rejected", errors.New("reload boom")
+				}
+				return "", nil
+			},
+			rename: func(string, string) error { return errors.New("rename boom") },
+			restore: func(string, []byte, os.FileMode) error {
+				return errors.New("restore must not run when the plist was not replaced")
+			},
+		}
+		err := installLaunchAgentPlist(plistPath, []byte(newPlist), operations)
+		if err == nil {
+			t.Fatal("expected install failure")
+		}
+		if !strings.Contains(err.Error(), "rename boom") || !strings.Contains(err.Error(), "reload previous LaunchAgent") {
+			t.Fatalf("expected combined rename and reload errors, got %v", err)
+		}
+		content, readErr := os.ReadFile(plistPath)
+		if readErr != nil || string(content) != oldPlist {
+			t.Fatalf("old plist should remain untouched: %q, %v", content, readErr)
+		}
+		if strings.Join(commands, ",") != "bootout,bootstrap" {
+			t.Fatalf("unexpected commands: %v", commands)
+		}
+	})
+
+	t.Run("enable rollback restore failure is reported", func(t *testing.T) {
+		directory := t.TempDir()
+		plistPath := filepath.Join(directory, "com.sshworkbench.sshw.plist")
+		if err := os.WriteFile(plistPath, []byte(oldPlist), 0644); err != nil {
+			t.Fatal(err)
+		}
+		var commands []string
+		operations := launchAgentOperations{
+			lint: func(string) error { return nil },
+			run: func(arguments ...string) (string, error) {
+				commands = append(commands, arguments[0])
+				if arguments[0] == "enable" {
+					return "enable rejected", errors.New("enable boom")
+				}
+				return "", nil
+			},
+			rename: os.Rename,
+			restore: func(string, []byte, os.FileMode) error {
+				return errors.New("restore boom")
+			},
+		}
+		err := installLaunchAgentPlist(plistPath, []byte(newPlist), operations)
+		if err == nil {
+			t.Fatal("expected install failure")
+		}
+		for _, want := range []string{"enable boom", "restore previous LaunchAgent plist", "restore boom"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error %q missing %q", err, want)
+			}
+		}
+		if strings.Join(commands, ",") != "bootout,enable" {
+			t.Fatalf("unexpected commands after failed restore: %v", commands)
+		}
+	})
+
+	t.Run("bootstrap rollback reload failure is reported", func(t *testing.T) {
+		directory := t.TempDir()
+		plistPath := filepath.Join(directory, "com.sshworkbench.sshw.plist")
+		if err := os.WriteFile(plistPath, []byte(oldPlist), 0644); err != nil {
+			t.Fatal(err)
+		}
+		operations := launchAgentOperations{
+			lint: func(string) error { return nil },
+			run: func(arguments ...string) (string, error) {
+				if arguments[0] == "bootstrap" {
+					return "bootstrap rejected", errors.New("bootstrap boom")
+				}
+				return "", nil
+			},
+			rename:  os.Rename,
+			restore: restoreLaunchAgentPlist,
+		}
+		err := installLaunchAgentPlist(plistPath, []byte(newPlist), operations)
+		if err == nil {
+			t.Fatal("expected install failure")
+		}
+		for _, want := range []string{"launchctl bootstrap failed", "reload previous LaunchAgent"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error %q missing %q", err, want)
+			}
+		}
+		content, readErr := os.ReadFile(plistPath)
+		if readErr != nil || string(content) != oldPlist {
+			t.Fatalf("old plist was not restored: %q, %v", content, readErr)
 		}
 	})
 }

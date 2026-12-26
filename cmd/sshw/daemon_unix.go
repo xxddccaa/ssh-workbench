@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -22,7 +23,7 @@ const daemonReadyPipeEnv = "SSHW_READY_PIPE"
 
 var daemonReadyTimeout = 15 * time.Second
 
-const daemonTerminateGrace = 2 * time.Second
+var daemonTerminateGrace = 2 * time.Second
 
 func initDaemonChild() (func(daemonMessage), bool) {
 	isChild := os.Getenv(daemonChildEnv) == "1"
@@ -126,29 +127,43 @@ func spawnDaemon(dataDir string, arguments []string) (daemonMessage, int, string
 		}
 		return message, pid, logPath, nil
 	case <-timer.C:
-		terminateDaemonProcess(cmd)
-		return daemonMessage{}, pid, logPath, fmt.Errorf("等待后台服务就绪超时，已终止子进程，请查看日志：%s", logPath)
+		if terminateErr := terminateDaemonProcess(cmd); terminateErr != nil {
+			return daemonMessage{}, pid, logPath, fmt.Errorf("等待后台服务就绪超时，且未能确认回收子进程（%v），请查看日志：%s", terminateErr, logPath)
+		}
+		return daemonMessage{}, pid, logPath, fmt.Errorf("等待后台服务就绪超时，已回收子进程，请查看日志：%s", logPath)
 	}
 }
 
-func terminateDaemonProcess(cmd *exec.Cmd) {
+func terminateDaemonProcess(cmd *exec.Cmd) error {
 	if cmd == nil || cmd.Process == nil {
-		return
+		return nil
 	}
-	_ = cmd.Process.Signal(syscall.SIGTERM)
 	done := make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
 		close(done)
 	}()
-	select {
-	case <-done:
-		return
-	case <-time.After(daemonTerminateGrace):
+	signalErr := cmd.Process.Signal(syscall.SIGTERM)
+	if signalErr == nil || errors.Is(signalErr, os.ErrProcessDone) {
+		select {
+		case <-done:
+			return nil
+		case <-time.After(daemonTerminateGrace):
+		}
 	}
-	_ = cmd.Process.Kill()
+	killErr := cmd.Process.Kill()
+	if killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
+		select {
+		case <-done:
+			return nil
+		case <-time.After(daemonTerminateGrace):
+			return fmt.Errorf("SIGKILL failed: %w", killErr)
+		}
+	}
 	select {
 	case <-done:
+		return nil
 	case <-time.After(daemonTerminateGrace):
+		return errors.New("process exit was not confirmed within the final grace period")
 	}
 }

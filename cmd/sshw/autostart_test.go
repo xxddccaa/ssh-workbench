@@ -148,6 +148,20 @@ func TestBuildAutostartSpecRejectsControlCharacters(t *testing.T) {
 				return bootstrap.Config{Listen: "127.0.0.1:8622", DataDir: directory}
 			},
 		},
+		{
+			name: "trailing newline in PATH environment",
+			setup: func(t *testing.T) bootstrap.Config {
+				t.Setenv("PATH", "/usr/bin:/bin\n")
+				return bootstrap.Config{Listen: "127.0.0.1:8622", DataDir: directory}
+			},
+		},
+		{
+			name: "leading carriage return in SHELL environment",
+			setup: func(t *testing.T) bootstrap.Config {
+				t.Setenv("SHELL", "\r/bin/zsh")
+				return bootstrap.Config{Listen: "127.0.0.1:8622", DataDir: directory}
+			},
+		},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
