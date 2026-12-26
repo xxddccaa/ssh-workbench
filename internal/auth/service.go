@@ -187,34 +187,37 @@ func (service *Service) Login(address, password string) (string, Session, error)
 		return "", Session{}, fault.New(429, "login_rate_limited", "登录尝试过多，请一分钟后重试。")
 	}
 	history, known := service.attempts[address]
+	if history.count >= perIPLimit {
+		service.mu.Unlock()
+		return "", Session{}, fault.New(429, "login_rate_limited", "登录尝试过多，请一分钟后重试。")
+	}
+	select {
+	case service.passwordWorkers <- struct{}{}:
+	default:
+		service.mu.Unlock()
+		return "", Session{}, fault.New(429, "login_busy", "登录服务繁忙，请稍后重试。")
+	}
+	defer func() { <-service.passwordWorkers }()
 	if !known && len(service.attempts) >= maxAttemptEntries {
 		// Evict the oldest record rather than refusing everyone: rotating
 		// addresses must not lock the owner out. Throughput stays bounded by
-		// the global failure window and the two password-hashing workers below.
+		// the global failure window and the two password-hashing workers above.
 		var oldest string
 		for client, candidate := range service.attempts {
 			if oldest == "" || candidate.start.Before(service.attempts[oldest].start) {
 				oldest = client
 			}
 		}
-		delete(service.attempts, oldest)
+		if oldest != "" {
+			delete(service.attempts, oldest)
+		}
 	}
 	if history.start.IsZero() {
 		history.start = now
 	}
-	if history.count >= perIPLimit {
-		service.mu.Unlock()
-		return "", Session{}, fault.New(429, "login_rate_limited", "登录尝试过多，请一分钟后重试。")
-	}
 	history.count++
 	service.attempts[address] = history
 	service.mu.Unlock()
-	select {
-	case service.passwordWorkers <- struct{}{}:
-		defer func() { <-service.passwordWorkers }()
-	default:
-		return "", Session{}, fault.New(429, "login_busy", "登录服务繁忙，请稍后重试。")
-	}
 	if !VerifyPassword(service.passwordHash, password) {
 		service.mu.Lock()
 		failedAt := time.Now()

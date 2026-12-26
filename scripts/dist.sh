@@ -8,7 +8,7 @@ version="${version#v}"
 output="dist/$version"
 rm -rf "$output"
 mkdir -p "$output"
-for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64; do
+for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
   goos=${target%/*}
   goarch=${target#*/}
   name="sshw_${version}_${goos}_${goarch}"
@@ -27,5 +27,12 @@ for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64; d
   fi
   rm -rf "$staging"
 done
-(cd "$output" && shasum -a 256 ./*.tar.gz ./*.zip > SHA256SUMS)
+if command -v shasum >/dev/null 2>&1; then
+  (cd "$output" && shasum -a 256 ./*.tar.gz ./*.zip > SHA256SUMS)
+elif command -v sha256sum >/dev/null 2>&1; then
+  (cd "$output" && sha256sum ./*.tar.gz ./*.zip > SHA256SUMS)
+else
+  echo "Error: shasum or sha256sum is required." >&2
+  exit 1
+fi
 echo "Archives and SHA256SUMS written to $output"

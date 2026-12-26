@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -234,16 +236,50 @@ func (server *Server) terminalSocket(response http.ResponseWriter, request *http
 	}
 }
 
-func (server *Server) originPatterns() []string {
-	if !server.config.RequireAuth {
-		// boundary() already validates any Origin header against server.origins
-		// and the request Host in direct-open mode (allowing same-host reverse
-		// proxies while blocking cross-site WebSocket hijacking).
-		return []string{"*"}
+var originPatternEscaper = strings.NewReplacer(
+	`\`, `\\`,
+	`*`, `\*`,
+	`?`, `\?`,
+	`[`, `\[`,
+	`]`, `\]`,
+)
+
+func originPattern(host string) string {
+	return originPatternEscaper.Replace(host)
+}
+
+func originHost(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		return ""
 	}
-	patterns := []string{server.origin.Host}
-	if server.config.DevOrigin != "" {
-		patterns = append(patterns, server.config.DevOrigin[len("http://"):])
+	return parsed.Host
+}
+
+func (server *Server) originPatterns() []string {
+	if !server.config.RequireAuth && !server.config.Remote {
+		// Direct-open mode is loopback-only. boundary() validates the request
+		// Host and Origin; these patterns keep the WebSocket handshake itself
+		// restricted to loopback and explicitly configured origins as well.
+		patterns := make([]string, 0, 8)
+		for _, host := range []string{"127.0.0.1", "localhost", "[::1]"} {
+			escaped := originPattern(host)
+			patterns = append(patterns, escaped, escaped+":*")
+		}
+		if server.origin != nil && server.origin.Host != "" {
+			patterns = append(patterns, originPattern(server.origin.Host))
+		}
+		if host := originHost(server.config.DevOrigin); host != "" {
+			patterns = append(patterns, originPattern(host))
+		}
+		return patterns
+	}
+	patterns := make([]string, 0, 2)
+	if server.origin != nil && server.origin.Host != "" {
+		patterns = append(patterns, originPattern(server.origin.Host))
+	}
+	if host := originHost(server.config.DevOrigin); host != "" {
+		patterns = append(patterns, originPattern(host))
 	}
 	return patterns
 }

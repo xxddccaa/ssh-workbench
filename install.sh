@@ -147,21 +147,55 @@ trap 'rm -rf "$TMPDIR"' EXIT HUP INT TERM
 echo "Downloading $ARCHIVE ($TAG)..."
 fetch_file "$BASE_URL/$ARCHIVE" "$TMPDIR/$ARCHIVE"
 
-if fetch_file "$BASE_URL/SHA256SUMS" "$TMPDIR/SHA256SUMS" 2>/dev/null; then
-  EXPECTED="$(grep " $ARCHIVE\$" "$TMPDIR/SHA256SUMS" | awk '{print $1}' | head -n 1 || true)"
-  if [ -n "$EXPECTED" ]; then
-    if command -v sha256sum >/dev/null 2>&1; then
-      ACTUAL="$(sha256sum "$TMPDIR/$ARCHIVE" | awk '{print $1}')"
-    elif command -v shasum >/dev/null 2>&1; then
-      ACTUAL="$(shasum -a 256 "$TMPDIR/$ARCHIVE" | awk '{print $1}')"
-    else
-      ACTUAL=""
-    fi
-    if [ -n "$ACTUAL" ] && [ "$ACTUAL" != "$EXPECTED" ]; then
-      echo "Error: SHA-256 mismatch for $ARCHIVE (expected $EXPECTED, got $ACTUAL)" >&2
-      exit 1
-    fi
-  fi
+if ! fetch_file "$BASE_URL/SHA256SUMS" "$TMPDIR/SHA256SUMS"; then
+  echo "Error: failed to download SHA256SUMS from $BASE_URL/SHA256SUMS." >&2
+  exit 1
+fi
+
+EXPECTED=""
+while IFS= read -r line || [ -n "$line" ]; do
+  digest="${line%% *}"
+  rest="${line#"$digest"}"
+  case "$rest" in
+    "  $ARCHIVE"|" *$ARCHIVE"|"  ./$ARCHIVE"|" *./$ARCHIVE")
+      case "$digest" in
+        ""|*[!0-9a-fA-F]*) ;;
+        *)
+          if [ "${#digest}" -eq 64 ]; then
+            EXPECTED="$digest"
+            break
+          fi
+          ;;
+      esac
+      ;;
+  esac
+done < "$TMPDIR/SHA256SUMS"
+
+if [ -z "$EXPECTED" ]; then
+  echo "Error: SHA256SUMS is missing a valid 64-character hex digest for $ARCHIVE." >&2
+  exit 1
+fi
+
+if command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL="$(sha256sum "$TMPDIR/$ARCHIVE" | awk '{print $1}')"
+elif command -v shasum >/dev/null 2>&1; then
+  ACTUAL="$(shasum -a 256 "$TMPDIR/$ARCHIVE" | awk '{print $1}')"
+else
+  echo "Error: sha256sum or shasum is required to verify $ARCHIVE." >&2
+  exit 1
+fi
+
+ACTUAL="$(printf '%s' "$ACTUAL" | tr '[:upper:]' '[:lower:]')"
+EXPECTED="$(printf '%s' "$EXPECTED" | tr '[:upper:]' '[:lower:]')"
+case "$ACTUAL" in
+  ""|*[!0-9a-f]*)
+    echo "Error: failed to compute a valid SHA-256 digest for $ARCHIVE." >&2
+    exit 1
+    ;;
+esac
+if [ "${#ACTUAL}" -ne 64 ] || [ "$ACTUAL" != "$EXPECTED" ]; then
+  echo "Error: SHA-256 mismatch for $ARCHIVE (expected $EXPECTED, got $ACTUAL)" >&2
+  exit 1
 fi
 
 tar -xzf "$TMPDIR/$ARCHIVE" -C "$TMPDIR"
@@ -186,4 +220,4 @@ case ":$PATH:" in
   *":$INSTALL_DIR:"*) ;;
   *) echo "Add $INSTALL_DIR to PATH: export PATH=\"$INSTALL_DIR:\$PATH\"" ;;
 esac
-echo "Run 'sshw' to start (or 'sshw --listen 0.0.0.0:8622' for LAN/server deployment)."
+echo "Run 'sshw' to start (or 'sshw --remote --origin https://your-host:8622 --tls-cert cert.pem --tls-key key.pem' for secure remote deployment)."
