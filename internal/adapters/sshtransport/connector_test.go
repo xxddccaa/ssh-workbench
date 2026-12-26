@@ -500,33 +500,57 @@ func TestKeepAliveSparesActiveTransfersAndClosesWhenIdle(test *testing.T) {
 	transport := &lease{closed: make(chan struct{}), client: client, closers: []io.Closer{wrapped, client}}
 	defer transport.Close()
 
-	// While lastRead stays fresh, keepAliveWith must not probe or close.
-	// Use generous windows relative to the refresh tick so slow Windows
-	// scheduling cannot mistake normal jitter for an idle connection.
-	transport.keepAliveWith(client, &lastRead, 120*time.Millisecond, 240*time.Millisecond)
-	keepFreshStop := make(chan struct{})
+	// While lastRead stays fresh across several keepalive cycles, keepAliveWith
+	// must neither send a blocking probe nor close the transport.
+	const (
+		probeInterval  = 120 * time.Millisecond
+		probeTimeout   = 240 * time.Millisecond
+		refreshPeriod  = 15 * time.Millisecond
+		activeDuration = 5 * probeInterval
+	)
+	transport.keepAliveWith(client, &lastRead, probeInterval, probeTimeout)
+	keepFreshCtx, stopKeepFresh := context.WithCancel(context.Background())
+	refreshDone := make(chan struct{})
 	go func() {
-		tick := time.NewTicker(15 * time.Millisecond)
+		defer close(refreshDone)
+		tick := time.NewTicker(refreshPeriod)
 		defer tick.Stop()
 		for {
 			select {
-			case <-keepFreshStop:
+			case <-keepFreshCtx.Done():
 				return
 			case <-tick.C:
 				lastRead.Store(time.Now().UnixNano())
 			}
 		}
 	}()
-	time.Sleep(220 * time.Millisecond)
-	close(keepFreshStop)
-	if !transport.Alive() {
-		test.Fatal("keepAlive closed transport despite active reads")
+	defer func() {
+		stopKeepFresh()
+		<-refreshDone
+	}()
+
+	activeTimer := time.NewTimer(activeDuration)
+	defer activeTimer.Stop()
+activeReads:
+	for {
+		select {
+		case <-stalled:
+			test.Fatal("keepAlive sent blocking probe during active reads")
+		case <-transport.closed:
+			test.Fatal("keepAlive closed transport despite active reads")
+		case <-activeTimer.C:
+			break activeReads
+		}
 	}
 	select {
 	case <-stalled:
 		test.Fatal("keepAlive sent blocking probe during active reads")
+	case <-transport.closed:
+		test.Fatal("keepAlive closed transport despite active reads")
 	default:
 	}
+	stopKeepFresh()
+	<-refreshDone
 
 	// Once reads stop and keepalive replies stall, transport closes cleanly.
 	select {
