@@ -215,7 +215,9 @@ func startCompressedForwardAttemptWithOptions(ctx context.Context, shared *lease
 	cmd := exec.Command(sshPath, args...)
 	configureChildProcessGroup(cmd)
 	cmd.Stdin = nil
-	cmd.Stdout = io.Discard
+	// Leave Stdout nil so os/exec connects the child directly to the null
+	// device. Assigning io.Discard would create a copy pipe that a descendant
+	// holding stdout open could keep blocking cmd.Wait().
 	cmd.Env = compressedForwardChildEnv(os.Environ(), allowAgent)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {

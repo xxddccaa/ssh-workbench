@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -58,7 +59,7 @@ func TestMigrateCreatesPrivateBackupBeforeUpgrade(test *testing.T) {
 	if err != nil {
 		test.Fatalf("expected migration backup: %v", err)
 	}
-	if info.Mode().Perm() != 0600 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
 		test.Fatalf("backup permissions = %04o, want 0600", info.Mode().Perm())
 	}
 	legacy, err := store.GetHost(context.Background(), "host-legacy")

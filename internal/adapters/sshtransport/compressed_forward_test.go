@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -307,25 +308,35 @@ func TestCompressedForwarderAgentIsolation(test *testing.T) {
 	cases := []struct {
 		name            string
 		allowAgent      bool
-		wantAgentEnv    bool
+		wantAgentState  string
 		wantIdentityOpt bool
 	}{
-		{name: "agent disallowed strips env and sets IdentityAgent=none", allowAgent: false, wantAgentEnv: false, wantIdentityOpt: true},
-		{name: "agent allowed keeps environment and default agent", allowAgent: true, wantAgentEnv: true, wantIdentityOpt: false},
+		{name: "agent disallowed strips env and sets IdentityAgent=none", allowAgent: false, wantAgentState: "absent", wantIdentityOpt: true},
+		{name: "agent allowed keeps environment and default agent", allowAgent: true, wantAgentState: "match", wantIdentityOpt: false},
 	}
 	for _, tc := range cases {
 		test.Run(tc.name, func(test *testing.T) {
 			dir := test.TempDir()
-			envCapture := filepath.Join(dir, "env.txt")
+			agentCapture := filepath.Join(dir, "agent.txt")
 			argsCapture := filepath.Join(dir, "args.txt")
 			script := filepath.Join(dir, "ssh")
-			content := "#!/bin/sh\nenv > \"$SSHW_TEST_ENV_CAPTURE\"\nprintf '%s\\n' \"$@\" > \"$SSHW_TEST_ARGS_CAPTURE\"\nprintf 'debug1: Entering interactive session.\\n' >&2\nexec sleep 30\n"
+			content := "#!/bin/sh\n" +
+				"if [ \"${SSH_AUTH_SOCK-}\" = \"/tmp/sshw-agent.sock\" ]; then\n" +
+				"  printf 'match\\n' > \"$SSHW_TEST_AGENT_CAPTURE\"\n" +
+				"elif [ -n \"${SSH_AUTH_SOCK-}\" ]; then\n" +
+				"  printf 'other\\n' > \"$SSHW_TEST_AGENT_CAPTURE\"\n" +
+				"else\n" +
+				"  printf 'absent\\n' > \"$SSHW_TEST_AGENT_CAPTURE\"\n" +
+				"fi\n" +
+				"printf '%s\\n' \"$@\" > \"$SSHW_TEST_ARGS_CAPTURE\"\n" +
+				"printf 'debug1: Entering interactive session.\\n' >&2\n" +
+				"exec sleep 30\n"
 			if err := os.WriteFile(script, []byte(content), 0755); err != nil {
 				test.Fatal(err)
 			}
 			test.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 			test.Setenv("SSH_AUTH_SOCK", "/tmp/sshw-agent.sock")
-			test.Setenv("SSHW_TEST_ENV_CAPTURE", envCapture)
+			test.Setenv("SSHW_TEST_AGENT_CAPTURE", agentCapture)
 			test.Setenv("SSHW_TEST_ARGS_CAPTURE", argsCapture)
 
 			connector := &Connector{options: Options{AllowAgent: tc.allowAgent}}
@@ -340,13 +351,13 @@ func TestCompressedForwarderAgentIsolation(test *testing.T) {
 			}
 			defer forwarder.Close()
 
-			envData, err := os.ReadFile(envCapture)
+			agentData, err := os.ReadFile(agentCapture)
 			if err != nil {
-				test.Fatalf("fake ssh did not capture environment: %v", err)
+				test.Fatalf("fake ssh did not capture agent state: %v", err)
 			}
-			gotAgentEnv := strings.Contains(string(envData), "SSH_AUTH_SOCK=/tmp/sshw-agent.sock")
-			if gotAgentEnv != tc.wantAgentEnv {
-				test.Fatalf("SSH_AUTH_SOCK present=%v, want %v\n%s", gotAgentEnv, tc.wantAgentEnv, envData)
+			gotAgentState := strings.TrimSpace(string(agentData))
+			if gotAgentState != tc.wantAgentState {
+				test.Fatalf("SSH_AUTH_SOCK state = %q, want %q", gotAgentState, tc.wantAgentState)
 			}
 			argsData, err := os.ReadFile(argsCapture)
 			if err != nil {
@@ -357,6 +368,76 @@ func TestCompressedForwarderAgentIsolation(test *testing.T) {
 				test.Fatalf("IdentityAgent=none present=%v, want %v\n%s", gotIdentityOpt, tc.wantIdentityOpt, argsData)
 			}
 		})
+	}
+}
+
+func TestCompressedForwarderReapsExitedAfterCloseTimeout(test *testing.T) {
+	if runtime.GOOS == "windows" {
+		test.Skip("POSIX shell fixture")
+	}
+	dir := test.TempDir()
+	pidFile := filepath.Join(dir, "descendant.pid")
+	script := filepath.Join(dir, "ssh")
+	content := "#!/bin/sh\n" +
+		"set -m\n" +
+		"sleep 30 &\n" +
+		"printf '%s\\n' \"$!\" > \"$SSHW_TEST_DESCENDANT_PID\"\n" +
+		"printf 'debug1: Entering interactive session.\\n' >&2\n" +
+		"exec sleep 30\n"
+	if err := os.WriteFile(script, []byte(content), 0755); err != nil {
+		test.Fatal(err)
+	}
+	test.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	test.Setenv("SSHW_TEST_DESCENDANT_PID", pidFile)
+
+	connector := &Connector{}
+	shared := &lease{closed: make(chan struct{})}
+	target := connections.Target{
+		Host:   hosts.Profile{ID: "sshcfg:alias", Hostname: "10.0.0.9", Port: 22, AuthMode: hosts.AuthAuto},
+		Shared: shared,
+	}
+	raw, ok := connector.tryOpenCompressedForwarder(context.Background(), target, 8080)
+	if !ok || raw == nil {
+		test.Fatal("expected compressed forwarder using fake ssh")
+	}
+	forwarder, ok := raw.(*compressedForwarder)
+	if !ok {
+		test.Fatalf("unexpected forwarder type %T", raw)
+	}
+	defer forwarder.Close()
+
+	pidBytes, err := os.ReadFile(pidFile)
+	if err != nil {
+		test.Fatalf("fake ssh did not record descendant pid: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+	if err != nil {
+		test.Fatalf("invalid descendant pid %q: %v", pidBytes, err)
+	}
+	descendant, err := os.FindProcess(pid)
+	if err != nil {
+		test.Fatalf("find descendant process %d: %v", pid, err)
+	}
+	test.Cleanup(func() {
+		_ = descendant.Kill()
+		_, _ = descendant.Wait()
+	})
+
+	// Keep the test quick while still exercising the bounded Close timeout:
+	// the background descendant lives in its own process group and keeps the
+	// inherited stdio descriptors open after the direct process is killed.
+	forwarder.closeTimeout = 150 * time.Millisecond
+	closeStart := time.Now()
+	if err := forwarder.Close(); err != nil {
+		test.Fatal(err)
+	}
+	if elapsed := time.Since(closeStart); elapsed > 3*time.Second {
+		test.Fatalf("Close took too long: %v", elapsed)
+	}
+	select {
+	case <-forwarder.exited:
+	case <-time.After(2 * time.Second):
+		test.Fatal("exited channel stayed open after Close; inherited stdout/stderr blocked cmd.Wait")
 	}
 }
 

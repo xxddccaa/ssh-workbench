@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"net"
 	"path"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2163,21 +2164,16 @@ func TestWalkTreeAndArchiveSkipSpecialFiles(test *testing.T) {
 	if err != nil {
 		test.Fatalf("walkTree failed: %v", err)
 	}
-	if usage.Files != 2 || usage.Bytes != 8 || usage.Directories != 1 || usage.Symlinks != 0 {
+	if usage.Files != 5 || usage.Bytes != 8 || usage.Directories != 1 || usage.Symlinks != 0 {
 		test.Fatalf("unexpected usage for directory with special files: %+v", usage)
 	}
 	scanned := make(map[string]bool)
 	for _, entry := range entries {
 		scanned[entry.relative] = true
 	}
-	for _, skipped := range []string{"pipe", "socket", "zero"} {
-		if scanned[skipped] {
-			test.Fatalf("walkTree included special file %q in entries: %+v", skipped, entries)
-		}
-	}
-	for _, want := range []string{"keep.txt", "sub", "sub/inner.txt"} {
+	for _, want := range []string{"keep.txt", "pipe", "socket", "zero", "sub", "sub/inner.txt"} {
 		if !scanned[want] {
-			test.Fatalf("walkTree missed regular entry %q: %+v", want, entries)
+			test.Fatalf("walkTree missed entry %q: %+v", want, entries)
 		}
 	}
 
@@ -2185,8 +2181,8 @@ func TestWalkTreeAndArchiveSkipSpecialFiles(test *testing.T) {
 	if err != nil {
 		test.Fatalf("Inspect failed: %v", err)
 	}
-	if inspected.Files != 2 || inspected.Bytes != 8 || inspected.Directories != 1 || inspected.Symlinks != 0 {
-		test.Fatalf("Inspect counted special files: %+v", inspected)
+	if inspected.Files != 5 || inspected.Bytes != 8 || inspected.Directories != 1 || inspected.Symlinks != 0 {
+		test.Fatalf("Inspect did not include special files in confirmation count: %+v", inspected)
 	}
 
 	var zipped bytes.Buffer
@@ -2210,6 +2206,195 @@ func TestWalkTreeAndArchiveSkipSpecialFiles(test *testing.T) {
 		case "/workspace/dir/pipe", "/workspace/dir/socket", "/workspace/dir/zero":
 			test.Fatalf("Archive opened special file %q", opened)
 		}
+	}
+}
+
+type treeMutationRemote struct {
+	mu          sync.Mutex
+	dirs        map[string]bool
+	files       map[string][]byte
+	entries     map[string]fs.FileInfo
+	removed     []string
+	removedDirs []string
+	opened      []string
+}
+
+func newTreeMutationRemote() *treeMutationRemote {
+	return &treeMutationRemote{
+		dirs: map[string]bool{
+			"/workspace":         true,
+			"/workspace/dir":     true,
+			"/workspace/dir/sub": true,
+		},
+		files: map[string][]byte{
+			"/workspace/dir/keep.txt":      []byte("hello"),
+			"/workspace/dir/sub/inner.txt": []byte("in!"),
+		},
+		entries: map[string]fs.FileInfo{
+			"/workspace/dir/pipe":     fakeFileInfo{name: "pipe", mode: fs.ModeNamedPipe | 0600},
+			"/workspace/dir/sub/sock": fakeFileInfo{name: "sock", mode: fs.ModeSocket | 0600},
+		},
+	}
+}
+
+func (m *treeMutationRemote) ReadDir(_ context.Context, directory string) ([]fs.FileInfo, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.dirs[directory] {
+		return nil, fs.ErrNotExist
+	}
+	seen := map[string]bool{}
+	var items []fs.FileInfo
+	add := func(name string, info fs.FileInfo) {
+		if seen[name] {
+			return
+		}
+		seen[name] = true
+		items = append(items, info)
+	}
+	for dir := range m.dirs {
+		if dir != directory && path.Dir(dir) == directory {
+			add(path.Base(dir), fakeFileInfo{name: path.Base(dir), mode: fs.ModeDir | 0755})
+		}
+	}
+	for file, data := range m.files {
+		if path.Dir(file) == directory {
+			add(path.Base(file), fakeFileInfo{name: path.Base(file), size: int64(len(data)), mode: 0644})
+		}
+	}
+	for name, info := range m.entries {
+		if path.Dir(name) == directory {
+			add(path.Base(name), info)
+		}
+	}
+	sort.Slice(items, func(first, second int) bool { return items[first].Name() < items[second].Name() })
+	return items, nil
+}
+
+func (m *treeMutationRemote) RealPath(directory string) (string, error) { return directory, nil }
+func (m *treeMutationRemote) Stat(filename string) (fs.FileInfo, error) { return m.Lstat(filename) }
+func (m *treeMutationRemote) Lstat(filename string) (fs.FileInfo, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.dirs[filename] {
+		return fakeFileInfo{name: path.Base(filename), mode: fs.ModeDir | 0755}, nil
+	}
+	if data, ok := m.files[filename]; ok {
+		return fakeFileInfo{name: path.Base(filename), size: int64(len(data)), mode: 0644}, nil
+	}
+	if info, ok := m.entries[filename]; ok {
+		return info, nil
+	}
+	return nil, fs.ErrNotExist
+}
+func (m *treeMutationRemote) Open(filename string) (io.ReadCloser, error) {
+	m.mu.Lock()
+	m.opened = append(m.opened, filename)
+	data, ok := m.files[filename]
+	m.mu.Unlock()
+	if !ok {
+		return nil, fs.ErrNotExist
+	}
+	return io.NopCloser(bytes.NewReader(data)), nil
+}
+func (m *treeMutationRemote) Create(string) (io.WriteCloser, error) { return nil, errors.New("unused") }
+func (m *treeMutationRemote) Rename(string, string) error           { return nil }
+func (m *treeMutationRemote) Replace(string, string) error          { return nil }
+func (m *treeMutationRemote) Remove(filename string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.files[filename]; ok {
+		delete(m.files, filename)
+		m.removed = append(m.removed, filename)
+		return nil
+	}
+	if _, ok := m.entries[filename]; ok {
+		delete(m.entries, filename)
+		m.removed = append(m.removed, filename)
+		return nil
+	}
+	return fs.ErrNotExist
+}
+func (m *treeMutationRemote) RemoveDirectory(directory string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.dirs[directory] {
+		return fs.ErrNotExist
+	}
+	for dir := range m.dirs {
+		if dir != directory && path.Dir(dir) == directory {
+			return errors.New("directory not empty")
+		}
+	}
+	for file := range m.files {
+		if path.Dir(file) == directory {
+			return errors.New("directory not empty")
+		}
+	}
+	for entry := range m.entries {
+		if path.Dir(entry) == directory {
+			return errors.New("directory not empty")
+		}
+	}
+	delete(m.dirs, directory)
+	m.removedDirs = append(m.removedDirs, directory)
+	return nil
+}
+func (m *treeMutationRemote) Mkdir(string) error                           { return nil }
+func (m *treeMutationRemote) Chmod(string, fs.FileMode) error              { return nil }
+func (m *treeMutationRemote) PreserveAttributes(string, fs.FileInfo) error { return nil }
+func (m *treeMutationRemote) Close() error                                 { return nil }
+
+func TestRemoveTreeUnlinksFIFOWithMatchingInspection(test *testing.T) {
+	remote := newTreeMutationRemote()
+	service := newUploadTestService(remote)
+	defer service.Close()
+
+	usage, err := service.Inspect(context.Background(), "owner", "term-1", "/workspace/dir")
+	if err != nil {
+		test.Fatalf("Inspect failed: %v", err)
+	}
+	if usage.Files != 4 || usage.Directories != 1 || usage.Symlinks != 0 || usage.Bytes != 8 {
+		test.Fatalf("unexpected inspection for FIFO fixture: %+v", usage)
+	}
+	expected := usage.Files + usage.Directories + usage.Symlinks
+	if expected != 5 {
+		test.Fatalf("unexpected confirmation count %d for FIFO fixture: %+v", expected, usage)
+	}
+
+	// A stale confirmation count must not delete anything.
+	stale := Mutation{Operation: "delete", Path: "/workspace/dir", Directory: true, Recursive: true, Expected: expected - 1}
+	assertFault(test, service.Mutate(context.Background(), "owner", "term-1", stale), 409, "tree_changed")
+	remote.mu.Lock()
+	if len(remote.removed) != 0 || len(remote.removedDirs) != 0 {
+		remote.mu.Unlock()
+		test.Fatalf("stale confirmation deleted entries: files=%v dirs=%v", remote.removed, remote.removedDirs)
+	}
+	remote.mu.Unlock()
+
+	confirmed := Mutation{Operation: "delete", Path: "/workspace/dir", Directory: true, Recursive: true, Expected: expected}
+	if err := service.Mutate(context.Background(), "owner", "term-1", confirmed); err != nil {
+		test.Fatalf("recursive delete with FIFO failed: %v", err)
+	}
+	remote.mu.Lock()
+	defer remote.mu.Unlock()
+	if len(remote.files) != 0 || len(remote.entries) != 0 {
+		test.Fatalf("entries remained after delete: files=%v entries=%v", remote.files, remote.entries)
+	}
+	if remote.dirs["/workspace/dir"] || remote.dirs["/workspace/dir/sub"] {
+		test.Fatalf("directories remained after delete: %v", remote.dirs)
+	}
+	removed := make(map[string]bool, len(remote.removed))
+	for _, item := range remote.removed {
+		removed[item] = true
+	}
+	for _, want := range []string{"/workspace/dir/keep.txt", "/workspace/dir/pipe", "/workspace/dir/sub/inner.txt", "/workspace/dir/sub/sock"} {
+		if !removed[want] {
+			test.Fatalf("expected %q to be unlinked, removed=%v", want, remote.removed)
+		}
+	}
+	if len(remote.opened) != 0 {
+		test.Fatalf("delete unexpectedly opened files: %v", remote.opened)
 	}
 }
 

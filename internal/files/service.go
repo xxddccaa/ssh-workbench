@@ -541,10 +541,12 @@ type treeEntry struct {
 	relative  string
 }
 
-// walkTree inventories regular files, directories and symlinks without
-// following symlinks. Special files (FIFOs, sockets, devices) are skipped so
-// callers never open something that could block or stream without end. It
-// fails rather than truncating, so callers never act on a partial picture.
+// walkTree inventories directories, symlinks and non-directory entries without
+// following symlinks. Special files (FIFOs, sockets, devices) stay in the
+// inventory so Inspect and recursive delete account for and unlink them, while
+// only regular files contribute Bytes; Archive filters them out before opening
+// anything. It fails rather than truncating, so callers never act on a partial
+// picture.
 func walkTree(ctx context.Context, remote Remote, root string, usage *Usage) ([]treeEntry, error) {
 	info, err := remote.Lstat(root)
 	if err != nil {
@@ -587,9 +589,11 @@ func walkTree(ctx context.Context, remote Remote, root string, usage *Usage) ([]
 					return err
 				}
 				entries = append(entries, treeEntry{path: child, directory: true, info: item, relative: childRelative})
-			case item.Mode().IsRegular():
+			default:
 				usage.Files++
-				usage.Bytes += item.Size()
+				if item.Mode().IsRegular() {
+					usage.Bytes += item.Size()
+				}
 				entries = append(entries, treeEntry{path: child, info: item, relative: childRelative})
 			}
 		}
