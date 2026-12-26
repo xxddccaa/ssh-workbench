@@ -38,6 +38,10 @@ export interface HighlightSegment {
   match: boolean
 }
 
+export function canExpandEntry(entry: FileEntry): boolean {
+  return entry.accessible && Boolean(entry.path) && entry.directory && !entry.symlink
+}
+
 export function filterTreeEntriesForSearch(
   entries: readonly FileEntry[],
   hidden: boolean,
@@ -48,7 +52,7 @@ export function filterTreeEntriesForSearch(
   return entries.filter((entry) => {
     if (!hidden && entry.name.startsWith('.')) return false
     if (!trimmedSearch) return true
-    if (entry.directory && !entry.symlink && expanded.has(entry.path)) return true
+    if (canExpandEntry(entry) && expanded.has(entry.path)) return true
     return matchesFileSearch(entry.name, trimmedSearch)
   })
 }
@@ -178,7 +182,8 @@ function FileTreeRows({
     <>
       {entries.map((entry, index) => {
         const isDir = entry.directory && !entry.symlink
-        const isExpanded = isDir && expanded.has(entry.path)
+        const expandable = canExpandEntry(entry)
+        const isExpanded = expandable && expanded.has(entry.path)
         const decoration = resolveEntryGitDecoration(entry, handlers.gitStatus)
         const gitTitleSuffix = decoration ? `\nGit：${decoration.label}` : ''
         const title = entry.accessible
@@ -208,11 +213,11 @@ function FileTreeRows({
               role="treeitem"
               aria-level={level + 1}
               aria-label={entry.symlink ? `${entry.name}（符号链接）` : entry.name}
-              aria-expanded={isDir ? isExpanded : undefined}
+              aria-expanded={expandable ? isExpanded : undefined}
               aria-disabled={!entry.accessible ? true : undefined}
               tabIndex={tabbable ? 0 : -1}
               data-tree-path={entry.path}
-              data-tree-directory={isDir ? 'true' : undefined}
+              data-tree-directory={expandable ? 'true' : undefined}
               draggable={entry.accessible}
               onFocus={() => onActivatePath?.(entry.path)}
               onKeyDown={(event) => {
@@ -222,8 +227,8 @@ function FileTreeRows({
                 ) {
                   if (!entry.accessible) return
                   event.preventDefault()
-                  if (isDir) onToggleDir(entry.path)
-                  else if (!entry.symlink) onEdit(entry.path)
+                  if (expandable) onToggleDir(entry.path)
+                  else if (!isDir && !entry.symlink) onEdit(entry.path)
                   return
                 }
                 if (event.key !== 'F10' || !event.shiftKey) return
@@ -261,14 +266,14 @@ function FileTreeRows({
                 disabled={!entry.accessible || entry.symlink}
                 title={title}
                 onClick={(event) => {
-                  if (isDir) {
+                  if (expandable) {
                     if (event.detail <= 1) onToggleDir(entry.path)
-                  } else if (!entry.symlink) {
+                  } else if (!isDir && !entry.symlink) {
                     onEdit(entry.path)
                   }
                 }}
                 onDoubleClick={() => {
-                  if (isDir) onSetRoot(entry.path)
+                  if (expandable) onSetRoot(entry.path)
                 }}
               >
                 <span className="file-tree-chevron" aria-hidden="true">
@@ -507,6 +512,7 @@ export function FileTreeRoot({
     const path = row.dataset.treePath ?? ''
     const isDirectory = row.dataset.treeDirectory === 'true'
     const expanded = row.getAttribute('aria-expanded') === 'true'
+    const disabled = row.getAttribute('aria-disabled') === 'true'
     let next: HTMLElement | null = null
     switch (event.key) {
       case 'ArrowDown':
@@ -522,7 +528,7 @@ export function FileTreeRoot({
         next = items[items.length - 1] ?? null
         break
       case 'ArrowRight':
-        if (!isDirectory) return
+        if (!isDirectory || disabled || !path) return
         event.preventDefault()
         if (!expanded) {
           handlers.onToggleDir(path)
@@ -535,7 +541,7 @@ export function FileTreeRoot({
         break
       case 'ArrowLeft': {
         event.preventDefault()
-        if (isDirectory && expanded) {
+        if (isDirectory && !disabled && path && expanded) {
           handlers.onToggleDir(path)
           return
         }
@@ -578,6 +584,7 @@ function LazyFileTreeBranch({
   const listing = useQuery({
     queryKey: ['files', handlers.terminalID, dirPath],
     queryFn: ({ signal }) => api.files(handlers.terminalID, dirPath, signal),
+    enabled: Boolean(dirPath),
     retry: false,
     staleTime: 15000,
   })
@@ -606,6 +613,7 @@ function LazyFileTreeBranch({
     handlers.ascending,
   ])
 
+  if (!dirPath) return null
   if (listing.isPending) {
     return (
       <div className="file-tree-status" style={{ paddingLeft: `${24 + level * 14}px` }}>

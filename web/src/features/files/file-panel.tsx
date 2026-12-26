@@ -397,6 +397,7 @@ export function FilePanel({
     setFollow(false)
   }
   function toggleDir(path: string) {
+    if (!path) return
     setExpanded((previous) => {
       const next = new Set(previous)
       if (next.has(path)) next.delete(path)
@@ -1081,7 +1082,8 @@ export function FilePanel({
       {contextMenu && (() => {
         const { entry } = contextMenu
         const isDir = entry.directory && !entry.symlink
-        const isExpanded = isDir && expanded.has(entry.path)
+        const isExpanded =
+          isDir && entry.accessible && Boolean(entry.path) && expanded.has(entry.path)
         const targetDir = isDir ? entry.path : parentPath(entry.path)
         const canPreview = Boolean(
           onPreview && !entry.symlink && !entry.directory && isRenderablePath(entry.name),
