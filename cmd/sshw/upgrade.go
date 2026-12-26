@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -65,6 +66,7 @@ func upgradeCommand(arguments []string) error {
 	flags := flag.NewFlagSet("upgrade", flag.ContinueOnError)
 	repo := flags.String("repo", defaultRepo, "GitHub repository (owner/name)")
 	targetVersion := flags.String("version", "", "target release tag (default: latest)")
+	dataDir := flags.String("data-dir", "", "application data directory to inspect for a running server")
 	if err := flags.Parse(arguments); err != nil {
 		return err
 	}
@@ -96,8 +98,16 @@ func upgradeCommand(arguments []string) error {
 	}
 	archiveName := fmt.Sprintf("sshw_%s_%s_%s.%s", ver, runtime.GOOS, runtime.GOARCH, ext)
 	baseURL := fmt.Sprintf("https://github.com/%s/releases/download/%s", repoValue, tag)
+	executable, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if resolved, resolveErr := filepath.EvalSymlinks(executable); resolveErr == nil {
+		executable = resolved
+	}
+	workDirectory := filepath.Dir(executable)
 	fmt.Printf("正在下载 %s (%s)...\n", archiveName, tag)
-	archiveBytes, err := downloadBytesWithProgress(downloadClient, baseURL+"/"+archiveName, upgradeArchiveLimit, downloadOptions{
+	archivePath, archiveDigest, err := downloadArchiveWithProgress(downloadClient, baseURL+"/"+archiveName, workDirectory, upgradeArchiveLimit, downloadOptions{
 		idleTimeout: upgradeReadIdleTimeout,
 		progressOut: os.Stdout,
 		progressTTY: isTerminalWriter(os.Stdout),
@@ -105,44 +115,94 @@ func upgradeCommand(arguments []string) error {
 	if err != nil {
 		return fmt.Errorf("download %s: %w", archiveName, err)
 	}
+	defer os.Remove(archivePath)
 	// Fail closed: never install a release binary without a valid SHA256SUMS match.
 	sumsBytes, err := downloadBytes(metadataClient, baseURL+"/SHA256SUMS", upgradeSumsLimit)
 	if err != nil {
 		return fmt.Errorf("download SHA256SUMS: %w", err)
 	}
-	if err := verifyArchiveChecksum(archiveBytes, sumsBytes, archiveName); err != nil {
+	if err := verifyArchiveChecksumDigest(archiveDigest, sumsBytes, archiveName); err != nil {
 		return err
 	}
 	binaryName := "sshw"
 	if runtime.GOOS == "windows" {
 		binaryName = "sshw.exe"
 	}
-	binaryData, err := extractBinary(archiveBytes, ext, binaryName)
+	stagedBinary, err := extractBinaryToFile(archivePath, ext, binaryName, workDirectory)
 	if err != nil {
 		return err
 	}
-	executable, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	if resolved, err := filepath.EvalSymlinks(executable); err == nil {
-		executable = resolved
-	}
-	if err := replaceBinary(executable, binaryData); err != nil {
+	defer os.Remove(stagedBinary)
+	if err := replaceBinary(executable, stagedBinary); err != nil {
 		return err
 	}
 	fmt.Printf("升级完成：%s -> %s (%s)\n", version, ver, executable)
+	if probeDirectory := upgradeProbeDataDir(*dataDir); probeDirectory != "" {
+		if response, running := runningServerStatus(probeDirectory); running {
+			managed := runningServerManagedByAutostart(response.PID)
+			fmt.Println(upgradeRunningServerHint(runtime.GOOS, response.PID, managed, *dataDir))
+		}
+	}
 	return nil
 }
 
-func verifyArchiveChecksum(archiveBytes, sumsBytes []byte, archiveName string) error {
+func upgradeDefaultDataDir() (string, error) {
+	configDirectory, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(configDirectory, "ssh-workbench"), nil
+}
+
+func upgradeProbeDataDir(configured string) string {
+	if configured != "" {
+		return configured
+	}
+	resolved, err := upgradeDefaultDataDir()
+	if err != nil {
+		return ""
+	}
+	return resolved
+}
+
+func runningServerManagedByAutostart(pid int) bool {
+	state, err := queryAutostart()
+	if err != nil {
+		return false
+	}
+	return autostartMatchesPID(state, pid)
+}
+
+func autostartMatchesPID(state autostartState, pid int) bool {
+	return pid > 0 && state.Loaded && state.PID > 0 && state.PID == pid
+}
+
+func upgradeRunningServerHint(goos string, pid int, managedByAutostart bool, dataDir string) string {
+	pidText := ""
+	if pid > 0 {
+		pidText = fmt.Sprintf(" (PID %d)", pid)
+	}
+	if managedByAutostart {
+		switch goos {
+		case "darwin":
+			return fmt.Sprintf("检测到后台服务仍在运行%s，且由 LaunchAgent 托管。请重启服务以应用新版本：launchctl kickstart -k gui/$(id -u)/com.sshworkbench.sshw", pidText)
+		case "linux":
+			return fmt.Sprintf("检测到后台服务仍在运行%s，且由 systemd 用户服务托管。请重启服务以应用新版本：systemctl --user restart sshw.service", pidText)
+		}
+	}
+	if dataDir != "" {
+		return fmt.Sprintf("检测到后台服务仍在运行%s。请先停止该进程：执行 `sshw stop` 时复用与启动时相同的 `--data-dir` 参数（相对路径需在原工作目录执行），再使用原启动参数重新启动以应用新版本。", pidText)
+	}
+	return fmt.Sprintf("检测到后台服务仍在运行%s。请先停止该进程（如 `sshw stop`），再使用原启动参数重新启动以应用新版本。", pidText)
+}
+
+func verifyArchiveChecksumDigest(actualHex string, sumsBytes []byte, archiveName string) error {
 	expected := findChecksum(sumsBytes, archiveName)
 	if !validSHA256Hex.MatchString(expected) {
 		return fmt.Errorf("SHA256SUMS 中缺少 %s 的有效 SHA-256 校验值，已拒绝安装", archiveName)
 	}
-	actual := sha256Hex(archiveBytes)
-	if !strings.EqualFold(actual, expected) {
-		return fmt.Errorf("SHA-256 校验失败: expected %s, got %s", expected, actual)
+	if !strings.EqualFold(actualHex, expected) {
+		return fmt.Errorf("SHA-256 校验失败: expected %s, got %s", expected, actualHex)
 	}
 	return nil
 }
@@ -387,21 +447,48 @@ func downloadBytes(client *http.Client, url string, limit int64) ([]byte, error)
 	return data, nil
 }
 
-func downloadBytesWithProgress(client *http.Client, url string, limit int64, opts downloadOptions) ([]byte, error) {
+func downloadArchiveWithProgress(client *http.Client, url, directory string, limit int64, opts downloadOptions) (string, string, error) {
+	file, err := os.CreateTemp(directory, ".sshw-archive-*")
+	if err != nil {
+		return "", "", fmt.Errorf("create temporary archive in %s: %w", directory, err)
+	}
+	path := file.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = file.Close()
+			_ = os.Remove(path)
+		}
+	}()
+	_, digest, err := downloadStreamWithProgress(client, url, limit, file, opts)
+	if err != nil {
+		return "", "", err
+	}
+	if err := file.Sync(); err != nil {
+		return "", "", err
+	}
+	if err := file.Close(); err != nil {
+		return "", "", err
+	}
+	cleanup = false
+	return path, digest, nil
+}
+
+func downloadStreamWithProgress(client *http.Client, url string, limit int64, destination io.Writer, opts downloadOptions) (int64, string, error) {
 	reqCtx, cancelReq := context.WithCancel(context.Background())
 	defer cancelReq()
 	request, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return 0, "", err
 	}
 	request.Header.Set("User-Agent", "sshw/"+version)
 	response, err := client.Do(request)
 	if err != nil {
-		return nil, err
+		return 0, "", err
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %s", response.Status)
+		return 0, "", fmt.Errorf("HTTP %s", response.Status)
 	}
 
 	var (
@@ -444,47 +531,44 @@ func downloadBytesWithProgress(client *http.Client, url string, limit int64, opt
 	}
 
 	progress := newUpgradeProgress(opts.progressOut, opts.progressTTY, response.ContentLength, opts.progressInterval)
-	var data bytes.Buffer
-	if response.ContentLength > 0 && response.ContentLength <= limit {
-		const maxPrealloc = 1 << 20
-		prealloc := response.ContentLength
-		if prealloc > maxPrealloc {
-			prealloc = maxPrealloc
-		}
-		data.Grow(int(prealloc))
-	}
+	hasher := sha256.New()
 	buf := make([]byte, 32*1024)
 	reader := io.LimitReader(response.Body, limit+1)
+	var total int64
 	completed := false
 	defer func() {
-		progress.finish(int64(data.Len()), completed)
+		progress.finish(total, completed)
 	}()
 	for {
 		n, readErr := reader.Read(buf)
 		if n > 0 {
-			if int64(data.Len())+int64(n) > limit {
-				return nil, fmt.Errorf("response exceeds %d-byte safety limit", limit)
+			if total+int64(n) > limit {
+				return 0, "", fmt.Errorf("response exceeds %d-byte safety limit", limit)
 			}
-			data.Write(buf[:n])
+			if _, err := destination.Write(buf[:n]); err != nil {
+				return 0, "", err
+			}
+			hasher.Write(buf[:n])
+			total += int64(n)
 			resetIdle()
-			progress.update(int64(data.Len()))
+			progress.update(total)
 		}
 		if readErr != nil {
 			if readErr == io.EOF {
 				break
 			}
 			if timedOut.Load() {
-				return nil, fmt.Errorf("download idle timeout after %s", opts.idleTimeout)
+				return 0, "", fmt.Errorf("download idle timeout after %s", opts.idleTimeout)
 			}
-			return nil, readErr
+			return 0, "", readErr
 		}
 	}
 	stopTimer()
-	if int64(data.Len()) > limit {
-		return nil, fmt.Errorf("response exceeds %d-byte safety limit", limit)
+	if total > limit {
+		return 0, "", fmt.Errorf("response exceeds %d-byte safety limit", limit)
 	}
 	completed = true
-	return data.Bytes(), nil
+	return total, hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
 func findChecksum(sums []byte, filename string) string {
@@ -503,99 +587,213 @@ func sha256Hex(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func extractBinary(archiveBytes []byte, ext, binaryName string) ([]byte, error) {
+func extractBinaryToFile(archivePath, ext, binaryName, directory string) (string, error) {
 	const binaryLimit = 128 << 20
-	if ext == "zip" {
-		reader, err := zip.NewReader(bytes.NewReader(archiveBytes), int64(len(archiveBytes)))
-		if err != nil {
-			return nil, err
+	archiveFile, err := os.Open(archivePath)
+	if err != nil {
+		return "", err
+	}
+	defer archiveFile.Close()
+	staged, err := os.CreateTemp(directory, ".sshw-binary-*")
+	if err != nil {
+		return "", err
+	}
+	stagedPath := staged.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = staged.Close()
+			_ = os.Remove(stagedPath)
 		}
+	}()
+	copyBinary := func(source io.Reader) error {
+		written, err := io.Copy(staged, io.LimitReader(source, binaryLimit+1))
+		if err != nil {
+			return err
+		}
+		if written > binaryLimit {
+			return fmt.Errorf("%s exceeds %d-byte limit", binaryName, binaryLimit)
+		}
+		return nil
+	}
+	if ext == "zip" {
+		info, err := archiveFile.Stat()
+		if err != nil {
+			return "", err
+		}
+		reader, err := zip.NewReader(archiveFile, info.Size())
+		if err != nil {
+			return "", err
+		}
+		found := false
 		for _, file := range reader.File {
 			if filepath.Base(file.Name) == binaryName && !file.FileInfo().IsDir() {
 				rc, err := file.Open()
 				if err != nil {
-					return nil, err
+					return "", err
 				}
-				data, readErr := io.ReadAll(io.LimitReader(rc, binaryLimit+1))
-				_ = rc.Close()
-				if readErr != nil {
-					return nil, readErr
+				copyErr := copyBinary(rc)
+				closeErr := rc.Close()
+				if copyErr != nil {
+					return "", copyErr
 				}
-				if int64(len(data)) > binaryLimit {
-					return nil, fmt.Errorf("%s exceeds %d-byte limit", binaryName, binaryLimit)
+				if closeErr != nil {
+					return "", closeErr
 				}
-				return data, nil
+				found = true
+				break
 			}
 		}
-		return nil, fmt.Errorf("%s not found in zip archive", binaryName)
-	}
-	gz, err := gzip.NewReader(bytes.NewReader(archiveBytes))
-	if err != nil {
-		return nil, err
-	}
-	defer gz.Close()
-	tr := tar.NewReader(gz)
-	for {
-		header, err := tr.Next()
-		if err == io.EOF {
-			break
+		if !found {
+			return "", fmt.Errorf("%s not found in zip archive", binaryName)
 		}
+	} else {
+		gz, err := gzip.NewReader(archiveFile)
 		if err != nil {
-			return nil, err
+			return "", err
 		}
-		if header.Typeflag == tar.TypeReg && filepath.Base(header.Name) == binaryName {
-			data, readErr := io.ReadAll(io.LimitReader(tr, binaryLimit+1))
-			if readErr != nil {
-				return nil, readErr
+		defer gz.Close()
+		tr := tar.NewReader(gz)
+		found := false
+		for {
+			header, err := tr.Next()
+			if err == io.EOF {
+				break
 			}
-			if int64(len(data)) > binaryLimit {
-				return nil, fmt.Errorf("%s exceeds %d-byte limit", binaryName, binaryLimit)
+			if err != nil {
+				return "", err
 			}
-			return data, nil
+			if header.Typeflag == tar.TypeReg && filepath.Base(header.Name) == binaryName {
+				if err := copyBinary(tr); err != nil {
+					return "", err
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			return "", fmt.Errorf("%s not found in tar.gz archive", binaryName)
 		}
 	}
-	return nil, fmt.Errorf("%s not found in tar.gz archive", binaryName)
+	if err := staged.Chmod(0o755); err != nil {
+		return "", err
+	}
+	if err := staged.Close(); err != nil {
+		return "", err
+	}
+	cleanup = false
+	return stagedPath, nil
 }
 
-func replaceBinary(target string, data []byte) error {
-	dir := filepath.Dir(target)
-	tmp, err := os.CreateTemp(dir, ".sshw-upgrade-*")
+func replaceBinary(target, stagedPath string) error {
+	staged, err := os.OpenFile(stagedPath, os.O_RDWR, 0)
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			os.Remove(tmpPath)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
+	if err := staged.Chmod(0o755); err != nil {
+		staged.Close()
 		return err
 	}
-	if err := tmp.Chmod(0o755); err != nil {
-		tmp.Close()
+	if err := staged.Sync(); err != nil {
+		staged.Close()
 		return err
 	}
-	if err := tmp.Close(); err != nil {
+	if err := staged.Close(); err != nil {
 		return err
 	}
 	var backup string
 	if runtime.GOOS == "windows" {
-		backup = target + ".old"
-		_ = os.Remove(backup)
+		backup = windowsReplacementBackupPath(target, os.Getpid(), time.Now())
 		if err := os.Rename(target, backup); err != nil {
 			return err
 		}
 	}
-	if err := os.Rename(tmpPath, target); err != nil {
+	if err := os.Rename(stagedPath, target); err != nil {
 		if backup != "" {
 			// Roll back the original executable so a failed rename never orphans sshw.exe.
 			_ = os.Rename(backup, target)
 		}
 		return err
 	}
-	cleanup = false
+	if backup != "" {
+		cleanupStaleWindowsBackups(target, backup)
+	}
+	if runtime.GOOS != "windows" {
+		syncDirectoryBestEffort(filepath.Dir(target))
+	}
 	return nil
+}
+
+func windowsReplacementBackupPath(target string, pid int, now time.Time) string {
+	defaultBackup := target + ".old"
+	info, err := os.Lstat(defaultBackup)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return defaultBackup
+	case err != nil:
+		return fmt.Sprintf("%s.old.%d.%d", target, pid, now.UnixNano())
+	case !info.Mode().IsRegular():
+		return fmt.Sprintf("%s.old.%d.%d", target, pid, now.UnixNano())
+	}
+	if err := os.Remove(defaultBackup); err == nil || errors.Is(err, os.ErrNotExist) {
+		return defaultBackup
+	}
+	return fmt.Sprintf("%s.old.%d.%d", target, pid, now.UnixNano())
+}
+
+func cleanupStaleWindowsBackups(target, keep string) {
+	directory := filepath.Dir(target)
+	base := filepath.Base(target)
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		name := entry.Name()
+		if !isStaleWindowsBackup(name, base) {
+			continue
+		}
+		candidate := filepath.Join(directory, name)
+		if candidate == keep {
+			continue
+		}
+		_ = os.Remove(candidate)
+	}
+}
+
+func isStaleWindowsBackup(name, base string) bool {
+	if name == base+".old" {
+		return true
+	}
+	suffix, ok := strings.CutPrefix(name, base+".old.")
+	if !ok {
+		return false
+	}
+	parts := strings.Split(suffix, ".")
+	if len(parts) != 2 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" {
+			return false
+		}
+		for _, character := range part {
+			if character < '0' || character > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func syncDirectoryBestEffort(directory string) {
+	handle, err := os.Open(directory)
+	if err != nil {
+		return
+	}
+	_ = handle.Sync()
+	_ = handle.Close()
 }

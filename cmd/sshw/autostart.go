@@ -209,25 +209,71 @@ func buildAutostartSpec(config bootstrap.Config) (autostartSpec, error) {
 	if config.VTScrollback != terminals.DefaultVTScrollback {
 		arguments = append(arguments, "--vt-scrollback", strconv.Itoa(config.VTScrollback))
 	}
-	return autostartSpec{
+	environment, err := autostartEnvironment()
+	if err != nil {
+		return autostartSpec{}, err
+	}
+	spec := autostartSpec{
 		Executable:  executable,
 		Arguments:   arguments,
 		DataDir:     dataDir,
-		Environment: autostartEnvironment(),
-	}, nil
+		Environment: environment,
+	}
+	if err := validateAutostartSpec(spec); err != nil {
+		return autostartSpec{}, err
+	}
+	return spec, nil
 }
 
-func autostartEnvironment() map[string]string {
+func validateAutostartSpec(spec autostartSpec) error {
+	if err := validateAutostartValue("executable", spec.Executable); err != nil {
+		return err
+	}
+	if err := validateAutostartValue("data directory", spec.DataDir); err != nil {
+		return err
+	}
+	for index, argument := range spec.Arguments {
+		if err := validateAutostartValue(fmt.Sprintf("argument %d", index+1), argument); err != nil {
+			return err
+		}
+	}
+	for _, key := range sortedAutostartKeys(spec.Environment) {
+		if err := validateAutostartValue("environment variable name", key); err != nil {
+			return err
+		}
+		if err := validateAutostartValue(fmt.Sprintf("environment variable %q value", key), spec.Environment[key]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateAutostartValue(field, value string) error {
+	if strings.ContainsAny(value, "\x00\r\n") {
+		return fmt.Errorf("%s must not contain NUL, carriage return, or newline control characters", field)
+	}
+	return nil
+}
+
+func autostartEnvironment() (map[string]string, error) {
 	environment := map[string]string{}
-	path := strings.TrimSpace(os.Getenv("PATH"))
+	rawPath := os.Getenv("PATH")
+	if err := validateAutostartValue(`environment variable "PATH" value`, rawPath); err != nil {
+		return nil, err
+	}
+	path := strings.TrimSpace(rawPath)
 	if path == "" {
 		path = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 	}
 	environment["PATH"] = path
-	if shell := strings.TrimSpace(os.Getenv("SHELL")); shell != "" {
+	rawShell := os.Getenv("SHELL")
+	if err := validateAutostartValue(`environment variable "SHELL" value`, rawShell); err != nil {
+		return nil, err
+	}
+	if shell := strings.TrimSpace(rawShell); shell != "" {
 		environment["SHELL"] = shell
 	}
-	return environment
+	return environment, nil
 }
 
 func autostartProgramArguments(spec autostartSpec, foreground bool) []string {

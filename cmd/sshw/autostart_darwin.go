@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const launchAgentLabel = "com.sshworkbench.sshw"
@@ -46,6 +47,9 @@ func installAutostart(spec autostartSpec) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(plistPath), 0755); err != nil {
 		return "", fmt.Errorf("create LaunchAgents directory: %w", err)
 	}
+	if err := ensurePrivateLogFile(filepath.Join(spec.DataDir, "sshw.log")); err != nil {
+		return "", fmt.Errorf("prepare log file: %w", err)
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
@@ -54,37 +58,185 @@ func installAutostart(spec autostartSpec) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if err := installLaunchAgentPlist(plistPath, data, defaultLaunchAgentOperations()); err != nil {
+		return "", err
+	}
+	return plistPath, nil
+}
+
+type launchAgentOperations struct {
+	lint    func(path string) error
+	run     func(arguments ...string) (string, error)
+	rename  func(oldPath, newPath string) error
+	restore func(plistPath string, content []byte, mode os.FileMode) error
+}
+
+func defaultLaunchAgentOperations() launchAgentOperations {
+	return launchAgentOperations{
+		lint: func(path string) error {
+			output, err := exec.Command("plutil", "-lint", path).CombinedOutput()
+			if err != nil {
+				return fmt.Errorf("invalid LaunchAgent plist: %s: %w", strings.TrimSpace(string(output)), err)
+			}
+			return nil
+		},
+		run:     runLaunchctl,
+		rename:  os.Rename,
+		restore: restoreLaunchAgentPlist,
+	}
+}
+
+func ensurePrivateLogFile(path string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	file, err := openPrivateLogFile(path)
+	if err != nil {
+		return err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		_ = file.Close()
+		return fmt.Errorf("log path is not a regular file: %s", path)
+	}
+	if err := file.Chmod(0600); err != nil {
+		_ = file.Close()
+		return err
+	}
+	return file.Close()
+}
+
+func openPrivateLogFile(path string) (*os.File, error) {
+	noFollow := syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+	file, err := os.OpenFile(path, os.O_RDONLY|noFollow, 0)
+	if err == nil {
+		return file, nil
+	}
+	if isSymbolicLinkOpenError(err) {
+		return nil, fmt.Errorf("log path must not be a symbolic link: %s", path)
+	}
+	if !errors.Is(err, os.ErrPermission) && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	file, err = os.OpenFile(path, os.O_WRONLY|os.O_CREATE|noFollow, 0600)
+	if err == nil {
+		return file, nil
+	}
+	if isSymbolicLinkOpenError(err) {
+		return nil, fmt.Errorf("log path must not be a symbolic link: %s", path)
+	}
+	return nil, err
+}
+
+func isSymbolicLinkOpenError(err error) bool {
+	return errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.EMLINK)
+}
+
+func installLaunchAgentPlist(plistPath string, data []byte, operations launchAgentOperations) error {
+	var (
+		backup     []byte
+		backupMode = os.FileMode(0644)
+	)
+	if info, err := os.Stat(plistPath); err == nil {
+		content, readErr := os.ReadFile(plistPath)
+		if readErr != nil {
+			return readErr
+		}
+		backup = content
+		backupMode = info.Mode().Perm()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	temporary, err := os.CreateTemp(filepath.Dir(plistPath), ".sshw-*.plist")
 	if err != nil {
-		return "", err
+		return err
 	}
 	temporaryPath := temporary.Name()
 	defer os.Remove(temporaryPath)
 	if _, err := temporary.Write(data); err != nil {
 		temporary.Close()
-		return "", err
+		return err
 	}
 	if err := temporary.Chmod(0644); err != nil {
 		temporary.Close()
-		return "", err
+		return err
 	}
 	if err := temporary.Close(); err != nil {
-		return "", err
+		return err
 	}
-	if output, err := exec.Command("plutil", "-lint", temporaryPath).CombinedOutput(); err != nil {
-		return "", fmt.Errorf("invalid LaunchAgent plist: %s: %w", strings.TrimSpace(string(output)), err)
+	if err := operations.lint(temporaryPath); err != nil {
+		return err
 	}
-	_, _ = runLaunchctl("bootout", launchdService())
-	if err := os.Rename(temporaryPath, plistPath); err != nil {
-		return "", err
+	rollbackNotReplaced := func() error {
+		if backup != nil {
+			if output, err := operations.run("bootstrap", launchdDomain(), plistPath); err != nil {
+				return fmt.Errorf("reload previous LaunchAgent: %s: %w", output, err)
+			}
+		}
+		return nil
 	}
-	if output, err := runLaunchctl("enable", launchdService()); err != nil {
-		return "", fmt.Errorf("launchctl enable failed: %s: %w", output, err)
+	rollbackReplaced := func() error {
+		if backup != nil {
+			if err := operations.restore(plistPath, backup, backupMode); err != nil {
+				return fmt.Errorf("restore previous LaunchAgent plist: %w", err)
+			}
+			if output, err := operations.run("bootstrap", launchdDomain(), plistPath); err != nil {
+				return fmt.Errorf("reload previous LaunchAgent: %s: %w", output, err)
+			}
+			return nil
+		}
+		if err := os.Remove(plistPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove new LaunchAgent plist: %w", err)
+		}
+		return nil
 	}
-	if output, err := runLaunchctl("bootstrap", launchdDomain(), plistPath); err != nil {
-		return "", fmt.Errorf("launchctl bootstrap failed: %s: %w", output, err)
+	_, _ = operations.run("bootout", launchdService())
+	if err := operations.rename(temporaryPath, plistPath); err != nil {
+		if rollbackErr := rollbackNotReplaced(); rollbackErr != nil {
+			return errors.Join(err, rollbackErr)
+		}
+		return err
 	}
-	return plistPath, nil
+	if output, err := operations.run("enable", launchdService()); err != nil {
+		installErr := fmt.Errorf("launchctl enable failed: %s: %w", output, err)
+		if rollbackErr := rollbackReplaced(); rollbackErr != nil {
+			return errors.Join(installErr, rollbackErr)
+		}
+		return installErr
+	}
+	if output, err := operations.run("bootstrap", launchdDomain(), plistPath); err != nil {
+		installErr := fmt.Errorf("launchctl bootstrap failed: %s: %w", output, err)
+		if rollbackErr := rollbackReplaced(); rollbackErr != nil {
+			return errors.Join(installErr, rollbackErr)
+		}
+		return installErr
+	}
+	return nil
+}
+
+func restoreLaunchAgentPlist(plistPath string, content []byte, mode os.FileMode) error {
+	temporary, err := os.CreateTemp(filepath.Dir(plistPath), ".sshw-restore-*.plist")
+	if err != nil {
+		return err
+	}
+	temporaryPath := temporary.Name()
+	defer os.Remove(temporaryPath)
+	if _, err := temporary.Write(content); err != nil {
+		temporary.Close()
+		return err
+	}
+	if err := temporary.Chmod(mode); err != nil {
+		temporary.Close()
+		return err
+	}
+	if err := temporary.Close(); err != nil {
+		return err
+	}
+	return os.Rename(temporaryPath, plistPath)
 }
 
 func uninstallAutostart() (string, bool, error) {
@@ -145,6 +297,12 @@ func parseLaunchdPID(output string) int {
 }
 
 func renderLaunchAgentPlist(spec autostartSpec, home string) ([]byte, error) {
+	if err := validateAutostartSpec(spec); err != nil {
+		return nil, err
+	}
+	if err := validateAutostartValue("home directory", home); err != nil {
+		return nil, err
+	}
 	programArguments := autostartProgramArguments(spec, true)
 	logPath := filepath.Join(spec.DataDir, "sshw.log")
 	var buffer bytes.Buffer

@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,12 +13,47 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
+	"testing"
 	"time"
 
 	"sshworkbench/internal/adapters/platform"
 )
 
 const daemonReadyPipeEnv = "SSHW_READY_PIPE"
+
+var daemonReadyTimeout = 15 * time.Second
+
+var daemonTerminateGrace = 2 * time.Second
+
+func daemonTestDurationOverride(name string) (time.Duration, bool) {
+	if !testing.Testing() {
+		return 0, false
+	}
+	raw := os.Getenv(name)
+	if raw == "" {
+		return 0, false
+	}
+	parsed, err := time.ParseDuration(raw)
+	if err != nil || parsed <= 0 {
+		return 0, false
+	}
+	return parsed, true
+}
+
+func currentDaemonReadyTimeout() time.Duration {
+	if override, ok := daemonTestDurationOverride("SSHW_TEST_DAEMON_READY_TIMEOUT"); ok {
+		return override
+	}
+	return daemonReadyTimeout
+}
+
+func currentDaemonTerminateGrace() time.Duration {
+	if override, ok := daemonTestDurationOverride("SSHW_TEST_DAEMON_TERMINATE_GRACE"); ok {
+		return override
+	}
+	return daemonTerminateGrace
+}
 
 func initDaemonChild() (func(daemonMessage), bool) {
 	isChild := os.Getenv(daemonChildEnv) == "1"
@@ -96,7 +132,7 @@ func spawnDaemon(dataDir string, arguments []string) (daemonMessage, int, string
 		results <- readResult{data: data, err: readErr}
 	}()
 
-	timer := time.NewTimer(15 * time.Second)
+	timer := time.NewTimer(currentDaemonReadyTimeout())
 	defer timer.Stop()
 	select {
 	case result := <-results:
@@ -121,7 +157,54 @@ func spawnDaemon(dataDir string, arguments []string) (daemonMessage, int, string
 		}
 		return message, pid, logPath, nil
 	case <-timer.C:
-		_ = cmd.Process.Release()
-		return daemonMessage{}, pid, logPath, fmt.Errorf("等待后台服务就绪超时，请查看日志：%s", logPath)
+		if terminateErr := terminateDaemonProcess(cmd); terminateErr != nil {
+			return daemonMessage{}, pid, logPath, fmt.Errorf("等待后台服务就绪超时，且未能确认回收子进程（%v），请查看日志：%s", terminateErr, logPath)
+		}
+		return daemonMessage{}, pid, logPath, fmt.Errorf("等待后台服务就绪超时，已回收子进程，请查看日志：%s", logPath)
+	}
+}
+
+func terminateDaemonProcess(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil || cmd.ProcessState != nil {
+		return nil
+	}
+	grace := currentDaemonTerminateGrace()
+	signalErr := cmd.Process.Signal(syscall.SIGTERM)
+	if signalErr == nil {
+		time.Sleep(grace)
+	}
+	var killErr error
+	if !errors.Is(signalErr, os.ErrProcessDone) && cmd.ProcessState == nil {
+		killErr = cmd.Process.Kill()
+	}
+	waitErr := waitForDaemonProcessExit(cmd, grace)
+	if waitErr == nil {
+		return nil
+	}
+	if killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
+		return fmt.Errorf("SIGKILL failed: %w: %w", killErr, waitErr)
+	}
+	return waitErr
+}
+
+func waitForDaemonProcessExit(cmd *exec.Cmd, timeout time.Duration) error {
+	if cmd.ProcessState != nil {
+		return nil
+	}
+	waitResult := make(chan error, 1)
+	go func() {
+		waitResult <- cmd.Wait()
+	}()
+	select {
+	case waitErr := <-waitResult:
+		if cmd.ProcessState != nil {
+			return nil
+		}
+		if waitErr == nil {
+			waitErr = errors.New("process wait returned without exit state")
+		}
+		return fmt.Errorf("process wait failed without exit state: %w", waitErr)
+	case <-time.After(timeout):
+		return errors.New("process exit was not confirmed within the final grace period")
 	}
 }

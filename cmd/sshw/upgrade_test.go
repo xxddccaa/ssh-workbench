@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -37,9 +40,28 @@ func TestFindChecksumAndExtractBinary(t *testing.T) {
 	}
 	tw.Close()
 	gw.Close()
-	got, err := extractBinary(tarBuf.Bytes(), "tar.gz", "sshw")
-	if err != nil || !bytes.Equal(got, payload) {
-		t.Fatalf("extract tar.gz = %q, %v", got, err)
+	archiveDirectory := t.TempDir()
+	stageDirectory := t.TempDir()
+	tarPath := filepath.Join(archiveDirectory, "sshw_0.3.0_darwin_arm64.tar.gz")
+	if err := os.WriteFile(tarPath, tarBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stagedTar, err := extractBinaryToFile(tarPath, "tar.gz", "sshw", stageDirectory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotTar, err := os.ReadFile(stagedTar)
+	if err != nil || !bytes.Equal(gotTar, payload) {
+		t.Fatalf("extract tar.gz = %q, %v", gotTar, err)
+	}
+	tarInfo, err := os.Stat(stagedTar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		if mode := tarInfo.Mode().Perm(); mode != 0o755 {
+			t.Fatalf("staged tar binary mode = %o, want 755", mode)
+		}
 	}
 
 	var zipBuf bytes.Buffer
@@ -52,9 +74,32 @@ func TestFindChecksumAndExtractBinary(t *testing.T) {
 		t.Fatal(err)
 	}
 	zw.Close()
-	gotZip, err := extractBinary(zipBuf.Bytes(), "zip", "sshw.exe")
+	zipPath := filepath.Join(archiveDirectory, "sshw_0.3.0_windows_amd64.zip")
+	if err := os.WriteFile(zipPath, zipBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stagedZip, err := extractBinaryToFile(zipPath, "zip", "sshw.exe", stageDirectory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotZip, err := os.ReadFile(stagedZip)
 	if err != nil || !bytes.Equal(gotZip, payload) {
 		t.Fatalf("extract zip = %q, %v", gotZip, err)
+	}
+
+	beforeEntries, err := os.ReadDir(stageDirectory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if missingPath, missingErr := extractBinaryToFile(tarPath, "tar.gz", "missing-binary", stageDirectory); missingErr == nil || missingPath != "" {
+		t.Fatalf("expected missing binary failure, got path=%q err=%v", missingPath, missingErr)
+	}
+	afterEntries, err := os.ReadDir(stageDirectory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterEntries) != len(beforeEntries) {
+		t.Fatalf("staging directory leaked temporary files: before=%d after=%d", len(beforeEntries), len(afterEntries))
 	}
 }
 
@@ -93,16 +138,16 @@ func TestUpgradeValidationAndFailClosedChecksum(t *testing.T) {
 	payload := []byte("release-archive-bytes")
 	goodSum := sha256Hex(payload)
 	sums := []byte(goodSum + "  sshw_0.5.0_darwin_arm64.tar.gz\n")
-	if err := verifyArchiveChecksum(payload, sums, "sshw_0.5.0_darwin_arm64.tar.gz"); err != nil {
+	if err := verifyArchiveChecksumDigest(goodSum, sums, "sshw_0.5.0_darwin_arm64.tar.gz"); err != nil {
 		t.Fatalf("valid checksum rejected: %v", err)
 	}
-	if err := verifyArchiveChecksum(payload, sums, "missing.tar.gz"); err == nil {
+	if err := verifyArchiveChecksumDigest(goodSum, sums, "missing.tar.gz"); err == nil {
 		t.Fatal("missing checksum entry did not fail closed")
 	}
-	if err := verifyArchiveChecksum(payload, []byte("not-hex  sshw_0.5.0_darwin_arm64.tar.gz\n"), "sshw_0.5.0_darwin_arm64.tar.gz"); err == nil {
+	if err := verifyArchiveChecksumDigest(goodSum, []byte("not-hex  sshw_0.5.0_darwin_arm64.tar.gz\n"), "sshw_0.5.0_darwin_arm64.tar.gz"); err == nil {
 		t.Fatal("malformed checksum did not fail closed")
 	}
-	if err := verifyArchiveChecksum([]byte("tampered"), sums, "sshw_0.5.0_darwin_arm64.tar.gz"); err == nil {
+	if err := verifyArchiveChecksumDigest(sha256Hex([]byte("tampered")), sums, "sshw_0.5.0_darwin_arm64.tar.gz"); err == nil {
 		t.Fatal("mismatched checksum did not fail closed")
 	}
 
@@ -163,7 +208,7 @@ func TestUpgradeStreamingDownloadProgressAndIdleTimeout(t *testing.T) {
 
 		var progress bytes.Buffer
 		start := time.Now()
-		got, err := downloadBytesWithProgress(srv.Client(), srv.URL, 1024, downloadOptions{
+		got, err := downloadBytesWithProgressForTest(srv.Client(), srv.URL, 1024, downloadOptions{
 			idleTimeout:      80 * time.Millisecond,
 			progressOut:      &progress,
 			progressTTY:      true,
@@ -208,7 +253,7 @@ func TestUpgradeStreamingDownloadProgressAndIdleTimeout(t *testing.T) {
 		defer srv.Close()
 
 		var progress bytes.Buffer
-		got, err := downloadBytesWithProgress(srv.Client(), srv.URL, 1024, downloadOptions{
+		got, err := downloadBytesWithProgressForTest(srv.Client(), srv.URL, 1024, downloadOptions{
 			idleTimeout: 200 * time.Millisecond,
 			progressOut: &progress,
 			progressTTY: false,
@@ -241,7 +286,7 @@ func TestUpgradeStreamingDownloadProgressAndIdleTimeout(t *testing.T) {
 		defer srv.Close()
 
 		var ttyBuf, nonTTYBuf bytes.Buffer
-		if got, err := downloadBytesWithProgress(srv.Client(), srv.URL, 1024, downloadOptions{
+		if got, err := downloadBytesWithProgressForTest(srv.Client(), srv.URL, 1024, downloadOptions{
 			idleTimeout: 200 * time.Millisecond,
 			progressOut: &ttyBuf,
 			progressTTY: true,
@@ -251,7 +296,7 @@ func TestUpgradeStreamingDownloadProgressAndIdleTimeout(t *testing.T) {
 		if out := ttyBuf.String(); !strings.Contains(out, "\r") || !strings.Contains(out, "MiB") || strings.Contains(out, "%") || !strings.HasSuffix(out, "\n") {
 			t.Fatalf("unexpected TTY unknown-length output: %q", out)
 		}
-		if got, err := downloadBytesWithProgress(srv.Client(), srv.URL, 1024, downloadOptions{
+		if got, err := downloadBytesWithProgressForTest(srv.Client(), srv.URL, 1024, downloadOptions{
 			idleTimeout: 200 * time.Millisecond,
 			progressOut: &nonTTYBuf,
 			progressTTY: false,
@@ -279,7 +324,7 @@ func TestUpgradeStreamingDownloadProgressAndIdleTimeout(t *testing.T) {
 
 		var progress bytes.Buffer
 		start := time.Now()
-		_, err := downloadBytesWithProgress(srv.Client(), srv.URL, 2048, downloadOptions{
+		_, err := downloadBytesWithProgressForTest(srv.Client(), srv.URL, 2048, downloadOptions{
 			idleTimeout:      60 * time.Millisecond,
 			progressOut:      &progress,
 			progressTTY:      true,
@@ -312,7 +357,7 @@ func TestUpgradeStreamingDownloadProgressAndIdleTimeout(t *testing.T) {
 		defer srv.Close()
 
 		var progress bytes.Buffer
-		if _, err := downloadBytesWithProgress(srv.Client(), srv.URL, 8, downloadOptions{
+		if _, err := downloadBytesWithProgressForTest(srv.Client(), srv.URL, 8, downloadOptions{
 			idleTimeout: 200 * time.Millisecond,
 			progressOut: &progress,
 			progressTTY: true,
@@ -322,7 +367,7 @@ func TestUpgradeStreamingDownloadProgressAndIdleTimeout(t *testing.T) {
 		if out := progress.String(); out != "" && !strings.HasSuffix(out, "\n") {
 			t.Fatalf("aborted oversized TTY progress did not end with newline: %q", out)
 		}
-		got, err := downloadBytesWithProgress(srv.Client(), srv.URL, 16, downloadOptions{
+		got, err := downloadBytesWithProgressForTest(srv.Client(), srv.URL, 16, downloadOptions{
 			idleTimeout: 200 * time.Millisecond,
 			progressOut: &progress,
 			progressTTY: false,
@@ -331,4 +376,378 @@ func TestUpgradeStreamingDownloadProgressAndIdleTimeout(t *testing.T) {
 			t.Fatalf("exact-limit streaming download failed: %q %v", got, err)
 		}
 	})
+}
+
+func downloadBytesWithProgressForTest(client *http.Client, url string, limit int64, opts downloadOptions) ([]byte, error) {
+	var buffer bytes.Buffer
+	_, _, err := downloadStreamWithProgress(client, url, limit, &buffer, opts)
+	return buffer.Bytes(), err
+}
+
+func TestDownloadArchiveWithProgressStreamsToDiskAndCleansUp(t *testing.T) {
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 64)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	directory := t.TempDir()
+	var progress bytes.Buffer
+	archivePath, digest, err := downloadArchiveWithProgress(srv.Client(), srv.URL, directory, 4096, downloadOptions{
+		idleTimeout: 500 * time.Millisecond,
+		progressOut: &progress,
+		progressTTY: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Dir(archivePath) != directory {
+		t.Fatalf("archive temp file created in %s, want %s", filepath.Dir(archivePath), directory)
+	}
+	if want := sha256Hex(payload); digest != want {
+		t.Fatalf("archive digest = %s, want %s", digest, want)
+	}
+	data, err := os.ReadFile(archivePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(data, payload) {
+		t.Fatalf("archive content mismatch: got %d bytes", len(data))
+	}
+	info, err := os.Stat(archivePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		if mode := info.Mode().Perm(); mode != 0o600 {
+			t.Fatalf("archive temp mode = %o, want 600", mode)
+		}
+	}
+	if out := progress.String(); !strings.Contains(out, "100%") {
+		t.Fatalf("progress output missing completion: %q", out)
+	}
+
+	cleanupDirectory := t.TempDir()
+	if _, _, err := downloadArchiveWithProgress(srv.Client(), srv.URL, cleanupDirectory, 16, downloadOptions{
+		idleTimeout: 500 * time.Millisecond,
+	}); err == nil || !strings.Contains(err.Error(), "safety limit") {
+		t.Fatalf("expected safety limit error, got %v", err)
+	}
+	entries, err := os.ReadDir(cleanupDirectory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("oversized download left temporary files: %v", entries)
+	}
+}
+
+func TestReplaceBinarySyncsAndInstallsStagedFile(t *testing.T) {
+	directory := t.TempDir()
+	target := filepath.Join(directory, "sshw")
+	staged := filepath.Join(directory, ".sshw-binary-test")
+	if err := os.WriteFile(target, []byte("old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staged, []byte("new-binary"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := replaceBinary(target, staged); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "new-binary" {
+		t.Fatalf("target content = %q", data)
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(staged); !os.IsNotExist(err) {
+		t.Fatalf("staged file still present after rename: %v", err)
+	}
+	if runtime.GOOS == "windows" {
+		backup, backupErr := os.ReadFile(target + ".old")
+		if backupErr != nil || string(backup) != "old-binary" {
+			t.Fatalf("expected Windows .old backup with previous binary: %q, %v", backup, backupErr)
+		}
+	} else {
+		if mode := info.Mode().Perm(); mode != 0o755 {
+			t.Fatalf("target mode = %o, want 755", mode)
+		}
+		entries, err := os.ReadDir(directory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 || entries[0].Name() != "sshw" {
+			t.Fatalf("unexpected files after replace: %v", entries)
+		}
+	}
+}
+
+func TestWindowsReplacementBackupPath(t *testing.T) {
+	fixed := time.Unix(1700000000, 123)
+	uniquePath := func(target string) string {
+		return fmt.Sprintf("%s.old.%d.%d", target, 42, fixed.UnixNano())
+	}
+
+	t.Run("missing default backup", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "sshw.exe")
+		if got := windowsReplacementBackupPath(target, 42, fixed); got != target+".old" {
+			t.Fatalf("missing .old should use default backup path, got %q", got)
+		}
+		if _, err := os.Lstat(target + ".old"); !os.IsNotExist(err) {
+			t.Fatalf("missing .old should not be created, stat err = %v", err)
+		}
+	})
+
+	t.Run("regular default backup is removed", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "sshw.exe")
+		if err := os.WriteFile(target+".old", []byte("stale"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := windowsReplacementBackupPath(target, 42, fixed); got != target+".old" {
+			t.Fatalf("removable .old should use default backup path, got %q", got)
+		}
+		if _, err := os.Lstat(target + ".old"); !os.IsNotExist(err) {
+			t.Fatalf("default .old was not removed: %v", err)
+		}
+	})
+
+	t.Run("empty directory is preserved", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "sshw.exe")
+		if err := os.Mkdir(target+".old", 0o700); err != nil {
+			t.Fatal(err)
+		}
+		want := uniquePath(target)
+		if got := windowsReplacementBackupPath(target, 42, fixed); got != want {
+			t.Fatalf("empty .old directory should use unique backup path, got %q want %q", got, want)
+		}
+		info, err := os.Lstat(target + ".old")
+		if err != nil || !info.IsDir() {
+			t.Fatalf("expected empty .old directory to remain, info=%v err=%v", info, err)
+		}
+		entries, err := os.ReadDir(target + ".old")
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("expected empty .old directory to stay empty, entries=%v err=%v", entries, err)
+		}
+	})
+
+	t.Run("non-empty directory is preserved", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "sshw.exe")
+		if err := os.Mkdir(target+".old", 0o700); err != nil {
+			t.Fatal(err)
+		}
+		locked := filepath.Join(target+".old", "locked")
+		if err := os.WriteFile(locked, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		want := uniquePath(target)
+		if got := windowsReplacementBackupPath(target, 42, fixed); got != want {
+			t.Fatalf("locked .old should use unique backup path, got %q want %q", got, want)
+		}
+		if content, err := os.ReadFile(locked); err != nil || string(content) != "x" {
+			t.Fatalf("locked directory content changed: %q, %v", content, err)
+		}
+	})
+
+	t.Run("symlink is preserved", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink creation requires elevated privileges on Windows")
+		}
+		root := t.TempDir()
+		target := filepath.Join(root, "sshw.exe")
+		linkTarget := filepath.Join(root, "target.dat")
+		if err := os.WriteFile(linkTarget, []byte("target"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(linkTarget, target+".old"); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		want := uniquePath(target)
+		if got := windowsReplacementBackupPath(target, 42, fixed); got != want {
+			t.Fatalf("symlink .old should use unique backup path, got %q want %q", got, want)
+		}
+		info, err := os.Lstat(target + ".old")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("expected .old to remain a symbolic link, mode = %v", info.Mode())
+		}
+		if content, err := os.ReadFile(linkTarget); err != nil || string(content) != "target" {
+			t.Fatalf("symlink target changed: %q, %v", content, err)
+		}
+	})
+}
+
+func TestCleanupStaleWindowsBackups(t *testing.T) {
+	directory := t.TempDir()
+	target := filepath.Join(directory, "sshw.exe")
+	staleDefault := target + ".old"
+	staleUnique := target + ".old.11.22"
+	keep := target + ".old.33.44"
+	unrelated := filepath.Join(directory, "other.old")
+	notGeneratedNotes := target + ".old-notes"
+	notGeneratedNonNumeric := target + ".old.abc.123"
+	notGeneratedExtraPart := target + ".old.1.2.3"
+	notGeneratedTimestamp := target + ".old.1."
+	preserved := []string{target, keep, unrelated, notGeneratedNotes, notGeneratedNonNumeric, notGeneratedExtraPart, notGeneratedTimestamp}
+	for _, path := range []string{staleDefault, staleUnique} {
+		preserved = append(preserved, path)
+	}
+	for _, path := range preserved {
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cleanupStaleWindowsBackups(target, keep)
+	for _, path := range []string{target, keep, unrelated, notGeneratedNotes, notGeneratedNonNumeric, notGeneratedExtraPart, notGeneratedTimestamp} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("expected %s to remain: %v", path, err)
+		}
+	}
+	for _, path := range []string{staleDefault, staleUnique} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be removed, err=%v", path, err)
+		}
+	}
+
+	t.Run("preserves matching directories", func(t *testing.T) {
+		root := t.TempDir()
+		exe := filepath.Join(root, "sshw.exe")
+		backupDir := exe + ".old"
+		uniqueDir := exe + ".old.11.22"
+		for _, dir := range []string{backupDir, uniqueDir} {
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cleanupStaleWindowsBackups(exe, "")
+		for _, dir := range []string{backupDir, uniqueDir} {
+			info, err := os.Stat(dir)
+			if err != nil || !info.IsDir() {
+				t.Fatalf("expected directory %s to remain: %v", dir, err)
+			}
+		}
+	})
+}
+
+func TestUpgradeRunningServerHint(t *testing.T) {
+	cases := []struct {
+		name     string
+		goos     string
+		pid      int
+		managed  bool
+		dataDir  string
+		contains []string
+		excludes []string
+	}{
+		{
+			name:     "darwin launch agent",
+			goos:     "darwin",
+			pid:      123,
+			managed:  true,
+			dataDir:  "/custom/data",
+			contains: []string{"PID 123", "LaunchAgent", "launchctl kickstart -k gui/$(id -u)/com.sshworkbench.sshw"},
+			excludes: []string{"sshw stop", "--data-dir"},
+		},
+		{
+			name:     "linux systemd user service",
+			goos:     "linux",
+			pid:      456,
+			managed:  true,
+			dataDir:  "/custom/data",
+			contains: []string{"PID 456", "systemd", "systemctl --user restart sshw.service"},
+			excludes: []string{"sshw stop", "--data-dir"},
+		},
+		{
+			name:     "darwin ordinary daemon",
+			goos:     "darwin",
+			pid:      789,
+			managed:  false,
+			contains: []string{"PID 789", "停止", "sshw stop", "原启动参数"},
+			excludes: []string{"launchctl", "--data-dir"},
+		},
+		{
+			name:     "linux ordinary daemon with custom data dir containing spaces",
+			goos:     "linux",
+			pid:      321,
+			managed:  false,
+			dataDir:  "relative data dir",
+			contains: []string{"PID 321", "停止", "sshw stop", "--data-dir", "复用", "原工作目录", "原启动参数"},
+			excludes: []string{"systemctl", "sshw stop --data-dir", "relative data dir"},
+		},
+		{
+			name:     "windows without pid",
+			goos:     "windows",
+			pid:      0,
+			managed:  false,
+			contains: []string{"sshw stop", "原启动参数"},
+			excludes: []string{"launchctl", "systemctl"},
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			hint := upgradeRunningServerHint(testCase.goos, testCase.pid, testCase.managed, testCase.dataDir)
+			for _, want := range testCase.contains {
+				if !strings.Contains(hint, want) {
+					t.Fatalf("hint %q missing %q", hint, want)
+				}
+			}
+			for _, unwanted := range testCase.excludes {
+				if strings.Contains(hint, unwanted) {
+					t.Fatalf("hint %q should not contain %q", hint, unwanted)
+				}
+			}
+			if testCase.pid == 0 && strings.Contains(hint, "PID") {
+				t.Fatalf("hint %q should not include PID when unknown", hint)
+			}
+		})
+	}
+}
+
+func TestAutostartMatchesPID(t *testing.T) {
+	cases := []struct {
+		name  string
+		state autostartState
+		pid   int
+		want  bool
+	}{
+		{name: "matching managed pid", state: autostartState{Loaded: true, PID: 123}, pid: 123, want: true},
+		{name: "mismatched pid", state: autostartState{Loaded: true, PID: 123}, pid: 456, want: false},
+		{name: "service not loaded", state: autostartState{Loaded: false, PID: 123}, pid: 123, want: false},
+		{name: "unknown service pid", state: autostartState{Loaded: true, PID: 0}, pid: 123, want: false},
+		{name: "unknown running pid", state: autostartState{Loaded: true, PID: 123}, pid: 0, want: false},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			if got := autostartMatchesPID(testCase.state, testCase.pid); got != testCase.want {
+				t.Fatalf("autostartMatchesPID(%+v, %d) = %v, want %v", testCase.state, testCase.pid, got, testCase.want)
+			}
+		})
+	}
+}
+
+func TestUpgradeProbeDataDir(t *testing.T) {
+	directory := t.TempDir()
+	explicit := []string{
+		filepath.Join(directory, "custom-data"),
+		"relative-upgrade-data",
+		" relative-upgrade-data ",
+		"   ",
+	}
+	for _, configured := range explicit {
+		if got := upgradeProbeDataDir(configured); got != configured {
+			t.Fatalf("explicit data dir = %q, want %q", got, configured)
+		}
+	}
+	defaultDir := upgradeProbeDataDir("")
+	if filepath.Base(defaultDir) != "ssh-workbench" {
+		t.Fatalf("default data dir = %q, want ssh-workbench suffix", defaultDir)
+	}
 }
