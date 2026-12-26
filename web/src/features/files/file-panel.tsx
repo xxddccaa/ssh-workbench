@@ -14,8 +14,10 @@ import {
   ChevronDown,
   ClipboardCopy,
   CornerDownLeft,
+  Download,
   ExternalLink,
   Eye,
+  FileArchive,
   FileCode2,
   FilePlus,
   Filter,
@@ -1088,6 +1090,37 @@ export function FilePanel({
           closeContextMenu(true)
           action()
         }
+        const downloadItem = !entry.symlink ? (
+          onDownload ? (
+            <button
+              type="button"
+              role="menuitem"
+              tabIndex={-1}
+              className="file-context-menu-item"
+              onClick={() => closeAnd(() => onDownload(entry))}
+            >
+              {isDir ? <FileArchive size={13} /> : <Download size={13} />}
+              <span>{isDir ? '打包下载' : '下载'}</span>
+            </button>
+          ) : (
+            <a
+              role="menuitem"
+              tabIndex={-1}
+              className="file-context-menu-item"
+              href={
+                isDir
+                  ? api.archiveURL(terminalID, entry.path)
+                  : api.downloadURL(terminalID, entry.path)
+              }
+              download
+              draggable={false}
+              onClick={() => closeContextMenu(true)}
+            >
+              {isDir ? <FileArchive size={13} /> : <Download size={13} />}
+              <span>{isDir ? '打包下载' : '下载'}</span>
+            </a>
+          )
+        ) : null
         return (
           <div
             ref={contextMenuRef}
@@ -1145,6 +1178,7 @@ export function FilePanel({
                 <span>预览</span>
               </button>
             )}
+            {downloadItem}
             {!entry.symlink && <div className="file-context-menu-separator" role="separator" />}
             <button
               type="button"
