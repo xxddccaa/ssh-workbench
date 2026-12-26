@@ -49,6 +49,8 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
   page.on('pageerror', (error) => browserErrors.push(error.message))
   // Force xterm.js DOM renderer in headless assertions so .xterm-rows text
   // can be verified (production keeps WebGL enabled by default).
+  // Also disable showSaveFilePicker so headless archive downloads exercise
+  // the browser download event path instead of hanging on a native picker.
   await page.addInitScript(() => {
     const original = HTMLCanvasElement.prototype.getContext
     HTMLCanvasElement.prototype.getContext = function (
@@ -59,6 +61,7 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
       if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') return null
       return original.call(this, type, ...(args as []))
     } as typeof original
+    Object.defineProperty(window, 'showSaveFilePicker', { value: undefined, configurable: true })
   })
   const baseURL = new URL(process.env.SSHWB_BOOTSTRAP_URL!).origin
   const screenshots = process.env.SSHWB_SCREENSHOTS!
@@ -419,7 +422,7 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
     await expect(file).toBeVisible()
     await file.hover()
     const downloadEvent = page.waitForEvent('download')
-    await file.getByRole('link', { name: '下载 上传 文档.txt', exact: true }).click()
+    await file.getByRole('button', { name: '下载 上传 文档.txt', exact: true }).click()
     const download = await downloadEvent
     expect(download.suggestedFilename()).toBe('上传 文档.txt')
     const destination = testInfo.outputPath('download.txt')
@@ -444,7 +447,7 @@ test('direct-open SSH workbench: ssh config 1-click, terminals, SFTP drawer, MFA
     await expect(row).toBeVisible()
     await row.hover()
     const downloadEvent = page.waitForEvent('download')
-    await row.getByRole('link', { name: '打包下载 资料夹', exact: true }).click()
+    await row.getByRole('button', { name: '打包下载 资料夹', exact: true }).click()
     const download = await downloadEvent
     expect(download.suggestedFilename()).toBe('资料夹.zip')
     const archive = testInfo.outputPath('folder.zip')
