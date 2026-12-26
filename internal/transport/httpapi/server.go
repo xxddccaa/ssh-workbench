@@ -421,8 +421,10 @@ func (cache *staticGzipCache) put(filename string, data []byte) bool {
 	if cache.total+len(data) > staticGzipMaxCacheSize {
 		return false
 	}
-	cache.entries[filename] = data
-	cache.total += len(data)
+	retained := make([]byte, len(data))
+	copy(retained, data)
+	cache.entries[filename] = retained
+	cache.total += len(retained)
 	return true
 }
 
@@ -525,12 +527,21 @@ func acceptsGzip(header http.Header) bool {
 
 // gzipResponseWriter wraps an http.ResponseWriter by composition (not embedding)
 // so io.Copy / http.ServeContent cannot bypass gzip encoding via ReadFrom.
+// For static assets it resolves the bounded gzip cache lazily when a 200 GET
+// body is actually written, so cold HEAD and 304 responses never fill it.
 type gzipResponseWriter struct {
 	rw          http.ResponseWriter
 	isHead      bool
 	wroteHeader bool
 	compress    bool
 	gz          *gzip.Writer
+
+	server       *Server
+	filename     string
+	info         fs.FileInfo
+	cacheChecked bool
+	cachedBody   []byte
+	cachedSent   bool
 }
 
 func (w *gzipResponseWriter) Header() http.Header {
@@ -560,6 +571,30 @@ func (w *gzipResponseWriter) Write(p []byte) (int, error) {
 	if w.isHead {
 		return len(p), nil
 	}
+	if w.server != nil {
+		if w.cachedSent {
+			return len(p), nil
+		}
+		if !w.cacheChecked {
+			w.cacheChecked = true
+			if compressed, ok := w.server.compressedStaticAsset(w.filename, w.info); ok {
+				w.cachedBody = compressed
+			}
+		}
+		if w.cachedBody != nil {
+			body := w.cachedBody
+			w.cachedBody = nil
+			w.cachedSent = true
+			written, err := w.rw.Write(body)
+			if err != nil {
+				return 0, err
+			}
+			if written != len(body) {
+				return 0, io.ErrShortWrite
+			}
+			return len(p), nil
+		}
+	}
 	if w.gz == nil {
 		w.gz = staticGzipPool.Get().(*gzip.Writer)
 		w.gz.Reset(w.rw)
@@ -572,7 +607,28 @@ func (w *gzipResponseWriter) Unwrap() http.ResponseWriter {
 }
 
 func (w *gzipResponseWriter) Close() error {
-	if !w.compress || w.isHead {
+	if !w.compress || w.isHead || w.cachedSent {
+		return nil
+	}
+	if w.gz == nil && w.server != nil && !w.cacheChecked {
+		// A 200 GET with an empty body (for example a zero-byte asset) never
+		// calls Write; resolve the cache here so a complete gzip stream is sent.
+		w.cacheChecked = true
+		if compressed, ok := w.server.compressedStaticAsset(w.filename, w.info); ok {
+			w.cachedBody = compressed
+		}
+	}
+	if w.cachedBody != nil {
+		body := w.cachedBody
+		w.cachedBody = nil
+		w.cachedSent = true
+		written, err := w.rw.Write(body)
+		if err != nil {
+			return err
+		}
+		if written != len(body) {
+			return io.ErrShortWrite
+		}
 		return nil
 	}
 	if w.gz == nil {
@@ -584,79 +640,6 @@ func (w *gzipResponseWriter) Close() error {
 	staticGzipPool.Put(w.gz)
 	w.gz = nil
 	return err
-}
-
-// precompressedResponseWriter serves a cached gzip payload while preserving
-// http.FileServer's content-type, conditional request, and HEAD behaviour.
-type precompressedResponseWriter struct {
-	rw          http.ResponseWriter
-	body        []byte
-	isHead      bool
-	wroteHeader bool
-	compress    bool
-	sent        bool
-}
-
-func (w *precompressedResponseWriter) Header() http.Header {
-	return w.rw.Header()
-}
-
-func (w *precompressedResponseWriter) WriteHeader(status int) {
-	if w.wroteHeader {
-		return
-	}
-	w.wroteHeader = true
-	if status == http.StatusOK && w.rw.Header().Get("Content-Encoding") == "" {
-		w.rw.Header().Del("Content-Length")
-		w.rw.Header().Set("Content-Encoding", "gzip")
-		w.compress = true
-	}
-	w.rw.WriteHeader(status)
-}
-
-func (w *precompressedResponseWriter) Write(p []byte) (int, error) {
-	if !w.wroteHeader {
-		w.WriteHeader(http.StatusOK)
-	}
-	if !w.compress {
-		return w.rw.Write(p)
-	}
-	if w.isHead {
-		return len(p), nil
-	}
-	if !w.sent {
-		w.sent = true
-		written, err := w.rw.Write(w.body)
-		if err != nil {
-			return 0, err
-		}
-		if written != len(w.body) {
-			return 0, io.ErrShortWrite
-		}
-	}
-	return len(p), nil
-}
-
-func (w *precompressedResponseWriter) Unwrap() http.ResponseWriter {
-	return w.rw
-}
-
-func (w *precompressedResponseWriter) Close() error {
-	if !w.compress || w.isHead || w.sent {
-		return nil
-	}
-	if !w.wroteHeader {
-		w.WriteHeader(http.StatusOK)
-	}
-	w.sent = true
-	written, err := w.rw.Write(w.body)
-	if err != nil {
-		return err
-	}
-	if written != len(w.body) {
-		return io.ErrShortWrite
-	}
-	return nil
 }
 
 func (server *Server) static(response http.ResponseWriter, request *http.Request) {
@@ -692,22 +675,15 @@ func (server *Server) static(response http.ResponseWriter, request *http.Request
 	if isCompressibleStaticAsset(filename) {
 		addVary(response.Header(), "Accept-Encoding")
 		if request.Header.Get("Range") == "" && acceptsGzip(request.Header) {
-			if compressed, ok := server.compressedStaticAsset(filename, info); ok {
-				pw := &precompressedResponseWriter{
-					rw:     response,
-					body:   compressed,
-					isHead: request.Method == http.MethodHead,
-				}
-				defer pw.Close()
-				target = pw
-			} else {
-				gw := &gzipResponseWriter{
-					rw:     response,
-					isHead: request.Method == http.MethodHead,
-				}
-				defer gw.Close()
-				target = gw
+			gw := &gzipResponseWriter{
+				rw:       response,
+				isHead:   request.Method == http.MethodHead,
+				server:   server,
+				filename: filename,
+				info:     info,
 			}
+			defer gw.Close()
+			target = gw
 		}
 	}
 	http.FileServerFS(server.assets).ServeHTTP(target, clone)

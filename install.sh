@@ -157,7 +157,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   digest="${line%% *}"
   rest="${line#"$digest"}"
   case "$rest" in
-    "  $ARCHIVE"|" *$ARCHIVE")
+    "  $ARCHIVE"|" *$ARCHIVE"|"  ./$ARCHIVE"|" *./$ARCHIVE")
       case "$digest" in
         ""|*[!0-9a-fA-F]*) ;;
         *)

@@ -2,6 +2,7 @@ package auth
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -129,6 +130,102 @@ func TestLoginBusyDoesNotConsumeRateLimit(test *testing.T) {
 	}
 	if _, _, err := service.Login("192.0.2.50", password); fault.As(err).Status != 429 || fault.As(err).Code != "login_rate_limited" {
 		test.Fatalf("expected 429 login_rate_limited after full quota, got %v", err)
+	}
+}
+
+func TestLoginBusyNearLimitKeepsQuota(test *testing.T) {
+	password := "owner-password-long"
+	hash, err := HashPassword(password)
+	if err != nil {
+		test.Fatal(err)
+	}
+	service := New(true, hash, nil)
+	defer service.Close()
+	address := "192.0.2.52"
+	service.mu.Lock()
+	service.attempts[address] = attempt{start: time.Now(), count: perIPLimit - 1}
+	service.mu.Unlock()
+	service.passwordWorkers <- struct{}{}
+	service.passwordWorkers <- struct{}{}
+	start := make(chan struct{})
+	results := make(chan error, 8)
+	var wait sync.WaitGroup
+	for index := 0; index < 8; index++ {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			<-start
+			_, _, err := service.Login(address, password)
+			results <- err
+		}()
+	}
+	close(start)
+	wait.Wait()
+	close(results)
+	for err := range results {
+		if problem := fault.As(err); problem.Status != 429 || problem.Code != "login_busy" {
+			test.Fatalf("expected 429 login_busy at limit-1 with busy workers, got %+v", problem)
+		}
+	}
+	service.mu.Lock()
+	history := service.attempts[address]
+	service.mu.Unlock()
+	if history.count != perIPLimit-1 {
+		test.Fatalf("busy logins changed quota: %+v", history)
+	}
+	<-service.passwordWorkers
+	<-service.passwordWorkers
+	if _, _, err := service.Login(address, password); err != nil {
+		test.Fatalf("login at limit-1 should succeed after workers free: %v", err)
+	}
+	if _, _, err := service.Login(address, password); fault.As(err).Status != 429 || fault.As(err).Code != "login_rate_limited" {
+		test.Fatalf("expected 429 login_rate_limited at limit, got %v", err)
+	}
+}
+
+func TestLoginBusyFullTableDoesNotEvictOtherAddresses(test *testing.T) {
+	password := "owner-password-long"
+	hash, err := HashPassword(password)
+	if err != nil {
+		test.Fatal(err)
+	}
+	service := New(true, hash, nil)
+	defer service.Close()
+	now := time.Now()
+	oldest := "2001:db8::0"
+	service.mu.Lock()
+	for index := 0; index < maxAttemptEntries; index++ {
+		service.attempts[fmt.Sprintf("2001:db8::%x", index)] = attempt{
+			start: now.Add(-time.Duration(maxAttemptEntries-index) * time.Millisecond),
+			count: 1,
+		}
+	}
+	service.mu.Unlock()
+	service.passwordWorkers <- struct{}{}
+	service.passwordWorkers <- struct{}{}
+	if _, _, err := service.Login("192.0.2.51", password); fault.As(err).Status != 429 || fault.As(err).Code != "login_busy" {
+		test.Fatalf("expected 429 login_busy with full table, got %v", err)
+	}
+	service.mu.Lock()
+	_, oldestExists := service.attempts[oldest]
+	entryCount := len(service.attempts)
+	_, busyInserted := service.attempts["192.0.2.51"]
+	service.mu.Unlock()
+	if !oldestExists || entryCount != maxAttemptEntries || busyInserted {
+		test.Fatalf("busy login mutated full table: oldest=%v count=%d inserted=%v", oldestExists, entryCount, busyInserted)
+	}
+	<-service.passwordWorkers
+	<-service.passwordWorkers
+	if _, _, err := service.Login("192.0.2.51", password); err != nil {
+		test.Fatalf("login after busy failed: %v", err)
+	}
+	service.mu.Lock()
+	_, oldestExists = service.attempts[oldest]
+	_, newExists := service.attempts["192.0.2.51"]
+	entryCount = len(service.attempts)
+	service.mu.Unlock()
+	if oldestExists || !newExists || entryCount != maxAttemptEntries {
+		test.Fatalf("successful login did not evict oldest and add new address: oldest=%v new=%v count=%d", oldestExists, newExists, entryCount)
 	}
 }
 

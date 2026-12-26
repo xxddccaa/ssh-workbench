@@ -308,6 +308,21 @@ func TestStaticGzipCacheBounds(t *testing.T) {
 	if first, ok := cache.get("assets/entry-0.js"); !ok || len(first) != staticGzipMaxEntrySize {
 		t.Fatal("missing cached entry")
 	}
+
+	trimmedCache := newStaticGzipCache()
+	underlying := make([]byte, 16, 4096)
+	underlying[0] = 42
+	if !trimmedCache.put("assets/trimmed.js", underlying) {
+		t.Fatal("cache rejected entry whose capacity exceeds its length")
+	}
+	underlying[0] = 99
+	retained, ok := trimmedCache.get("assets/trimmed.js")
+	if !ok || len(retained) != 16 || cap(retained) != 16 || retained[0] != 42 {
+		t.Fatalf("cache did not retain an exact-length copy: ok=%v len=%d cap=%d first=%d", ok, len(retained), cap(retained), retained[0])
+	}
+	if trimmedCache.total != len(retained) {
+		t.Fatalf("cache total = %d, want exact retained length %d", trimmedCache.total, len(retained))
+	}
 }
 
 func TestStaticGzipCacheServesEmbeddedAssetsWithoutRecompressing(t *testing.T) {
@@ -334,6 +349,9 @@ func TestStaticGzipCacheServesEmbeddedAssetsWithoutRecompressing(t *testing.T) {
 	if !ok || !bytes.Equal(cached, first.Body.Bytes()) {
 		t.Fatal("embedded static asset was not cached")
 	}
+	if cap(cached) != len(cached) {
+		t.Fatalf("cached gzip entry retains excess capacity: len=%d cap=%d", len(cached), cap(cached))
+	}
 	second := get("/assets/app.js")
 	if second.Code != http.StatusOK || !bytes.Equal(second.Body.Bytes(), cached) {
 		t.Fatal("second request did not serve cached compressed bytes")
@@ -350,5 +368,47 @@ func TestStaticGzipCacheServesEmbeddedAssetsWithoutRecompressing(t *testing.T) {
 	}
 	if !bytes.Equal(gunzipBytes(t, huge.Body.Bytes()), largeData) {
 		t.Fatal("oversized asset fallback payload mismatch")
+	}
+}
+
+func TestStaticGzipColdHeadAndNotModifiedDoNotFillCache(t *testing.T) {
+	modTime := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	assets := fstest.MapFS{
+		"assets/app.js": {Data: []byte("export const cold = '" + strings.Repeat("body-", 200) + "';\n"), ModTime: modTime},
+	}
+	server := &Server{assets: assets, gzipCache: newStaticGzipCache()}
+
+	headRequest := httptest.NewRequest(http.MethodHead, "http://127.0.0.1:8622/assets/app.js", nil)
+	headRequest.Header.Set("Accept-Encoding", "gzip")
+	headRecorder := httptest.NewRecorder()
+	server.static(headRecorder, headRequest)
+	if headRecorder.Code != http.StatusOK || headRecorder.Header().Get("Content-Encoding") != "gzip" || headRecorder.Body.Len() != 0 {
+		t.Fatalf("cold HEAD response mismatch: status=%d encoding=%q body=%d", headRecorder.Code, headRecorder.Header().Get("Content-Encoding"), headRecorder.Body.Len())
+	}
+	if _, ok := server.gzipCache.get("assets/app.js"); ok {
+		t.Fatal("cold HEAD populated the static gzip cache")
+	}
+
+	notModifiedRequest := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8622/assets/app.js", nil)
+	notModifiedRequest.Header.Set("Accept-Encoding", "gzip")
+	notModifiedRequest.Header.Set("If-Modified-Since", modTime.Add(time.Hour).UTC().Format(http.TimeFormat))
+	notModifiedRecorder := httptest.NewRecorder()
+	server.static(notModifiedRecorder, notModifiedRequest)
+	if notModifiedRecorder.Code != http.StatusNotModified || notModifiedRecorder.Header().Get("Content-Encoding") != "" || notModifiedRecorder.Body.Len() != 0 {
+		t.Fatalf("cold 304 response mismatch: status=%d encoding=%q body=%d", notModifiedRecorder.Code, notModifiedRecorder.Header().Get("Content-Encoding"), notModifiedRecorder.Body.Len())
+	}
+	if _, ok := server.gzipCache.get("assets/app.js"); ok {
+		t.Fatal("cold 304 populated the static gzip cache")
+	}
+
+	getRequest := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8622/assets/app.js", nil)
+	getRequest.Header.Set("Accept-Encoding", "gzip")
+	getRecorder := httptest.NewRecorder()
+	server.static(getRecorder, getRequest)
+	if getRecorder.Code != http.StatusOK || getRecorder.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("GET after cold HEAD/304 failed: status=%d encoding=%q", getRecorder.Code, getRecorder.Header().Get("Content-Encoding"))
+	}
+	if _, ok := server.gzipCache.get("assets/app.js"); !ok {
+		t.Fatal("GET did not populate the static gzip cache")
 	}
 }
