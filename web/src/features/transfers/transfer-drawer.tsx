@@ -1,6 +1,7 @@
 import {
   Check,
   CircleAlert,
+  ExternalLink,
   FileArchive,
   FileDown,
   FileUp,
@@ -122,9 +123,14 @@ export function TransferDrawer({
             ))}
             {downloads.map((download) => (
               <div className="transfer-row" key={`download:${download.id}`}>
-                <div className={`transfer-state ${download.status}`}>
+                <div
+                  className={`transfer-state ${download.status}`}
+                  style={download.status === 'handoff' ? { color: 'var(--accent)' } : undefined}
+                >
                   {download.status === 'done' ? (
                     <Check size={17} />
+                  ) : download.status === 'handoff' ? (
+                    <ExternalLink size={17} />
                   ) : download.status === 'downloading' ? (
                     <LoaderCircle size={17} className="spin" />
                   ) : download.status === 'error' ? (
@@ -182,7 +188,12 @@ export function TransferDrawer({
                     ? download.percent !== null
                       ? `${download.percent}%`
                       : `已接收 ${formatBytes(download.loadedBytes)}`
-                    : { done: '已完成', error: '失败', cancelled: '已取消' }[download.status]}
+                    : {
+                        done: '已完成',
+                        handoff: '已交给浏览器下载',
+                        error: '失败',
+                        cancelled: '已取消',
+                      }[download.status]}
                 </span>
                 {download.status === 'downloading' && onCancelDownload ? (
                   <button

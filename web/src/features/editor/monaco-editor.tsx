@@ -195,6 +195,166 @@ export function languageOf(path: string): string {
   return extensionLanguages[extension] ?? 'plaintext'
 }
 
+export interface MinimalTextChange {
+  startOffset: number
+  endOffset: number
+  text: string
+}
+
+type LineEnding = '\n' | '\r\n'
+
+const EOL_LF = 0 as monaco.editor.EndOfLineSequence
+const EOL_CRLF = 1 as monaco.editor.EndOfLineSequence
+
+interface LineEndingCounts {
+  cr: number
+  lf: number
+  crlf: number
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff
+}
+
+function splitsSurrogatePair(text: string, offset: number): boolean {
+  if (offset <= 0 || offset >= text.length) return false
+  return isHighSurrogate(text.charCodeAt(offset - 1)) && isLowSurrogate(text.charCodeAt(offset))
+}
+
+function splitsLineEnding(text: string, offset: number): boolean {
+  if (offset <= 0 || offset >= text.length) return false
+  return text.charCodeAt(offset - 1) === 13 && text.charCodeAt(offset) === 10
+}
+
+function countLineEndings(value: string): LineEndingCounts {
+  const counts: LineEndingCounts = { cr: 0, lf: 0, crlf: 0 }
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index)
+    if (code === 13) {
+      if (value.charCodeAt(index + 1) === 10) {
+        counts.crlf += 1
+        index += 1
+      } else {
+        counts.cr += 1
+      }
+    } else if (code === 10) {
+      counts.lf += 1
+    }
+  }
+  return counts
+}
+
+function targetLineEnding(counts: LineEndingCounts, fallback: string): LineEnding {
+  if (counts.crlf > 0 && counts.lf === 0 && counts.cr === 0) return '\r\n'
+  if (counts.lf > 0 && counts.crlf === 0 && counts.cr === 0) return '\n'
+  return fallback === '\r\n' ? '\r\n' : '\n'
+}
+
+function normalizeLineEndings(value: string, eol: LineEnding, counts: LineEndingCounts): string {
+  if (eol === '\n') {
+    return counts.crlf > 0 || counts.cr > 0 ? value.replace(/\r\n|\r/g, '\n') : value
+  }
+  return counts.lf > 0 || counts.cr > 0 ? value.replace(/\r\n|\r|\n/g, '\r\n') : value
+}
+
+export function computeMinimalTextChange(current: string, next: string): MinimalTextChange | null {
+  if (current === next) return null
+  const sharedLength = Math.min(current.length, next.length)
+  let prefixLength = 0
+  while (
+    prefixLength < sharedLength &&
+    current.charCodeAt(prefixLength) === next.charCodeAt(prefixLength)
+  ) {
+    prefixLength += 1
+  }
+  while (
+    prefixLength > 0 &&
+    (splitsSurrogatePair(current, prefixLength) ||
+      splitsSurrogatePair(next, prefixLength) ||
+      splitsLineEnding(current, prefixLength) ||
+      splitsLineEnding(next, prefixLength))
+  ) {
+    prefixLength -= 1
+  }
+  let suffixLength = 0
+  while (
+    suffixLength < sharedLength - prefixLength &&
+    current.charCodeAt(current.length - 1 - suffixLength) ===
+      next.charCodeAt(next.length - 1 - suffixLength)
+  ) {
+    suffixLength += 1
+  }
+  while (
+    suffixLength > 0 &&
+    (splitsSurrogatePair(current, current.length - suffixLength) ||
+      splitsSurrogatePair(next, next.length - suffixLength) ||
+      splitsLineEnding(current, current.length - suffixLength) ||
+      splitsLineEnding(next, next.length - suffixLength))
+  ) {
+    suffixLength -= 1
+  }
+  return {
+    startOffset: prefixLength,
+    endOffset: current.length - suffixLength,
+    text: next.slice(prefixLength, next.length - suffixLength),
+  }
+}
+
+export function replaceEditorValuePreservingView(
+  editor: monaco.editor.IStandaloneCodeEditor,
+  value: string,
+): boolean {
+  const model = editor.getModel()
+  if (!model) return false
+  const currentValue = model.getValue()
+  if (currentValue === value) return false
+  const counts = countLineEndings(value)
+  const currentEOL = model.getEOL()
+  const nextEOL = targetLineEnding(counts, currentEOL)
+  const normalizedValue = normalizeLineEndings(value, nextEOL, counts)
+  if (currentEOL === nextEOL && currentValue === normalizedValue) return false
+
+  const viewState = editor.saveViewState()
+  model.pushStackElement()
+  let changed = false
+  let modelValue = currentValue
+  if (currentEOL !== nextEOL) {
+    model.pushEOL(nextEOL === '\r\n' ? EOL_CRLF : EOL_LF)
+    model.pushStackElement()
+    modelValue = model.getValue()
+    changed = true
+  }
+  const change = computeMinimalTextChange(modelValue, normalizedValue)
+  if (change) {
+    const start = model.getPositionAt(change.startOffset)
+    const end = model.getPositionAt(change.endOffset)
+    model.pushEditOperations(
+      [],
+      [
+        {
+          range: {
+            startLineNumber: start.lineNumber,
+            startColumn: start.column,
+            endLineNumber: end.lineNumber,
+            endColumn: end.column,
+          },
+          text: change.text,
+          forceMoveMarkers: true,
+        },
+      ],
+      () => null,
+    )
+    model.pushStackElement()
+    changed = true
+  }
+  if (changed && viewState) editor.restoreViewState(viewState)
+  return changed
+}
+
 export default function MonacoEditor({
   path,
   value,
@@ -262,7 +422,7 @@ export default function MonacoEditor({
     }
   }, [path])
   useEffect(() => {
-    if (editor.current && editor.current.getValue() !== value) editor.current.setValue(value)
+    if (editor.current) replaceEditorValuePreservingView(editor.current, value)
   }, [value])
   useEffect(() => {
     monaco.editor.setTheme(theme === 'dark' ? 'vs-dark' : 'vs')

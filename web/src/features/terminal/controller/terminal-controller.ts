@@ -1055,8 +1055,17 @@ export class TerminalController {
       if (this.remoteEnded) {
         return
       }
-      if (this.status === 'exited' || event.code === 1000) {
-        this.setStatus('exited')
+      if (this.status === 'exited') {
+        return
+      }
+      if (event.code === 1000) {
+        // A bare 1000 close without an application-level `state: exited` frame
+        // can come from a proxy, sleep/wake or backend restart. Keep the session
+        // recoverable manually instead of falsely marking it ended, while
+        // blocking automatic reattach loops.
+        this.lastDisconnectAt = Date.now()
+        this.autoReattachBlocked = true
+        this.setStatus('disconnected')
         return
       }
       if (isRejectedClose(event)) {

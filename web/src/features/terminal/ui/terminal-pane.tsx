@@ -1,5 +1,6 @@
 import { memo, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { ArrowDown, ArrowUp, Maximize2, Minimize2, PlugZap, RotateCcw, Search, X } from 'lucide-react'
+import '@xterm/xterm/css/xterm.css'
 import type { TerminalController } from '../controller/terminal-controller'
 import { useNotice } from '../../../shared/ui/notices'
 import { fromDataTransfer, type UploadItem } from '../../../shared/lib/upload-items'

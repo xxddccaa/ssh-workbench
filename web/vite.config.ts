@@ -79,7 +79,9 @@ export default defineConfig({
           groups: [
             { name: 'vendor-react', test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/, priority: 30 },
             { name: 'vendor-xterm', test: /node_modules[\\/]@xterm[\\/]/, priority: 25 },
-            { name: 'vendor-ui', test: /node_modules[\\/](@dnd-kit|react-resizable-panels|@tanstack|lucide-react)[\\/]/, priority: 20 },
+            { name: 'vendor-query', test: /node_modules[\\/]@tanstack[\\/]/, priority: 23 },
+            { name: 'vendor-icons', test: /node_modules[\\/]lucide-react[\\/]/, priority: 22 },
+            { name: 'vendor-workbench-ui', test: /node_modules[\\/](@dnd-kit|react-resizable-panels)[\\/]/, priority: 20 },
             { name: 'monaco-base', test: /node_modules[\\/]monaco-editor[\\/]esm[\\/]vs[\\/](base|platform|nls)[\\/]/, priority: 15 },
             { name: 'monaco-editor-core', test: /node_modules[\\/]monaco-editor[\\/]esm[\\/]vs[\\/]editor[\\/]/, priority: 14 },
           ],

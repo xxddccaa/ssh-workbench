@@ -414,7 +414,7 @@ describe('TerminalController reconnect & auto-reattach state machine', () => {
     expect(MockWebSocket.instances).toHaveLength(1)
   })
 
-  it('never reconnects remote-ended sessions (state exited, state disconnected, or close 1000)', () => {
+  it('never reconnects remote-ended sessions (state exited or state disconnected)', () => {
     // 1. state: exited
     const c1 = createController()
     const s1 = MockWebSocket.instances[0]
@@ -448,20 +448,28 @@ describe('TerminalController reconnect & auto-reattach state machine', () => {
     c2.reattach(true)
     expect(MockWebSocket.instances).toHaveLength(1)
 
-    // 3. normal closure 1000 without prior state frame
+  })
+
+  it('treats a bare close 1000 without a state frame as disconnected and keeps manual reattach available', () => {
     MockWebSocket.instances = []
     const c3 = createController()
     const s3 = MockWebSocket.instances[0]
     s3.emitOpen()
     s3.emitHello(1)
     s3.emitClose(1000, 'terminal ended')
-    expect(c3.snapshot()).toBe('exited')
+    expect(c3.isRemoteEnded()).toBe(false)
+    expect(c3.snapshot()).toBe('disconnected')
+
+    // No infinite automatic reconnect loop.
     vi.advanceTimersByTime(10_000)
     windowEvents.emit('online')
     emitVisibility('visible')
-    c3.reattach(false)
-    c3.reattach(true)
     expect(MockWebSocket.instances).toHaveLength(1)
+
+    // The "resume original session" button still reattaches manually.
+    c3.reattach(true)
+    expect(MockWebSocket.instances).toHaveLength(2)
+    expect(c3.snapshot()).toBe('reconnecting')
   })
 
   it('prevents duplicate WebSockets during reconnecting storms and allows manual reattach(true) to clear blocks', () => {

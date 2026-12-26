@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, api, apiError, messageOf } from '../../shared/api/client'
 
 export type DownloadKind = 'file' | 'archive'
-export type DownloadStatus = 'downloading' | 'done' | 'error' | 'cancelled'
+export type DownloadStatus = 'downloading' | 'done' | 'handoff' | 'error' | 'cancelled'
 
 export interface DownloadTask {
   id: string
@@ -68,12 +68,13 @@ export interface ExecuteDownloadParams {
   fallbackName: string
   contentType?: string
   expectedSize?: number
+  kind?: DownloadKind
   signal: AbortSignal
   onProgress?: (update: DownloadProgressUpdate) => void
 }
 
 export interface ExecuteDownloadResult {
-  status: 'done' | 'cancelled' | 'error'
+  status: 'done' | 'handoff' | 'cancelled' | 'error'
   name: string
   loadedBytes: number
   totalBytes: number | null
@@ -174,8 +175,12 @@ export function isActiveDownload(task: DownloadTask): boolean {
   return task.status === 'downloading'
 }
 
+export function isTerminalDownloadStatus(status: DownloadStatus): boolean {
+  return status === 'done' || status === 'handoff' || status === 'error' || status === 'cancelled'
+}
+
 export function isFinishedDownload(task: DownloadTask): boolean {
-  return task.status === 'done' || task.status === 'error' || task.status === 'cancelled'
+  return isTerminalDownloadStatus(task.status)
 }
 
 export function clearFinishedDownloads(tasks: readonly DownloadTask[]): DownloadTask[] {
@@ -268,7 +273,7 @@ export async function executeDownload(
   params: ExecuteDownloadParams,
   deps: DownloadExecutorDeps = {},
 ): Promise<ExecuteDownloadResult> {
-  const { url, fallbackName, contentType, expectedSize, signal, onProgress } = params
+  const { url, fallbackName, contentType, expectedSize, kind, signal, onProgress } = params
   const fetchImpl = deps.fetchImpl ?? fetch
   const createObjectURL = deps.createObjectURL ?? ((blob: Blob) => URL.createObjectURL(blob))
   const revokeObjectURL = deps.revokeObjectURL ?? ((objectURL: string) => URL.revokeObjectURL(objectURL))
@@ -303,7 +308,7 @@ export async function executeDownload(
       }
     }
     return {
-      status: 'done',
+      status: 'handoff',
       name: targetName,
       loadedBytes: 0,
       totalBytes: targetTotalBytes,
@@ -322,6 +327,9 @@ export async function executeDownload(
   }
 
   const knownExpectedSize = normalizeExpectedSize(expectedSize)
+  const isArchiveDownload = kind === 'archive' || url.includes('/archive')
+  const prefersPreopenedPicker =
+    (knownExpectedSize !== null && knownExpectedSize > streamThresholdBytes) || isArchiveDownload
   if (knownExpectedSize !== null && knownExpectedSize > streamThresholdBytes && !showSaveFilePicker) {
     onProgress?.({
       name: fallbackName,
@@ -330,6 +338,43 @@ export async function executeDownload(
       percent: null,
     })
     return fallbackToDirectDownload(null, fallbackName, knownExpectedSize)
+  }
+
+  let preopenedHandle: SaveFileHandleLike | null = null
+  if (prefersPreopenedPicker && showSaveFilePicker) {
+    try {
+      // Call the picker before the first await so the transient user activation
+      // from the click that started the download is still valid. Otherwise the
+      // picker rejects after the network round trip and the fallback downloads
+      // the payload a second time.
+      preopenedHandle = await showSaveFilePicker({ suggestedName: fallbackName })
+      if (signal.aborted) {
+        return {
+          status: 'cancelled',
+          name: fallbackName,
+          loadedBytes: 0,
+          totalBytes: knownExpectedSize,
+          percent: null,
+        }
+      }
+    } catch (error) {
+      if (isAbortError(error, signal)) {
+        return {
+          status: 'cancelled',
+          name: fallbackName,
+          loadedBytes: 0,
+          totalBytes: knownExpectedSize,
+          percent: null,
+        }
+      }
+      onProgress?.({
+        name: fallbackName,
+        loadedBytes: 0,
+        totalBytes: knownExpectedSize,
+        percent: null,
+      })
+      return fallbackToDirectDownload(null, fallbackName, knownExpectedSize)
+    }
   }
 
   let response: Response
@@ -421,99 +466,69 @@ export async function executeDownload(
     (knownExpectedSize !== null && knownExpectedSize > streamThresholdBytes) ||
     (totalBytes !== null && totalBytes > streamThresholdBytes)
 
-  if (exceedsStreamThreshold) {
-    if (showSaveFilePicker && response.body) {
-      let writable: SaveFileWritableStreamLike | null = null
-      try {
-        const fileHandle = await showSaveFilePicker({ suggestedName: filename })
-        if (signal.aborted) {
-          await response.body.cancel().catch(() => undefined)
-          return {
-            status: 'cancelled',
-            name: filename,
-            loadedBytes: 0,
-            totalBytes: effectiveTotalBytes,
-            percent: computeDownloadPercent(0, effectiveTotalBytes),
-          }
-        }
-        writable = await fileHandle.createWritable()
-        if (signal.aborted) {
-          await discardWritable(writable)
-          await response.body.cancel().catch(() => undefined)
-          return {
-            status: 'cancelled',
-            name: filename,
-            loadedBytes: 0,
-            totalBytes: effectiveTotalBytes,
-            percent: computeDownloadPercent(0, effectiveTotalBytes),
-          }
-        }
-      } catch (error) {
-        if (writable) await discardWritable(writable)
-        if (isAbortError(error, signal)) {
-          await response.body.cancel().catch(() => undefined)
-          return {
-            status: 'cancelled',
-            name: filename,
-            loadedBytes: 0,
-            totalBytes: effectiveTotalBytes,
-            percent: computeDownloadPercent(0, effectiveTotalBytes),
-          }
-        }
-        return fallbackToDirectDownload(response.body, filename, effectiveTotalBytes)
-      }
+  const shouldStreamToPicker =
+    response.body !== null &&
+    (preopenedHandle !== null || (exceedsStreamThreshold && showSaveFilePicker !== undefined))
 
-      const reader = response.body.getReader()
-      let lastPublish = 0
-      const abortReader = () => {
-        void reader.cancel().catch(() => undefined)
+  if (shouldStreamToPicker && response.body) {
+    let writable: SaveFileWritableStreamLike | null = null
+    try {
+      let fileHandle = preopenedHandle
+      if (!fileHandle) {
+        if (!showSaveFilePicker) {
+          return fallbackToDirectDownload(response.body, filename, effectiveTotalBytes)
+        }
+        fileHandle = await showSaveFilePicker({ suggestedName: filename })
       }
-      signal.addEventListener('abort', abortReader, { once: true })
-      let finished = false
-      try {
-        while (true) {
-          if (signal.aborted) {
-            await reader.cancel().catch(() => undefined)
-            await discardWritable(writable)
-            return {
-              status: 'cancelled',
-              name: filename,
-              loadedBytes,
-              totalBytes: effectiveTotalBytes,
-              percent: computeDownloadPercent(loadedBytes, effectiveTotalBytes),
-            }
-          }
-          const { done, value } = await reader.read()
-          if (done) break
-          if (value && value.byteLength > 0) {
-            await writable.write(new Uint8Array(value))
-            loadedBytes += value.byteLength
-            const percent = computeDownloadPercent(loadedBytes, effectiveTotalBytes)
-            const currentTime = now()
-            if (percent === 100 || lastPublish === 0 || currentTime - lastPublish >= throttleMs) {
-              lastPublish = currentTime
-              onProgress?.({ name: filename, loadedBytes, totalBytes: effectiveTotalBytes, percent })
-            }
-          }
+      if (signal.aborted) {
+        await response.body.cancel().catch(() => undefined)
+        return {
+          status: 'cancelled',
+          name: filename,
+          loadedBytes: 0,
+          totalBytes: effectiveTotalBytes,
+          percent: computeDownloadPercent(0, effectiveTotalBytes),
         }
+      }
+      writable = await fileHandle.createWritable()
+      if (signal.aborted) {
+        await discardWritable(writable)
+        await response.body.cancel().catch(() => undefined)
+        return {
+          status: 'cancelled',
+          name: filename,
+          loadedBytes: 0,
+          totalBytes: effectiveTotalBytes,
+          percent: computeDownloadPercent(0, effectiveTotalBytes),
+        }
+      }
+    } catch (error) {
+      if (writable) await discardWritable(writable)
+      if (isAbortError(error, signal)) {
+        await response.body.cancel().catch(() => undefined)
+        return {
+          status: 'cancelled',
+          name: filename,
+          loadedBytes: 0,
+          totalBytes: effectiveTotalBytes,
+          percent: computeDownloadPercent(0, effectiveTotalBytes),
+        }
+      }
+      return fallbackToDirectDownload(response.body, filename, effectiveTotalBytes)
+    }
+
+    const reader = response.body.getReader()
+    let lastPublish = 0
+    const abortReader = () => {
+      void reader.cancel().catch(() => undefined)
+    }
+    signal.addEventListener('abort', abortReader, { once: true })
+    let finished = false
+    try {
+      while (true) {
         if (signal.aborted) {
-          await discardWritable(writable)
-          return {
-            status: 'cancelled',
-            name: filename,
-            loadedBytes,
-            totalBytes: effectiveTotalBytes,
-            percent: computeDownloadPercent(loadedBytes, effectiveTotalBytes),
-          }
-        }
-        await writable.close()
-        finished = true
-      } catch (error) {
-        if (!finished) {
           await reader.cancel().catch(() => undefined)
           await discardWritable(writable)
-        }
-        if (isAbortError(error, signal)) {
           return {
             status: 'cancelled',
             name: filename,
@@ -522,34 +537,74 @@ export async function executeDownload(
             percent: computeDownloadPercent(loadedBytes, effectiveTotalBytes),
           }
         }
+        const { done, value } = await reader.read()
+        if (done) break
+        if (value && value.byteLength > 0) {
+          await writable.write(new Uint8Array(value))
+          loadedBytes += value.byteLength
+          const percent = computeDownloadPercent(loadedBytes, effectiveTotalBytes)
+          const currentTime = now()
+          if (percent === 100 || lastPublish === 0 || currentTime - lastPublish >= throttleMs) {
+            lastPublish = currentTime
+            onProgress?.({ name: filename, loadedBytes, totalBytes: effectiveTotalBytes, percent })
+          }
+        }
+      }
+      if (signal.aborted) {
+        await discardWritable(writable)
         return {
-          status: 'error',
+          status: 'cancelled',
           name: filename,
           loadedBytes,
           totalBytes: effectiveTotalBytes,
           percent: computeDownloadPercent(loadedBytes, effectiveTotalBytes),
-          error: messageOf(error),
-        }
-      } finally {
-        signal.removeEventListener('abort', abortReader)
-        try {
-          reader.releaseLock()
-        } catch {
-          // Ignore lock release errors after cancellation.
         }
       }
-
-      const finalPercent = computeDownloadPercent(loadedBytes, effectiveTotalBytes)
-      onProgress?.({ name: filename, loadedBytes, totalBytes: effectiveTotalBytes, percent: finalPercent })
+      await writable.close()
+      finished = true
+    } catch (error) {
+      if (!finished) {
+        await reader.cancel().catch(() => undefined)
+        await discardWritable(writable)
+      }
+      if (isAbortError(error, signal)) {
+        return {
+          status: 'cancelled',
+          name: filename,
+          loadedBytes,
+          totalBytes: effectiveTotalBytes,
+          percent: computeDownloadPercent(loadedBytes, effectiveTotalBytes),
+        }
+      }
       return {
-        status: 'done',
+        status: 'error',
         name: filename,
         loadedBytes,
         totalBytes: effectiveTotalBytes,
-        percent: finalPercent,
+        percent: computeDownloadPercent(loadedBytes, effectiveTotalBytes),
+        error: messageOf(error),
+      }
+    } finally {
+      signal.removeEventListener('abort', abortReader)
+      try {
+        reader.releaseLock()
+      } catch {
+        // Ignore lock release errors after cancellation.
       }
     }
 
+    const finalPercent = computeDownloadPercent(loadedBytes, effectiveTotalBytes)
+    onProgress?.({ name: filename, loadedBytes, totalBytes: effectiveTotalBytes, percent: finalPercent })
+    return {
+      status: 'done',
+      name: filename,
+      loadedBytes,
+      totalBytes: effectiveTotalBytes,
+      percent: finalPercent,
+    }
+  }
+
+  if (exceedsStreamThreshold) {
     return fallbackToDirectDownload(response.body, filename, effectiveTotalBytes)
   }
 
@@ -774,6 +829,7 @@ export function createDownloadManager(options: DownloadManagerOptions = {}): Dow
         fallbackName,
         contentType: request.kind === 'archive' ? 'application/zip' : 'application/octet-stream',
         expectedSize: request.size,
+        kind: request.kind,
         signal: abort.signal,
         onProgress: (update) => {
           if (disposed || job.task.status !== 'downloading') return
