@@ -201,6 +201,66 @@ export interface MinimalTextChange {
   text: string
 }
 
+type LineEnding = '\n' | '\r\n'
+
+const EOL_LF = 0 as monaco.editor.EndOfLineSequence
+const EOL_CRLF = 1 as monaco.editor.EndOfLineSequence
+
+interface LineEndingCounts {
+  cr: number
+  lf: number
+  crlf: number
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff
+}
+
+function splitsSurrogatePair(text: string, offset: number): boolean {
+  if (offset <= 0 || offset >= text.length) return false
+  return isHighSurrogate(text.charCodeAt(offset - 1)) && isLowSurrogate(text.charCodeAt(offset))
+}
+
+function splitsLineEnding(text: string, offset: number): boolean {
+  if (offset <= 0 || offset >= text.length) return false
+  return text.charCodeAt(offset - 1) === 13 && text.charCodeAt(offset) === 10
+}
+
+function countLineEndings(value: string): LineEndingCounts {
+  const counts: LineEndingCounts = { cr: 0, lf: 0, crlf: 0 }
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index)
+    if (code === 13) {
+      if (value.charCodeAt(index + 1) === 10) {
+        counts.crlf += 1
+        index += 1
+      } else {
+        counts.cr += 1
+      }
+    } else if (code === 10) {
+      counts.lf += 1
+    }
+  }
+  return counts
+}
+
+function targetLineEnding(counts: LineEndingCounts, fallback: string): LineEnding {
+  if (counts.crlf > 0 && counts.lf === 0 && counts.cr === 0) return '\r\n'
+  if (counts.lf > 0 && counts.crlf === 0 && counts.cr === 0) return '\n'
+  return fallback === '\r\n' ? '\r\n' : '\n'
+}
+
+function normalizeLineEndings(value: string, eol: LineEnding, counts: LineEndingCounts): string {
+  if (eol === '\n') {
+    return counts.crlf > 0 || counts.cr > 0 ? value.replace(/\r\n|\r/g, '\n') : value
+  }
+  return counts.lf > 0 || counts.cr > 0 ? value.replace(/\r\n|\r|\n/g, '\r\n') : value
+}
+
 export function computeMinimalTextChange(current: string, next: string): MinimalTextChange | null {
   if (current === next) return null
   const sharedLength = Math.min(current.length, next.length)
@@ -211,6 +271,15 @@ export function computeMinimalTextChange(current: string, next: string): Minimal
   ) {
     prefixLength += 1
   }
+  while (
+    prefixLength > 0 &&
+    (splitsSurrogatePair(current, prefixLength) ||
+      splitsSurrogatePair(next, prefixLength) ||
+      splitsLineEnding(current, prefixLength) ||
+      splitsLineEnding(next, prefixLength))
+  ) {
+    prefixLength -= 1
+  }
   let suffixLength = 0
   while (
     suffixLength < sharedLength - prefixLength &&
@@ -218,6 +287,15 @@ export function computeMinimalTextChange(current: string, next: string): Minimal
       next.charCodeAt(next.length - 1 - suffixLength)
   ) {
     suffixLength += 1
+  }
+  while (
+    suffixLength > 0 &&
+    (splitsSurrogatePair(current, current.length - suffixLength) ||
+      splitsSurrogatePair(next, next.length - suffixLength) ||
+      splitsLineEnding(current, current.length - suffixLength) ||
+      splitsLineEnding(next, next.length - suffixLength))
+  ) {
+    suffixLength -= 1
   }
   return {
     startOffset: prefixLength,
@@ -232,29 +310,45 @@ export function replaceEditorValuePreservingView(
 ): boolean {
   const model = editor.getModel()
   if (!model) return false
-  const change = computeMinimalTextChange(model.getValue(), value)
-  if (!change) return false
+  const counts = countLineEndings(value)
+  const currentEOL = model.getEOL()
+  const nextEOL = targetLineEnding(counts, currentEOL)
+  const normalizedValue = normalizeLineEndings(value, nextEOL, counts)
+  if (currentEOL === nextEOL && model.getValue() === normalizedValue) return false
+
   const viewState = editor.saveViewState()
-  const start = model.getPositionAt(change.startOffset)
-  const end = model.getPositionAt(change.endOffset)
-  model.pushEditOperations(
-    [],
-    [
-      {
-        range: {
-          startLineNumber: start.lineNumber,
-          startColumn: start.column,
-          endLineNumber: end.lineNumber,
-          endColumn: end.column,
+  model.pushStackElement()
+  let changed = false
+  if (model.getEOL() !== nextEOL) {
+    model.pushEOL(nextEOL === '\r\n' ? EOL_CRLF : EOL_LF)
+    model.pushStackElement()
+    changed = true
+  }
+  const change = computeMinimalTextChange(model.getValue(), normalizedValue)
+  if (change) {
+    const start = model.getPositionAt(change.startOffset)
+    const end = model.getPositionAt(change.endOffset)
+    model.pushEditOperations(
+      [],
+      [
+        {
+          range: {
+            startLineNumber: start.lineNumber,
+            startColumn: start.column,
+            endLineNumber: end.lineNumber,
+            endColumn: end.column,
+          },
+          text: change.text,
+          forceMoveMarkers: true,
         },
-        text: change.text,
-        forceMoveMarkers: true,
-      },
-    ],
-    () => null,
-  )
-  if (viewState) editor.restoreViewState(viewState)
-  return true
+      ],
+      () => null,
+    )
+    model.pushStackElement()
+    changed = true
+  }
+  if (changed && viewState) editor.restoreViewState(viewState)
+  return changed
 }
 
 export default function MonacoEditor({
