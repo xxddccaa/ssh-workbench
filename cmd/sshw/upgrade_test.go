@@ -674,13 +674,13 @@ func TestUpgradeRunningServerHint(t *testing.T) {
 			excludes: []string{"launchctl", "--data-dir"},
 		},
 		{
-			name:     "linux ordinary daemon with custom data dir",
+			name:     "linux ordinary daemon with custom data dir containing spaces",
 			goos:     "linux",
 			pid:      321,
 			managed:  false,
-			dataDir:  "relative-data",
-			contains: []string{"PID 321", "停止", "sshw stop --data-dir relative-data", "原启动参数"},
-			excludes: []string{"systemctl"},
+			dataDir:  "relative data dir",
+			contains: []string{"PID 321", "停止", "sshw stop", "--data-dir", "复用", "原工作目录", "原启动参数"},
+			excludes: []string{"systemctl", "sshw stop --data-dir", "relative data dir"},
 		},
 		{
 			name:     "windows without pid",

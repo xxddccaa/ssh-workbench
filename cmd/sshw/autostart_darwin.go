@@ -90,11 +90,8 @@ func ensurePrivateLogFile(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	file, err := os.OpenFile(path, os.O_RDONLY|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+	file, err := openPrivateLogFile(path)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.EMLINK) {
-			return fmt.Errorf("log path must not be a symbolic link: %s", path)
-		}
 		return err
 	}
 	info, err := file.Stat()
@@ -111,6 +108,32 @@ func ensurePrivateLogFile(path string) error {
 		return err
 	}
 	return file.Close()
+}
+
+func openPrivateLogFile(path string) (*os.File, error) {
+	noFollow := syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+	file, err := os.OpenFile(path, os.O_RDONLY|noFollow, 0)
+	if err == nil {
+		return file, nil
+	}
+	if isSymbolicLinkOpenError(err) {
+		return nil, fmt.Errorf("log path must not be a symbolic link: %s", path)
+	}
+	if !errors.Is(err, os.ErrPermission) && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	file, err = os.OpenFile(path, os.O_WRONLY|os.O_CREATE|noFollow, 0600)
+	if err == nil {
+		return file, nil
+	}
+	if isSymbolicLinkOpenError(err) {
+		return nil, fmt.Errorf("log path must not be a symbolic link: %s", path)
+	}
+	return nil, err
+}
+
+func isSymbolicLinkOpenError(err error) bool {
+	return errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.EMLINK)
 }
 
 func installLaunchAgentPlist(plistPath string, data []byte, operations launchAgentOperations) error {

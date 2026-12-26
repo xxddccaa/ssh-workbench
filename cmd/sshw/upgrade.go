@@ -190,11 +190,10 @@ func upgradeRunningServerHint(goos string, pid int, managedByAutostart bool, dat
 			return fmt.Sprintf("检测到后台服务仍在运行%s，且由 systemd 用户服务托管。请重启服务以应用新版本：systemctl --user restart sshw.service", pidText)
 		}
 	}
-	stopCommand := "sshw stop"
 	if dataDir != "" {
-		stopCommand = fmt.Sprintf("sshw stop --data-dir %s", dataDir)
+		return fmt.Sprintf("检测到后台服务仍在运行%s。请先停止该进程：执行 `sshw stop` 时复用与启动时相同的 `--data-dir` 参数（相对路径需在原工作目录执行），再使用原启动参数重新启动以应用新版本。", pidText)
 	}
-	return fmt.Sprintf("检测到后台服务仍在运行%s。请先停止该进程（如 `%s`），再使用原启动参数重新启动以应用新版本。", pidText, stopCommand)
+	return fmt.Sprintf("检测到后台服务仍在运行%s。请先停止该进程（如 `sshw stop`），再使用原启动参数重新启动以应用新版本。", pidText)
 }
 
 func verifyArchiveChecksumDigest(actualHex string, sumsBytes []byte, archiveName string) error {

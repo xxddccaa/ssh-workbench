@@ -184,6 +184,31 @@ func TestEnsurePrivateLogFile(t *testing.T) {
 		t.Fatalf("read-only log content changed: %q", content)
 	}
 
+	writeOnly := filepath.Join(root, "writeonly.log")
+	if err := os.WriteFile(writeOnly, []byte("writeonly-log-content"), 0200); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(writeOnly, 0200); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePrivateLogFile(writeOnly); err != nil {
+		t.Fatalf("tighten write-only log failed: %v", err)
+	}
+	info, err = os.Stat(writeOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0600 {
+		t.Fatalf("write-only log mode = %o, want 600", mode)
+	}
+	content, err = os.ReadFile(writeOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "writeonly-log-content" {
+		t.Fatalf("write-only log content changed: %q", content)
+	}
+
 	symlinkTarget := filepath.Join(root, "symlink-target.log")
 	if err := os.WriteFile(symlinkTarget, []byte("symlink-target-content"), 0644); err != nil {
 		t.Fatal(err)
