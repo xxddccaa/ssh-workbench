@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -211,14 +212,6 @@ func TestPOSIXSingleQuoteAndCommandSafety(test *testing.T) {
 		if !strings.HasPrefix(quoted, "'") || !strings.HasSuffix(quoted, "'") {
 			test.Fatalf("expected single-quoted string for %q, got %q", dir, quoted)
 		}
-		// Execute through real POSIX /bin/sh to verify zero shell expansion/injection.
-		out, err := exec.Command("/bin/sh", "-c", "printf '%s' "+quoted).Output()
-		if err != nil {
-			test.Fatalf("sh failed for %q (quoted %q): %v", dir, quoted, err)
-		}
-		if string(out) != dir {
-			test.Fatalf("round-trip mismatch: got %q, want %q", string(out), dir)
-		}
 		if strings.Contains(cmd, dir) {
 			test.Fatalf("BuildGitStatusCommand must not interpolate directory %q: %q", dir, cmd)
 		}
@@ -230,6 +223,24 @@ func TestPOSIXSingleQuoteAndCommandSafety(test *testing.T) {
 	}
 	if !strings.HasPrefix(cmd, "sh -c '") || !strings.HasSuffix(cmd, "'") || strings.Count(cmd, "'") != 2 {
 		test.Fatalf("expected single static sh -c '...' command with no embedded single quotes, got: %q", cmd)
+	}
+	if runtime.GOOS == "windows" {
+		test.Skip("POSIX /bin/sh execution is unavailable on Windows; string safety assertions passed")
+	}
+	shPath, err := exec.LookPath("/bin/sh")
+	if err != nil {
+		test.Skip("/bin/sh unavailable; string safety assertions passed")
+	}
+	for _, dir := range dangerous {
+		quoted := POSIXSingleQuote(dir)
+		// Execute through real POSIX /bin/sh to verify zero shell expansion/injection.
+		out, err := exec.Command(shPath, "-c", "printf '%s' "+quoted).Output()
+		if err != nil {
+			test.Fatalf("sh failed for %q (quoted %q): %v", dir, quoted, err)
+		}
+		if string(out) != dir {
+			test.Fatalf("round-trip mismatch: got %q, want %q", string(out), dir)
+		}
 	}
 }
 
@@ -302,6 +313,12 @@ func TestServiceGitStatusNonRepoAndLocalPermission(test *testing.T) {
 }
 
 func TestBuildGitStatusCommandRealTempRepoIntegration(test *testing.T) {
+	if runtime.GOOS == "windows" {
+		test.Skip("POSIX /bin/sh integration test is not supported on Windows")
+	}
+	if _, err := exec.LookPath("/bin/sh"); err != nil {
+		test.Skip("/bin/sh not available")
+	}
 	if _, err := exec.LookPath("git"); err != nil {
 		test.Skip("git not installed")
 	}
@@ -460,6 +477,12 @@ func TestBuildGitStatusCommandHardeningFlags(test *testing.T) {
 }
 
 func TestBuildGitStatusCommandBlocksFSMonitorHook(test *testing.T) {
+	if runtime.GOOS == "windows" {
+		test.Skip("POSIX #!/bin/sh fsmonitor hook is not supported on Windows")
+	}
+	if _, err := exec.LookPath("/bin/sh"); err != nil {
+		test.Skip("/bin/sh not available")
+	}
 	if _, err := exec.LookPath("git"); err != nil {
 		test.Skip("git not installed")
 	}

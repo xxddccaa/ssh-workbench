@@ -500,31 +500,57 @@ func TestKeepAliveSparesActiveTransfersAndClosesWhenIdle(test *testing.T) {
 	transport := &lease{closed: make(chan struct{}), client: client, closers: []io.Closer{wrapped, client}}
 	defer transport.Close()
 
-	// While lastRead stays fresh, keepAliveWith must not probe or close.
-	transport.keepAliveWith(client, &lastRead, 40*time.Millisecond, 80*time.Millisecond)
-	keepFreshStop := make(chan struct{})
+	// While lastRead stays fresh across several keepalive cycles, keepAliveWith
+	// must neither send a blocking probe nor close the transport.
+	const (
+		probeInterval  = 120 * time.Millisecond
+		probeTimeout   = 240 * time.Millisecond
+		refreshPeriod  = 15 * time.Millisecond
+		activeDuration = 5 * probeInterval
+	)
+	transport.keepAliveWith(client, &lastRead, probeInterval, probeTimeout)
+	keepFreshCtx, stopKeepFresh := context.WithCancel(context.Background())
+	refreshDone := make(chan struct{})
 	go func() {
-		tick := time.NewTicker(15 * time.Millisecond)
+		defer close(refreshDone)
+		tick := time.NewTicker(refreshPeriod)
 		defer tick.Stop()
 		for {
 			select {
-			case <-keepFreshStop:
+			case <-keepFreshCtx.Done():
 				return
 			case <-tick.C:
 				lastRead.Store(time.Now().UnixNano())
 			}
 		}
 	}()
-	time.Sleep(160 * time.Millisecond)
-	close(keepFreshStop)
-	if !transport.Alive() {
-		test.Fatal("keepAlive closed transport despite active reads")
+	defer func() {
+		stopKeepFresh()
+		<-refreshDone
+	}()
+
+	activeTimer := time.NewTimer(activeDuration)
+	defer activeTimer.Stop()
+activeReads:
+	for {
+		select {
+		case <-stalled:
+			test.Fatal("keepAlive sent blocking probe during active reads")
+		case <-transport.closed:
+			test.Fatal("keepAlive closed transport despite active reads")
+		case <-activeTimer.C:
+			break activeReads
+		}
 	}
 	select {
 	case <-stalled:
 		test.Fatal("keepAlive sent blocking probe during active reads")
+	case <-transport.closed:
+		test.Fatal("keepAlive closed transport despite active reads")
 	default:
 	}
+	stopKeepFresh()
+	<-refreshDone
 
 	// Once reads stop and keepalive replies stall, transport closes cleanly.
 	select {
@@ -784,6 +810,9 @@ func TestKnownHostsFailClosedOnUnreadableOversizedAndAllInvalid(test *testing.T)
 	})
 
 	test.Run("unreadable 0000 permissions", func(test *testing.T) {
+		if runtime.GOOS == "windows" {
+			test.Skip("chmod 0000 does not prevent reads on Windows")
+		}
 		if os.Geteuid() == 0 {
 			test.Skip("root bypasses file permission checks")
 		}

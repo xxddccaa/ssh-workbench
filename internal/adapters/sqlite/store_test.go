@@ -3,8 +3,10 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -179,11 +181,24 @@ func TestBuildDSNAndPRAGMAsPersistAcrossReconnect(test *testing.T) {
 	memConn.Close()
 
 	winDSN := buildDSN("C:/data/a #b?c%20d/中文/workbench.db")
+	parsedWinDSN, parseErr := url.Parse(winDSN)
+	if parseErr != nil {
+		test.Fatalf("windows DSN did not parse: %v (dsn %q)", parseErr, winDSN)
+	}
+	if parsedWinDSN.Scheme != "file" || parsedWinDSN.Path != "/C:/data/a #b?c%20d/中文/workbench.db" || parsedWinDSN.RawQuery != dsnPragmas {
+		test.Fatalf("windows DSN did not encode path or query properly: %q (path=%q query=%q)", winDSN, parsedWinDSN.Path, parsedWinDSN.RawQuery)
+	}
 	if !strings.HasPrefix(winDSN, "file:///C:/") || strings.Contains(winDSN, " ") || strings.Contains(winDSN, "#") || strings.Contains(winDSN, "%20d") {
 		test.Fatalf("windows DSN did not encode special characters properly: %q", winDSN)
 	}
 
-	directory := filepath.Join(test.TempDir(), "sqlite dir #1?q=2%20中文")
+	directoryName := "sqlite dir #1?q=2%20中文"
+	if runtime.GOOS == "windows" {
+		// Windows forbids '?' in real directory names; buildDSN coverage above
+		// still exercises '?' encoding on every platform.
+		directoryName = "sqlite dir #1 %20 中文"
+	}
+	directory := filepath.Join(test.TempDir(), directoryName)
 	store, err := Open(directory)
 	if err != nil {
 		test.Fatal(err)

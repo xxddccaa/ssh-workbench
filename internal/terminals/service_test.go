@@ -126,34 +126,50 @@ func TestServiceDetachedLargeOutputDoesNotBlockAndRestoresLatestScreen(test *tes
 		test.Fatal(err)
 	}
 	session.Detach()
+	if info := session.Info(); info.Attached || info.Status != "running" {
+		test.Fatalf("expected live detached session before large output, got %+v", info)
+	}
 
 	// Write > 10 MiB (larger than Stream BufferLimit of 8 MiB) while detached.
-	// Use 16 KiB chunks so the test measures overflow backpressure rather than
-	// 100k+ individual io.Pipe round-trips under -race on slower CI runners.
+	// Use ~64 KiB chunks so the test measures overflow backpressure rather than
+	// thousands of small io.Pipe round-trips under -race on slower CI runners.
 	line := strings.Repeat("x", 90) + " TAIL-OLD\r\n"
-	chunk := []byte(strings.Repeat(line, 160))
-	written := 0
+	chunk := []byte(strings.Repeat(line, 640))
+	shell := connector.shells[0]
 	done := make(chan error, 1)
+	writerFinished := make(chan struct{})
 	go func() {
+		defer close(writerFinished)
+		written := 0
 		for written < 10*1024*1024 {
-			n, err := connector.shells[0].outW.Write(chunk)
+			n, err := shell.outW.Write(chunk)
 			if err != nil {
 				done <- err
 				return
 			}
 			written += n
 		}
-		_, err := connector.shells[0].outW.Write([]byte("LATEST-MARKER-AFTER-DETACH\r\n"))
+		_, err := shell.outW.Write([]byte("LATEST-MARKER-AFTER-DETACH\r\n"))
 		done <- err
 	}()
+	test.Cleanup(func() {
+		_ = shell.Close()
+		select {
+		case <-writerFinished:
+		case <-time.After(5 * time.Second):
+		}
+	})
 
 	select {
 	case err := <-done:
 		if err != nil {
 			test.Fatal(err)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(30 * time.Second):
 		test.Fatal("detached large output blocked remote stdout")
+	}
+	if info := session.Info(); info.Attached || info.Status != "running" {
+		test.Fatalf("session changed state while writing detached: %+v", info)
 	}
 
 	deadline := time.Now().Add(3 * time.Second)
