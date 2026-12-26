@@ -6,6 +6,8 @@ import (
 	"encoding/xml"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -74,4 +76,218 @@ func TestParseLaunchdPID(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRenderLaunchAgentPlistRejectsControlCharacters(t *testing.T) {
+	base := autostartSpec{
+		Executable:  "/Applications/sshw",
+		Arguments:   []string{"serve", "--listen", "127.0.0.1:8622"},
+		DataDir:     "/Users/me/Library/Application Support/ssh-workbench",
+		Environment: map[string]string{"PATH": "/usr/bin:/bin"},
+	}
+	cases := []struct {
+		name string
+		spec autostartSpec
+		home string
+	}{
+		{
+			name: "newline in argument",
+			spec: func() autostartSpec {
+				spec := base
+				spec.Arguments = []string{"serve", "--listen", "127.0.0.1:8622\nbad"}
+				return spec
+			}(),
+			home: "/Users/me",
+		},
+		{
+			name: "carriage return in environment value",
+			spec: func() autostartSpec {
+				spec := base
+				spec.Environment = map[string]string{"PATH": "/usr/bin\r/bin"}
+				return spec
+			}(),
+			home: "/Users/me",
+		},
+		{
+			name: "nul in home directory",
+			spec: base,
+			home: "/Users/me\x00evil",
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			if _, err := renderLaunchAgentPlist(testCase.spec, testCase.home); err == nil {
+				t.Fatal("expected control characters to be rejected")
+			}
+		})
+	}
+}
+
+func TestEnsurePrivateLogFile(t *testing.T) {
+	root := t.TempDir()
+	nested := filepath.Join(root, "missing-parent", "sshw.log")
+	if err := ensurePrivateLogFile(nested); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(nested)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0600 {
+		t.Fatalf("created log mode = %o, want 600", mode)
+	}
+
+	existing := filepath.Join(root, "existing.log")
+	if err := os.WriteFile(existing, []byte("keep-log-content"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePrivateLogFile(existing); err != nil {
+		t.Fatal(err)
+	}
+	info, err = os.Stat(existing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0600 {
+		t.Fatalf("tightened log mode = %o, want 600", mode)
+	}
+	content, err := os.ReadFile(existing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "keep-log-content" {
+		t.Fatalf("log content changed: %q", content)
+	}
+}
+
+func TestInstallLaunchAgentPlistRollsBackOnFailure(t *testing.T) {
+	const oldPlist = "old-plist-content"
+	const newPlist = "new-plist-content"
+	for _, failStep := range []string{"rename", "enable", "bootstrap"} {
+		t.Run(failStep, func(t *testing.T) {
+			directory := t.TempDir()
+			plistPath := filepath.Join(directory, "com.sshworkbench.sshw.plist")
+			if err := os.WriteFile(plistPath, []byte(oldPlist), 0644); err != nil {
+				t.Fatal(err)
+			}
+			var commands []string
+			bootstrapAttempts := 0
+			operations := launchAgentOperations{
+				lint: func(string) error { return nil },
+				run: func(arguments ...string) (string, error) {
+					command := arguments[0]
+					commands = append(commands, command)
+					switch command {
+					case "bootstrap":
+						bootstrapAttempts++
+						if failStep == "bootstrap" && bootstrapAttempts == 1 {
+							return "bootstrap rejected", errors.New("bootstrap boom")
+						}
+					case "enable":
+						if failStep == "enable" {
+							return "enable rejected", errors.New("enable boom")
+						}
+					}
+					return "", nil
+				},
+				rename: func(oldPath, newPath string) error {
+					if failStep == "rename" {
+						return errors.New("rename boom")
+					}
+					return os.Rename(oldPath, newPath)
+				},
+			}
+			if err := installLaunchAgentPlist(plistPath, []byte(newPlist), operations); err == nil {
+				t.Fatal("expected install failure")
+			}
+			content, err := os.ReadFile(plistPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(content) != oldPlist {
+				t.Fatalf("plist was not rolled back: %q", content)
+			}
+			info, err := os.Stat(plistPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode := info.Mode().Perm(); mode != 0644 {
+				t.Fatalf("restored plist mode = %o, want 644", mode)
+			}
+			entries, err := os.ReadDir(directory)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 1 || entries[0].Name() != filepath.Base(plistPath) {
+				t.Fatalf("temporary files left behind: %v", entries)
+			}
+			lastCommand := commands[len(commands)-1]
+			if lastCommand != "bootstrap" {
+				t.Fatalf("expected rollback bootstrap, commands: %v", commands)
+			}
+			if failStep == "rename" {
+				if len(commands) != 2 || commands[0] != "bootout" {
+					t.Fatalf("unexpected commands for rename failure: %v", commands)
+				}
+			}
+		})
+	}
+
+	t.Run("no previous plist removes failed install", func(t *testing.T) {
+		directory := t.TempDir()
+		plistPath := filepath.Join(directory, "com.sshworkbench.sshw.plist")
+		operations := launchAgentOperations{
+			lint: func(string) error { return nil },
+			run: func(arguments ...string) (string, error) {
+				if arguments[0] == "enable" {
+					return "enable rejected", errors.New("enable boom")
+				}
+				return "", nil
+			},
+			rename: os.Rename,
+		}
+		if err := installLaunchAgentPlist(plistPath, []byte(newPlist), operations); err == nil {
+			t.Fatal("expected install failure")
+		}
+		if _, err := os.Stat(plistPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected failed plist to be removed, stat err = %v", err)
+		}
+		entries, err := os.ReadDir(directory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("temporary files left behind: %v", entries)
+		}
+	})
+
+	t.Run("success replaces plist", func(t *testing.T) {
+		directory := t.TempDir()
+		plistPath := filepath.Join(directory, "com.sshworkbench.sshw.plist")
+		if err := os.WriteFile(plistPath, []byte(oldPlist), 0644); err != nil {
+			t.Fatal(err)
+		}
+		var commands []string
+		operations := launchAgentOperations{
+			lint: func(string) error { return nil },
+			run: func(arguments ...string) (string, error) {
+				commands = append(commands, arguments[0])
+				return "", nil
+			},
+			rename: os.Rename,
+		}
+		if err := installLaunchAgentPlist(plistPath, []byte(newPlist), operations); err != nil {
+			t.Fatal(err)
+		}
+		content, err := os.ReadFile(plistPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(content) != newPlist {
+			t.Fatalf("plist content = %q, want %q", content, newPlist)
+		}
+		if strings.Join(commands, ",") != "bootout,enable,bootstrap" {
+			t.Fatalf("unexpected commands: %v", commands)
+		}
+	})
 }

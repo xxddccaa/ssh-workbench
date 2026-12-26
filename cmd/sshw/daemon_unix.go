@@ -12,12 +12,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"sshworkbench/internal/adapters/platform"
 )
 
 const daemonReadyPipeEnv = "SSHW_READY_PIPE"
+
+var daemonReadyTimeout = 15 * time.Second
+
+const daemonTerminateGrace = 2 * time.Second
 
 func initDaemonChild() (func(daemonMessage), bool) {
 	isChild := os.Getenv(daemonChildEnv) == "1"
@@ -96,7 +101,7 @@ func spawnDaemon(dataDir string, arguments []string) (daemonMessage, int, string
 		results <- readResult{data: data, err: readErr}
 	}()
 
-	timer := time.NewTimer(15 * time.Second)
+	timer := time.NewTimer(daemonReadyTimeout)
 	defer timer.Stop()
 	select {
 	case result := <-results:
@@ -121,7 +126,29 @@ func spawnDaemon(dataDir string, arguments []string) (daemonMessage, int, string
 		}
 		return message, pid, logPath, nil
 	case <-timer.C:
-		_ = cmd.Process.Release()
-		return daemonMessage{}, pid, logPath, fmt.Errorf("等待后台服务就绪超时，请查看日志：%s", logPath)
+		terminateDaemonProcess(cmd)
+		return daemonMessage{}, pid, logPath, fmt.Errorf("等待后台服务就绪超时，已终止子进程，请查看日志：%s", logPath)
+	}
+}
+
+func terminateDaemonProcess(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	done := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return
+	case <-time.After(daemonTerminateGrace):
+	}
+	_ = cmd.Process.Kill()
+	select {
+	case <-done:
+	case <-time.After(daemonTerminateGrace):
 	}
 }

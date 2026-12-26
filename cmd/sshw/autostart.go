@@ -209,12 +209,46 @@ func buildAutostartSpec(config bootstrap.Config) (autostartSpec, error) {
 	if config.VTScrollback != terminals.DefaultVTScrollback {
 		arguments = append(arguments, "--vt-scrollback", strconv.Itoa(config.VTScrollback))
 	}
-	return autostartSpec{
+	spec := autostartSpec{
 		Executable:  executable,
 		Arguments:   arguments,
 		DataDir:     dataDir,
 		Environment: autostartEnvironment(),
-	}, nil
+	}
+	if err := validateAutostartSpec(spec); err != nil {
+		return autostartSpec{}, err
+	}
+	return spec, nil
+}
+
+func validateAutostartSpec(spec autostartSpec) error {
+	if err := validateAutostartValue("executable", spec.Executable); err != nil {
+		return err
+	}
+	if err := validateAutostartValue("data directory", spec.DataDir); err != nil {
+		return err
+	}
+	for index, argument := range spec.Arguments {
+		if err := validateAutostartValue(fmt.Sprintf("argument %d", index+1), argument); err != nil {
+			return err
+		}
+	}
+	for _, key := range sortedAutostartKeys(spec.Environment) {
+		if err := validateAutostartValue("environment variable name", key); err != nil {
+			return err
+		}
+		if err := validateAutostartValue(fmt.Sprintf("environment variable %q value", key), spec.Environment[key]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateAutostartValue(field, value string) error {
+	if strings.ContainsAny(value, "\x00\r\n") {
+		return fmt.Errorf("%s must not contain NUL, carriage return, or newline control characters", field)
+	}
+	return nil
 }
 
 func autostartEnvironment() map[string]string {

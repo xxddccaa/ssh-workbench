@@ -175,7 +175,8 @@ func launchBackground(config bootstrap.Config, arguments []string, noBrowser boo
 		return openExistingWithRetry(config.DataDir, noBrowser)
 	}
 	if message.Existing != nil {
-		fmt.Printf("检测到目标端口已有 SSH Workbench 在运行，直接复用。\nOpen: %s\n", message.Existing.URL)
+		displayURL := formatReadyURLForOutput(message.Existing.URL, false, term.IsTerminal(int(os.Stdout.Fd())))
+		fmt.Printf("检测到目标端口已有 SSH Workbench 在运行，直接复用。\nOpen: %s\n", displayURL)
 		if !noBrowser {
 			openBrowserOrPrint(message.Existing.URL)
 		}
@@ -188,7 +189,8 @@ func launchBackground(config bootstrap.Config, arguments []string, noBrowser boo
 	if ready.RequestedListen != "" && ready.RequestedListen != ready.Listen {
 		fmt.Printf("原监听地址 %s 已被其他程序占用，已自动切换至 %s\n", ready.RequestedListen, ready.Listen)
 	}
-	fmt.Printf("SSH Workbench %s 已在后台运行 (PID %d)\nListen: %s\nOpen: %s\nLog: %s\n", version, pid, ready.Origin, ready.URL, logPath)
+	displayURL := formatReadyURLForOutput(ready.URL, false, term.IsTerminal(int(os.Stdout.Fd())))
+	fmt.Printf("SSH Workbench %s 已在后台运行 (PID %d)\nListen: %s\nOpen: %s\nLog: %s\n", version, pid, ready.Origin, displayURL, logPath)
 	if ready.AuthRequired && !ready.Remote {
 		fmt.Println("本机授权链接两分钟内有效，仅可使用一次。请勿分享。")
 	}
@@ -216,7 +218,8 @@ func tryOpenRunningServer(directory string, noBrowser bool) (bool, error) {
 			if !isLocalControlURL(response.URL) {
 				return true, fmt.Errorf("控制通道返回了非本机地址，已拒绝打开")
 			}
-			fmt.Printf("Open: %s\n", response.URL)
+			displayURL := formatReadyURLForOutput(response.URL, false, term.IsTerminal(int(os.Stdout.Fd())))
+			fmt.Printf("Open: %s\n", displayURL)
 			if strings.Contains(response.URL, "#bootstrap=") {
 				fmt.Println("一次性链接两分钟内有效，请勿分享。")
 			}

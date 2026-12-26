@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func buildTestBinary(test *testing.T) string {
@@ -203,9 +204,11 @@ func TestAuthDaemonRedactsBootstrapTokenInLog(test *testing.T) {
 			break
 		}
 	}
-	_, token, ok := strings.Cut(openURL, "#bootstrap=")
-	if !ok || token == "" || token == "[REDACTED]" {
-		test.Fatalf("expected one-time bootstrap URL in parent output, got %q from:\n%s", openURL, startOut)
+	if !strings.Contains(openURL, "#bootstrap=[REDACTED]") {
+		test.Fatalf("expected redacted bootstrap URL in non-TTY parent output, got %q from:\n%s", openURL, startOut)
+	}
+	if bootstrapTokenLeaked(startOut) {
+		test.Fatalf("non-TTY parent output leaked plaintext bootstrap token:\n%s", startOut)
 	}
 
 	logBytes, err := os.ReadFile(filepath.Join(dataDir, "sshw.log"))
@@ -213,15 +216,84 @@ func TestAuthDaemonRedactsBootstrapTokenInLog(test *testing.T) {
 		test.Fatalf("read daemon log: %v", err)
 	}
 	logText := string(logBytes)
-	if strings.Contains(logText, token) {
+	if bootstrapTokenLeaked(logText) {
 		test.Fatalf("daemon log leaked plaintext bootstrap token:\n%s", logText)
 	}
 	if !strings.Contains(logText, "#bootstrap=[REDACTED]") {
 		test.Fatalf("expected redacted bootstrap marker in daemon log:\n%s", logText)
 	}
 
+	reopenOut, err := runCLI("--data-dir", dataDir, "--auth", "--no-browser")
+	if err != nil {
+		test.Fatalf("reopen auth daemon failed: %v\n%s", err, reopenOut)
+	}
+	if !strings.Contains(reopenOut, "已在后台运行") || !strings.Contains(reopenOut, "#bootstrap=[REDACTED]") {
+		test.Fatalf("expected redacted bootstrap URL from running server, got:\n%s", reopenOut)
+	}
+	if bootstrapTokenLeaked(reopenOut) {
+		test.Fatalf("tryOpenRunningServer non-TTY output leaked plaintext bootstrap token:\n%s", reopenOut)
+	}
+
 	stopOut, err := runCLI("stop", "--data-dir", dataDir)
 	if err != nil {
 		test.Fatalf("stop auth daemon failed: %v\n%s", err, stopOut)
+	}
+}
+
+func bootstrapTokenLeaked(output string) bool {
+	const marker = "#bootstrap="
+	for {
+		index := strings.Index(output, marker)
+		if index < 0 {
+			return false
+		}
+		output = output[index+len(marker):]
+		if output != "" && output[0] != '[' {
+			return true
+		}
+	}
+}
+
+func TestDaemonStartupTimeoutHelper(test *testing.T) {
+	if os.Getenv("SSHW_TEST_DAEMON_HANG") != "1" || os.Getenv(daemonChildEnv) != "1" {
+		return
+	}
+	for {
+		time.Sleep(time.Hour)
+	}
+}
+
+func TestDaemonStartupTimeoutTerminatesChild(test *testing.T) {
+	if runtime.GOOS == "windows" {
+		test.Skip("unix readiness pipe timeout reclamation")
+	}
+	previousTimeout := daemonReadyTimeout
+	daemonReadyTimeout = 300 * time.Millisecond
+	test.Cleanup(func() { daemonReadyTimeout = previousTimeout })
+
+	test.Setenv("SSHW_TEST_DAEMON_HANG", "1")
+	dataDir := filepath.Join(shortTempDir(test), "timeout")
+	_, pid, logPath, err := spawnDaemon(dataDir, []string{"-test.run=TestDaemonStartupTimeoutHelper"})
+	if err == nil {
+		test.Fatal("expected readiness timeout error")
+	}
+	if !strings.Contains(err.Error(), "超时") {
+		test.Fatalf("unexpected timeout error: %v", err)
+	}
+	if pid <= 0 {
+		test.Fatalf("expected child pid, got %d", pid)
+	}
+	if logPath == "" {
+		test.Fatal("expected log path")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if killErr := exec.Command("kill", "-0", strconv.Itoa(pid)).Run(); killErr != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			test.Fatalf("child process %d still alive after readiness timeout", pid)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
