@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { WebglPool } from './webgl-pool'
 
+const terminalState = {
+  keyHandler: null as ((event: KeyboardEvent) => boolean) | null,
+  selection: '',
+}
+
 vi.mock('@xterm/xterm', () => {
   class MockTerminal {
     rows = 24
@@ -26,7 +31,9 @@ vi.mock('@xterm/xterm', () => {
     onData = vi.fn()
     onBinary = vi.fn()
     onResize = vi.fn()
-    attachCustomKeyEventHandler = vi.fn()
+    attachCustomKeyEventHandler = vi.fn((handler: (event: KeyboardEvent) => boolean) => {
+      terminalState.keyHandler = handler
+    })
     open = vi.fn()
     focus = vi.fn()
     resize = vi.fn((cols: number, rows: number) => {
@@ -38,8 +45,8 @@ vi.mock('@xterm/xterm', () => {
     })
     clearTextureAtlas = vi.fn()
     refresh = vi.fn()
-    hasSelection = vi.fn(() => false)
-    getSelection = vi.fn(() => '')
+    hasSelection = vi.fn(() => terminalState.selection.length > 0)
+    getSelection = vi.fn(() => terminalState.selection)
     paste = vi.fn()
     dispose = vi.fn()
   }
@@ -166,6 +173,8 @@ describe('TerminalController reconnect & auto-reattach state machine', () => {
     documentEvents = createEventHub()
     visibilityState = 'visible'
     controllers = []
+    terminalState.keyHandler = null
+    terminalState.selection = ''
 
     const createElement = () => ({
       className: '',
@@ -220,6 +229,8 @@ describe('TerminalController reconnect & auto-reattach state machine', () => {
   afterEach(() => {
     for (const controller of controllers) controller.dispose()
     controllers = []
+    terminalState.keyHandler = null
+    terminalState.selection = ''
     vi.clearAllTimers()
     vi.useRealTimers()
     vi.unstubAllGlobals()
@@ -537,5 +548,58 @@ describe('TerminalController reconnect & auto-reattach state machine', () => {
     expect(c3.snapshot()).toBe('reconnecting')
     expect(MockWebSocket.instances).toHaveLength(countAfterExhaustion + 1)
     expect(MockWebSocket.instances[countAfterExhaustion].url.searchParams.get('resume')).toBe('1')
+  })
+
+  it('copies selection on Ctrl+C on non-Apple platforms and keeps SIGINT when unselected or on macOS', () => {
+    const writeText = vi.fn(async () => {})
+    vi.stubGlobal('navigator', { platform: 'Win32', clipboard: { writeText } })
+    createController()
+    const keyEvent = (overrides: Partial<KeyboardEvent> = {}) =>
+      ({
+        type: 'keydown',
+        key: 'c',
+        ctrlKey: true,
+        metaKey: false,
+        shiftKey: false,
+        altKey: false,
+        isComposing: false,
+        keyCode: 67,
+        preventDefault: vi.fn(),
+        ...overrides,
+      }) as KeyboardEvent
+
+    // Win32 + selection + Ctrl+C => copies instead of sending SIGINT.
+    terminalState.selection = 'hello'
+    const winCopy = keyEvent()
+    expect(terminalState.keyHandler?.(winCopy)).toBe(false)
+    expect(winCopy.preventDefault).toHaveBeenCalled()
+    expect(writeText).toHaveBeenCalledWith('hello')
+
+    // Win32 + no selection + Ctrl+C => passes through as SIGINT.
+    writeText.mockClear()
+    terminalState.selection = ''
+    const winInterrupt = keyEvent()
+    expect(terminalState.keyHandler?.(winInterrupt)).toBe(true)
+    expect(winInterrupt.preventDefault).not.toHaveBeenCalled()
+    expect(writeText).not.toHaveBeenCalled()
+
+    // Win32 + selection + Ctrl+Shift+C => still copies.
+    terminalState.selection = 'world'
+    const winShiftCopy = keyEvent({ shiftKey: true, key: 'C' })
+    expect(terminalState.keyHandler?.(winShiftCopy)).toBe(false)
+    expect(winShiftCopy.preventDefault).toHaveBeenCalled()
+    expect(writeText).toHaveBeenCalledWith('world')
+
+    // macOS + selection + Ctrl+C => passes through as SIGINT; Cmd+C copies.
+    writeText.mockClear()
+    vi.stubGlobal('navigator', { platform: 'MacIntel', clipboard: { writeText } })
+    const macCtrlC = keyEvent()
+    expect(terminalState.keyHandler?.(macCtrlC)).toBe(true)
+    expect(writeText).not.toHaveBeenCalled()
+
+    const macCmdC = keyEvent({ ctrlKey: false, metaKey: true })
+    expect(terminalState.keyHandler?.(macCmdC)).toBe(false)
+    expect(macCmdC.preventDefault).toHaveBeenCalled()
+    expect(writeText).toHaveBeenCalledWith('world')
   })
 })

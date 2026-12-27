@@ -270,7 +270,22 @@ export class TerminalController {
       // Application shortcuts are handled by the workbench; keep them out of
       // the shell so one key press does not also type into the terminal.
       if (this.callbacks.shortcut(event)) return false
-      if ((event.metaKey || (event.ctrlKey && event.shiftKey)) && event.key.toLowerCase() === 'c') {
+      const key = event.key.toLowerCase()
+      const isApple = /Mac|iPhone|iPad/.test(navigator.platform)
+      if (
+        !isApple &&
+        event.ctrlKey &&
+        !event.metaKey &&
+        !event.shiftKey &&
+        !event.altKey &&
+        key === 'c' &&
+        this.terminal.hasSelection()
+      ) {
+        event.preventDefault()
+        void this.copySelection()
+        return false
+      }
+      if ((event.metaKey || (event.ctrlKey && event.shiftKey)) && key === 'c') {
         if (this.terminal.hasSelection()) {
           event.preventDefault()
           void this.copySelection()
