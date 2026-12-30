@@ -14,6 +14,25 @@ import (
 	"sshworkbench/internal/files"
 )
 
+// OpenControlFiles opens a lightweight multiplexed SFTP control channel for
+// metadata operations (directory listings, stat probes, small document reads).
+// When the terminal's SSH transport is alive, it attaches an SFTP subsystem
+// channel directly on that connection to eliminate repeated TCP/SSH handshakes,
+// falling back to a dedicated control connection if the server rejects extra
+// channels (e.g. MaxSessions=1). Bulk transfers continue using OpenFiles.
+func (connector *Connector) OpenControlFiles(ctx context.Context, target connections.Target) (files.Remote, error) {
+	if shared, ok := target.Shared.(*lease); ok && shared.Alive() {
+		remote, err := openSharedFiles(ctx, shared)
+		if err == nil {
+			return remote, nil
+		}
+		if target.RequiresUser() || ctx.Err() != nil {
+			return nil, err
+		}
+	}
+	return connector.OpenFiles(ctx, target)
+}
+
 // OpenFiles gives each file operation its own transport so transfers cannot
 // starve terminal output. Hosts that need a person to authenticate
 // (keyboard-interactive) cannot be re-dialed in the background; for those the

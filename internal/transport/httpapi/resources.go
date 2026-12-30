@@ -100,12 +100,40 @@ func (server *Server) closeTerminal(response http.ResponseWriter, request *http.
 }
 
 func (server *Server) listFiles(response http.ResponseWriter, request *http.Request) {
-	listing, err := server.Files.List(request.Context(), owner(request), request.PathValue("terminalID"), request.URL.Query().Get("path"))
+	query := request.URL.Query()
+	canonicalHint := query.Get("canonical") == "true" || query.Get("canonical") == "1"
+	listing, err := server.Files.ListWithOptions(request.Context(), owner(request), request.PathValue("terminalID"), query.Get("path"), canonicalHint)
 	if err != nil {
 		writeError(response, err)
 		return
 	}
 	writeJSON(response, 200, listing)
+}
+
+func (server *Server) batchListFiles(response http.ResponseWriter, request *http.Request) {
+	var input contract.BatchListRequest
+	if !decode(response, request, &input, 128*1024) {
+		return
+	}
+	result, err := server.Files.BatchList(request.Context(), owner(request), request.PathValue("terminalID"), input.Paths)
+	if err != nil {
+		writeError(response, err)
+		return
+	}
+	writeJSON(response, 200, result)
+}
+
+func (server *Server) statDirs(response http.ResponseWriter, request *http.Request) {
+	var input contract.StatDirsRequest
+	if !decode(response, request, &input, 256*1024) {
+		return
+	}
+	result, err := server.Files.StatDirs(request.Context(), owner(request), request.PathValue("terminalID"), input.Paths)
+	if err != nil {
+		writeError(response, err)
+		return
+	}
+	writeJSON(response, 200, result)
 }
 
 func (server *Server) gitStatus(response http.ResponseWriter, request *http.Request) {

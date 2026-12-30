@@ -421,6 +421,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/terminals/{terminalID}/files/batch-list": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                terminalID: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["batchListFiles"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/terminals/{terminalID}/files/git-status": {
         parameters: {
             query?: never;
@@ -433,6 +451,24 @@ export interface paths {
         get: operations["gitStatus"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/terminals/{terminalID}/files/stat-dirs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                terminalID: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["statDirs"];
         delete?: never;
         options?: never;
         head?: never;
@@ -746,6 +782,15 @@ export interface components {
             remote: boolean;
             version: string;
         };
+        BatchListRequest: {
+            paths: string[];
+        };
+        BatchListResponse: {
+            errors?: {
+                [key: string]: string;
+            };
+            listings: components["schemas"]["FileListing"][];
+        };
         BootstrapRequest: {
             token: string;
         };
@@ -763,6 +808,10 @@ export interface components {
             passphrase?: string;
             password?: string;
             privateKey?: string;
+        };
+        DirStat: {
+            exists: boolean;
+            modifiedAt?: string;
         };
         Document: {
             bom: boolean;
@@ -1024,6 +1073,14 @@ export interface components {
         SSHConfigHosts: {
             diagnostics: components["schemas"]["ImportDiagnostic"][];
             hosts: components["schemas"]["SSHConfigHost"][];
+        };
+        StatDirsRequest: {
+            paths: string[];
+        };
+        StatDirsResponse: {
+            stats: {
+                [key: string]: components["schemas"]["DirStat"];
+            };
         };
         TerminalInfo: {
             attached?: boolean;
@@ -1922,6 +1979,7 @@ export interface operations {
     listFiles: {
         parameters: {
             query?: {
+                canonical?: boolean;
                 path?: string;
             };
             header?: never;
@@ -1969,6 +2027,34 @@ export interface operations {
             default: components["responses"]["Failure"];
         };
     };
+    batchListFiles: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": components["parameters"]["CSRF"];
+            };
+            path: {
+                terminalID: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BatchListRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BatchListResponse"];
+                };
+            };
+            default: components["responses"]["Failure"];
+        };
+    };
     gitStatus: {
         parameters: {
             query?: {
@@ -1988,6 +2074,34 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GitStatusResponse"];
+                };
+            };
+            default: components["responses"]["Failure"];
+        };
+    };
+    statDirs: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": components["parameters"]["CSRF"];
+            };
+            path: {
+                terminalID: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StatDirsRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StatDirsResponse"];
                 };
             };
             default: components["responses"]["Failure"];

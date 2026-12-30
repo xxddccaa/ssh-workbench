@@ -2,6 +2,7 @@ import type {
   Attempt,
   AttemptRequest,
   AuthState,
+  BatchListResponse,
   CredentialRecord,
   Credentials,
   FileListing,
@@ -20,6 +21,7 @@ import type {
   SessionPorts,
   Snippet,
   SnippetInput,
+  StatDirsResponse,
   TerminalInfo,
   TreeUsage,
   Tunnel,
@@ -155,8 +157,26 @@ export const api = {
   terminals: () => request<TerminalInfo[]>('/terminals'),
   closeTerminal: (terminalID: string) =>
     request<void>(`/terminals/${encoded(terminalID)}`, { method: 'DELETE' }),
-  files: (terminalID: string, directory: string, signal?: AbortSignal) =>
-    request<FileListing>(`/terminals/${encoded(terminalID)}/files?path=${encoded(directory)}`, {
+  files: (
+    terminalID: string,
+    directory: string,
+    signal?: AbortSignal,
+    options?: { canonical?: boolean },
+  ) => {
+    const canonical = options?.canonical ? '&canonical=1' : ''
+    return request<FileListing>(
+      `/terminals/${encoded(terminalID)}/files?path=${encoded(directory)}${canonical}`,
+      { signal },
+    )
+  },
+  batchListFiles: (terminalID: string, paths: string[], signal?: AbortSignal) =>
+    request<BatchListResponse>(`/terminals/${encoded(terminalID)}/files/batch-list`, {
+      ...json('POST', { paths }),
+      signal,
+    }),
+  statDirs: (terminalID: string, paths: string[], signal?: AbortSignal) =>
+    request<StatDirsResponse>(`/terminals/${encoded(terminalID)}/files/stat-dirs`, {
+      ...json('POST', { paths }),
       signal,
     }),
   gitStatus: (terminalID: string, directory: string, signal?: AbortSignal) =>

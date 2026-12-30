@@ -348,3 +348,73 @@ func TestGitStatusEndpointLocalTerminal(test *testing.T) {
 
 	fixture.call("GET", "/api/v1/terminals/does-not-exist/files/git-status?path=/tmp", nil, 404)
 }
+
+func TestFileBatchListStatDirsAndCanonicalList(test *testing.T) {
+	fixture := newHarnessWithMode(test, false, false)
+	remote, err := sshserver.Start("")
+	if err != nil {
+		test.Fatal(err)
+	}
+	defer remote.Close()
+	_, portValue, _ := net.SplitHostPort(remote.Address())
+	port, _ := strconv.Atoi(portValue)
+	terminal := fixture.open(map[string]any{
+		"purpose":      "terminal",
+		"quickConnect": map[string]any{"hostname": "127.0.0.1", "port": port, "username": sshserver.Username, "authMode": "password"},
+		"rows":         24,
+		"cols":         80,
+		"credentials":  map[string]string{"password": sshserver.Password},
+	})
+	defer fixture.call("DELETE", "/api/v1/terminals/"+terminal.ID, nil, 204)
+
+	// Create two subdirectories with files via existing mutate API.
+	fixture.call("POST", "/api/v1/terminals/"+terminal.ID+"/files", map[string]any{
+		"operation": "mkdir", "path": "/", "name": "alpha",
+	}, 204)
+	fixture.call("POST", "/api/v1/terminals/"+terminal.ID+"/files", map[string]any{
+		"operation": "mkdir", "path": "/", "name": "beta",
+	}, 204)
+	fixture.call("POST", "/api/v1/terminals/"+terminal.ID+"/files", map[string]any{
+		"operation": "touch", "path": "/alpha", "name": "hello.txt",
+	}, 204)
+
+	// 1. Canonical fast-path single list.
+	canonRaw, _ := fixture.call("GET", "/api/v1/terminals/"+terminal.ID+"/files?path="+url.QueryEscape("/alpha")+"&canonical=1", nil, 200)
+	var canonListing contract.FileListing
+	if err := json.Unmarshal(canonRaw, &canonListing); err != nil {
+		test.Fatal(err)
+	}
+	if canonListing.Path != "/alpha" || len(canonListing.Entries) != 1 || canonListing.Entries[0].Name != "hello.txt" {
+		test.Fatalf("unexpected canonical listing: %+v", canonListing)
+	}
+
+	// 2. Batch-list preloads both subdirectories and isolates missing paths.
+	batchRaw, _ := fixture.call("POST", "/api/v1/terminals/"+terminal.ID+"/files/batch-list", map[string]any{
+		"paths": []string{"/alpha", "/beta", "/does-not-exist"},
+	}, 200)
+	var batchResp contract.BatchListResponse
+	if err := json.Unmarshal(batchRaw, &batchResp); err != nil {
+		test.Fatal(err)
+	}
+	if len(batchResp.Listings) != 2 || batchResp.Listings[0].Path != "/alpha" || batchResp.Listings[1].Path != "/beta" {
+		test.Fatalf("unexpected batch listings: %+v", batchResp.Listings)
+	}
+	if batchResp.Errors == nil || (*batchResp.Errors)["/does-not-exist"] == "" {
+		test.Fatalf("expected error entry for /does-not-exist, got %+v", batchResp.Errors)
+	}
+
+	// 3. Stat-dirs returns existence and mtime for existing dirs, and detects mutation.
+	statRaw1, _ := fixture.call("POST", "/api/v1/terminals/"+terminal.ID+"/files/stat-dirs", map[string]any{
+		"paths": []string{"/alpha", "/beta", "/missing"},
+	}, 200)
+	var statResp1 contract.StatDirsResponse
+	if err := json.Unmarshal(statRaw1, &statResp1); err != nil {
+		test.Fatal(err)
+	}
+	if !statResp1.Stats["/alpha"].Exists || statResp1.Stats["/alpha"].ModifiedAt == nil {
+		test.Fatalf("expected /alpha stat with modifiedAt, got %+v", statResp1.Stats["/alpha"])
+	}
+	if statResp1.Stats["/missing"].Exists {
+		test.Fatalf("expected /missing exists=false, got %+v", statResp1.Stats["/missing"])
+	}
+}

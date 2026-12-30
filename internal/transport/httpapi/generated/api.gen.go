@@ -708,6 +708,17 @@ type AuthState struct {
 	Version   string     `json:"version"`
 }
 
+// BatchListRequest defines model for BatchListRequest.
+type BatchListRequest struct {
+	Paths []string `json:"paths"`
+}
+
+// BatchListResponse defines model for BatchListResponse.
+type BatchListResponse struct {
+	Errors   *map[string]string `json:"errors,omitempty"`
+	Listings []FileListing      `json:"listings"`
+}
+
 // BootstrapRequest defines model for BootstrapRequest.
 type BootstrapRequest struct {
 	Token string `json:"token"`
@@ -735,6 +746,12 @@ type Credentials struct {
 	Passphrase *string `json:"passphrase,omitempty"`
 	Password   *string `json:"password,omitempty"`
 	PrivateKey *string `json:"privateKey,omitempty"`
+}
+
+// DirStat defines model for DirStat.
+type DirStat struct {
+	Exists     bool       `json:"exists"`
+	ModifiedAt *time.Time `json:"modifiedAt,omitempty"`
 }
 
 // Document defines model for Document.
@@ -1116,6 +1133,16 @@ type SnippetInput struct {
 	Name        string `json:"name"`
 }
 
+// StatDirsRequest defines model for StatDirsRequest.
+type StatDirsRequest struct {
+	Paths []string `json:"paths"`
+}
+
+// StatDirsResponse defines model for StatDirsResponse.
+type StatDirsResponse struct {
+	Stats map[string]DirStat `json:"stats"`
+}
+
 // TerminalInfo defines model for TerminalInfo.
 type TerminalInfo struct {
 	Attached   *bool              `json:"attached,omitempty"`
@@ -1387,6 +1414,9 @@ type DownloadFileParams struct {
 // ListFilesParams defines parameters for ListFiles.
 type ListFilesParams struct {
 	Path *string `form:"path,omitempty" json:"path,omitempty"`
+
+	// Canonical When true and path is already a cleaned absolute path, skip redundant SFTP RealPath resolution.
+	Canonical *bool `form:"canonical,omitempty" json:"canonical,omitempty"`
 }
 
 // MutateFileParams defines parameters for MutateFile.
@@ -1394,9 +1424,19 @@ type MutateFileParams struct {
 	XCSRFToken CSRF `json:"X-CSRF-Token"`
 }
 
+// BatchListFilesParams defines parameters for BatchListFiles.
+type BatchListFilesParams struct {
+	XCSRFToken CSRF `json:"X-CSRF-Token"`
+}
+
 // GitStatusParams defines parameters for GitStatus.
 type GitStatusParams struct {
 	Path *string `form:"path,omitempty" json:"path,omitempty"`
+}
+
+// StatDirsParams defines parameters for StatDirs.
+type StatDirsParams struct {
+	XCSRFToken CSRF `json:"X-CSRF-Token"`
 }
 
 // CreateSessionForwardParams defines parameters for CreateSessionForward.
@@ -1516,6 +1556,12 @@ type SaveDocumentJSONRequestBody = Document
 
 // MutateFileJSONRequestBody defines body for MutateFile for application/json ContentType.
 type MutateFileJSONRequestBody = Mutation
+
+// BatchListFilesJSONRequestBody defines body for BatchListFiles for application/json ContentType.
+type BatchListFilesJSONRequestBody = BatchListRequest
+
+// StatDirsJSONRequestBody defines body for StatDirs for application/json ContentType.
+type StatDirsJSONRequestBody = StatDirsRequest
 
 // CreateSessionForwardJSONRequestBody defines body for CreateSessionForward for application/json ContentType.
 type CreateSessionForwardJSONRequestBody = ForwardRequest

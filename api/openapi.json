@@ -324,6 +324,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "canonical",
+            "in": "query",
+            "required": false,
+            "description": "When true and path is already a cleaned absolute path, skip redundant SFTP RealPath resolution.",
+            "schema": {
+              "type": "boolean"
+            }
           }
         ]
       },
@@ -343,6 +352,98 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/Mutation"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CSRF"
+          }
+        ]
+      }
+    },
+    "/api/v1/terminals/{terminalID}/files/batch-list": {
+      "parameters": [
+        {
+          "name": "terminalID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "batchListFiles",
+        "description": "Concurrently list multiple remote directories over a shared multiplexed SFTP control channel for second-level tree prefetching.",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchListResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BatchListRequest"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CSRF"
+          }
+        ]
+      }
+    },
+    "/api/v1/terminals/{terminalID}/files/stat-dirs": {
+      "parameters": [
+        {
+          "name": "terminalID",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "statDirs",
+        "description": "Concurrently stat remote directories and return modification timestamps for lightweight change detection.",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatDirsResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StatDirsRequest"
               }
             }
           }
@@ -2119,6 +2220,96 @@
         "required": [
           "path",
           "entries"
+        ]
+      },
+      "BatchListRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "paths": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 24,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            }
+          }
+        },
+        "required": [
+          "paths"
+        ]
+      },
+      "BatchListResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "listings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FileListing"
+            }
+          },
+          "errors": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "listings"
+        ]
+      },
+      "StatDirsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "paths": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 64,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            }
+          }
+        },
+        "required": [
+          "paths"
+        ]
+      },
+      "DirStat": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "exists": {
+            "type": "boolean"
+          },
+          "modifiedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "exists"
+        ]
+      },
+      "StatDirsResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "stats": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/DirStat"
+            }
+          }
+        },
+        "required": [
+          "stats"
         ]
       },
       "GitFileStatus": {
