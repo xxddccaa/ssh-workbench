@@ -65,6 +65,7 @@ import {
   rememberRepoRoot,
 } from './git-status'
 import {
+  bumpPathInvalidationVersion,
   FILE_LIST_STALE_MS,
   isDirectoryCacheFresh,
   usePrefetchSubdirectories,
@@ -915,6 +916,7 @@ export function FilePanel({
               title="已开启自动变更同步（切回/终端操作/每10秒校验）· 点击立即全量刷新"
               disabled={listing.isFetching}
               onClick={() => {
+                bumpPathInvalidationVersion(terminalID)
                 resetBaseline()
                 void queries.invalidateQueries({ queryKey: ['files', terminalID] })
               }}

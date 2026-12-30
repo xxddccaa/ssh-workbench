@@ -57,12 +57,21 @@ func openSharedFiles(ctx context.Context, shared *lease) (files.Remote, error) {
 		session.Close()
 		return nil, unavailable
 	}
-	filesystem, err := sftp.NewClientPipe(reader, writer)
+	pipeReader, pipeWriter := io.Pipe()
+	go func() {
+		_, copyErr := io.Copy(pipeWriter, reader)
+		_ = pipeWriter.CloseWithError(copyErr)
+	}()
+	release := func() {
+		_ = pipeWriter.CloseWithError(io.EOF)
+		_ = session.Close()
+	}
+	filesystem, err := sftp.NewClientPipe(pipeReader, writer)
 	if err != nil || ctx.Err() != nil {
-		session.Close()
+		release()
 		return nil, unavailable
 	}
-	return &remoteFiles{client: filesystem, release: func() { session.Close() }}, nil
+	return &remoteFiles{client: filesystem, release: release}, nil
 }
 
 type remoteFiles struct {
@@ -122,8 +131,11 @@ func (remote *remoteFiles) PreserveAttributes(filename string, original fs.FileI
 }
 func (remote *remoteFiles) Close() error {
 	remote.once.Do(func() {
-		remote.client.Close()
+		// Tear down the underlying transport/pipe before closing the sftp
+		// client so a stalled SFTP server cannot block client.Close() waiting
+		// for its receive loop to observe EOF.
 		remote.release()
+		_ = remote.client.Close()
 	})
 	return nil
 }

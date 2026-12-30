@@ -95,6 +95,7 @@ import {
 } from '../features/terminal/controller/hibernation'
 import { TerminalPane } from '../features/terminal/ui/terminal-pane'
 import { FilePanel } from '../features/files/file-panel'
+import { clearTerminalPrefetchTracking } from '../features/files/file-prefetch'
 import { invalidateDirectoryPaths } from '../features/files/use-file-sync'
 import { useTransfers } from '../features/transfers/use-transfers'
 import { useDownloads } from '../features/transfers/use-downloads'
@@ -1110,6 +1111,7 @@ export function Workbench({
     })
     setFileReveal((current) => (current?.terminalID === terminalID ? null : current))
     queries.removeQueries({ queryKey: ['files', terminalID] })
+    clearTerminalPrefetchTracking(terminalID)
     queries.removeQueries({ queryKey: ['git-status', terminalID] })
     queries.removeQueries({ queryKey: ['sessionPorts', terminalID] })
     queries.removeQueries({ queryKey: ['peek', terminalID] })

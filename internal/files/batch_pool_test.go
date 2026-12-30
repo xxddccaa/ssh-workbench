@@ -19,11 +19,16 @@ type countingRemote struct {
 	readDirCalls  atomic.Int32
 	statCalls     atomic.Int32
 	mkdirCalls    atomic.Int32
+	failAll       atomic.Bool
 	readDirDelay  time.Duration
+	statDelay     time.Duration
+	mkdirDelay    time.Duration
 	permDenied    map[string]bool
 	slowDirs      map[string]time.Duration
 	modTimes      map[string]time.Time
 	blockStat     chan struct{}
+	readDirBarrier *sync.WaitGroup
+	readDirRelease chan struct{}
 	closeCh       chan struct{}
 	closeOnce     sync.Once
 }
@@ -43,6 +48,16 @@ func (r *countingRemote) Close() error {
 
 func (r *countingRemote) Mkdir(directory string) error {
 	r.mkdirCalls.Add(1)
+	if r.mkdirDelay > 0 {
+		select {
+		case <-time.After(r.mkdirDelay):
+		case <-r.closeCh:
+			return io.EOF
+		}
+	}
+	if r.closed.Load() {
+		return io.EOF
+	}
 	return r.mockRemote.Mkdir(directory)
 }
 
@@ -53,7 +68,15 @@ func (r *countingRemote) RealPath(directory string) (string, error) {
 
 func (r *countingRemote) ReadDir(ctx context.Context, directory string) ([]fs.FileInfo, error) {
 	r.readDirCalls.Add(1)
-	if r.failNext.Swap(false) {
+	if r.readDirBarrier != nil {
+		r.readDirBarrier.Done()
+		select {
+		case <-r.readDirRelease:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if r.failAll.Load() || r.failNext.Swap(false) {
 		return nil, io.EOF
 	}
 	if delay := r.slowDirs[directory]; delay > 0 {
@@ -89,8 +112,15 @@ func (t timedFileInfo) ModTime() time.Time { return t.modTime }
 
 func (r *countingRemote) Stat(filename string) (fs.FileInfo, error) {
 	r.statCalls.Add(1)
-	if r.failNext.Swap(false) {
+	if r.failAll.Load() || r.failNext.Swap(false) {
 		return nil, io.EOF
+	}
+	if r.statDelay > 0 {
+		select {
+		case <-time.After(r.statDelay):
+		case <-r.closeCh:
+			return nil, io.EOF
+		}
 	}
 	if r.blockStat != nil {
 		select {
@@ -464,23 +494,30 @@ func TestConcurrentTransportDropCoalescesSingleRedial(test *testing.T) {
 		test.Fatalf("expected 1 initial open, got %d", got)
 	}
 
-	// Simulate simultaneous EOF on the shared connection across 6 concurrent callers.
-	connector.dialDelay = 30 * time.Millisecond
-	firstRemote.failNext.Store(true)
+	// Simulate simultaneous EOF across all 6 callers after all 6 have borrowed remote #1.
 	const callers = 6
+	var barrier sync.WaitGroup
+	barrier.Add(callers)
+	release := make(chan struct{})
+	firstRemote.readDirBarrier = &barrier
+	firstRemote.readDirRelease = release
+	firstRemote.failAll.Store(true)
+	connector.dialDelay = 30 * time.Millisecond
+
 	var wg sync.WaitGroup
 	errs := make(chan error, callers)
 	for i := 0; i < callers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			// Trigger transport error on the first remote if still present.
 			_, err := service.ListWithOptions(context.Background(), "owner", "term-1", "/workspace", true)
 			if err != nil {
 				errs <- err
 			}
 		}()
 	}
+	barrier.Wait()
+	close(release)
 	wg.Wait()
 	close(errs)
 	for err := range errs {
@@ -488,6 +525,106 @@ func TestConcurrentTransportDropCoalescesSingleRedial(test *testing.T) {
 	}
 	if got := connector.opens.Load(); got != 2 {
 		test.Fatalf("expected single coalesced redial (total 2 opens), got %d", got)
+	}
+}
+
+func TestTwoConsecutiveTransportDropsReturnErrorInsteadOfNil(test *testing.T) {
+	connector := &gatedConnector{
+		factory: func() *countingRemote {
+			r := newCountingRemote()
+			r.failAll.Store(true)
+			return r
+		},
+	}
+	targets := &mockTargetSource{}
+	targets.alive.Store(true)
+	service := New(connector, targets)
+	defer service.Close()
+
+	if _, err := service.ListWithOptions(context.Background(), "owner", "term-1", "/workspace", true); err == nil {
+		test.Fatal("expected error when both attempts fail with EOF on ListWithOptions")
+	}
+	if _, err := service.BatchList(context.Background(), "owner", "term-1", []string{"/workspace"}); err == nil {
+		test.Fatal("expected error when both attempts fail with EOF on BatchList")
+	}
+	if _, err := service.StatDirs(context.Background(), "owner", "term-1", []string{"/workspace"}); err == nil {
+		test.Fatal("expected error when both attempts fail with EOF on StatDirs")
+	}
+}
+
+func TestCancelStatDoesNotKillConcurrentMutateOnSharedControl(test *testing.T) {
+	remote := newCountingRemote()
+	remote.statDelay = 420 * time.Millisecond
+	remote.mkdirDelay = 320 * time.Millisecond
+	remote.modTimes = map[string]time.Time{"/workspace": time.Now().UTC()}
+	connector := &gatedConnector{factory: func() *countingRemote { return remote }}
+	targets := &mockTargetSource{}
+	targets.alive.Store(true)
+	service := New(connector, targets)
+	defer service.Close()
+
+	// Warm up shared connection.
+	if _, err := service.StatDirs(context.Background(), "owner", "term-1", []string{"/workspace"}); err != nil {
+		test.Fatal(err)
+	}
+
+	statCtx, cancelStat := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(2)
+	var mutateErr error
+	go func() {
+		defer wg.Done()
+		_, _ = service.StatDirs(statCtx, "owner", "term-1", []string{"/workspace"})
+	}()
+	go func() {
+		defer wg.Done()
+		mutateErr = service.Mutate(context.Background(), "owner", "term-1", Mutation{Operation: "mkdir", Path: "/workspace", Name: "keep"})
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	cancelStat()
+	wg.Wait()
+
+	if mutateErr != nil {
+		test.Fatalf("canceling StatDirs broke concurrent Mutate: %v", mutateErr)
+	}
+}
+
+func TestBatchListRejectsRelativePathsAndCleanWrappedCancelPreservesPool(test *testing.T) {
+	remote := newCountingRemote()
+	remote.dirItems = map[string][]fs.FileInfo{"/workspace": {}}
+	connector := &gatedConnector{factory: func() *countingRemote { return remote }}
+	targets := &mockTargetSource{}
+	targets.alive.Store(true)
+	service := New(connector, targets)
+	defer service.Close()
+
+	if _, err := service.BatchList(context.Background(), "owner", "term-1", []string{"."}); err == nil {
+		test.Fatal("expected BatchList to reject relative path '.'")
+	}
+
+	// Simulate Peek/Inspect wrapping context.Canceled via FileError (408 operation_cancelled).
+	ctx, cancel := context.WithCancel(context.Background())
+	err := service.withControl(ctx, "owner", "term-1", true, func(_ Remote) error {
+		cancel()
+		return FileError(context.Canceled)
+	})
+	if err == nil {
+		test.Fatal("expected canceled error")
+	}
+	if remote.closed.Load() {
+		test.Fatal("expected clean 408 operation_cancelled to keep shared control connection open")
+	}
+
+	// Evicting many historical terminals leaves zero unbounded state behind.
+	for i := 0; i < 100; i++ {
+		service.EvictTerminal("closed-term-" + string(rune('a'+(i%26))) + "-" + time.Duration(i).String())
+	}
+	service.poolMu.Lock()
+	cLen, dLen := len(service.controls), len(service.dialing)
+	service.poolMu.Unlock()
+	if cLen > 1 || dLen != 0 {
+		test.Fatalf("unexpected pool state after evictions: controls=%d dialing=%d", cLen, dLen)
 	}
 }
 

@@ -418,10 +418,14 @@ func TestFileBatchListStatDirsAndCanonicalList(test *testing.T) {
 		test.Fatalf("expected /missing exists=false, got %+v", statResp1.Stats["/missing"])
 	}
 
-	// 4. Boundary check: max valid path count with max-length paths and JSON quotes is accepted by decode.
+	// 4. Boundary check: exact 4096-byte paths with heavy JSON escaping are accepted by decode.
 	maxStatPaths := make([]string, 64)
 	for i := range maxStatPaths {
-		maxStatPaths[i] = "/" + fmt.Sprintf("%02d-", i) + strings.Repeat("a", 4090)
+		prefix := "/" + fmt.Sprintf("%02d-", i)
+		maxStatPaths[i] = prefix + strings.Repeat(`"`, 4096-len(prefix))
+		if len(maxStatPaths[i]) != 4096 {
+			test.Fatalf("expected 4096-byte stat path, got %d", len(maxStatPaths[i]))
+		}
 	}
 	fixture.call("POST", "/api/v1/terminals/"+terminal.ID+"/files/stat-dirs", map[string]any{
 		"paths": maxStatPaths,
@@ -429,7 +433,11 @@ func TestFileBatchListStatDirsAndCanonicalList(test *testing.T) {
 
 	maxBatchPaths := make([]string, 24)
 	for i := range maxBatchPaths {
-		maxBatchPaths[i] = "/" + fmt.Sprintf("%02d-", i) + strings.Repeat(`"`, 4090)
+		prefix := "/" + fmt.Sprintf("%02d-", i)
+		maxBatchPaths[i] = prefix + strings.Repeat("\x01", 4096-len(prefix))
+		if len(maxBatchPaths[i]) != 4096 {
+			test.Fatalf("expected 4096-byte batch path, got %d", len(maxBatchPaths[i]))
+		}
 	}
 	fixture.call("POST", "/api/v1/terminals/"+terminal.ID+"/files/batch-list", map[string]any{
 		"paths": maxBatchPaths,

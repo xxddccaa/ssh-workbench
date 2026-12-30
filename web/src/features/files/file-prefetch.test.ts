@@ -2,6 +2,7 @@ import { QueryClient } from '@tanstack/react-query'
 import { describe, expect, it, vi } from 'vitest'
 import type { FileEntry, FileListing } from '../../shared/api/types'
 import {
+  bumpPathInvalidationVersion,
   FILE_LIST_STALE_MS,
   HEAVY_DIRECTORY_NAMES,
   isDirectoryCacheFresh,
@@ -150,5 +151,32 @@ describe('file-prefetch', () => {
     expect(written).toBe(1)
     expect(queries.getQueryData(['files', 'term-1', '/workspace/src'])).toEqual(newerSrc)
     expect(queries.getQueryData(['files', 'term-1', '/workspace/docs'])).toEqual(docsListing)
+  })
+
+  it('skips writing first-time prefetch results if path was invalidated while batch was in flight', async () => {
+    const queries = new QueryClient()
+    const staleFirst: FileListing = {
+      path: '/workspace/new-upload-dir',
+      entries: [],
+    }
+    let releaseBatch!: (resp: { listings: FileListing[] }) => void
+    const batchPromise = prefetchSubdirectories({
+      queries,
+      terminalID: 'term-1',
+      paths: ['/workspace/new-upload-dir'],
+      fetchBatch: () =>
+        new Promise((resolve) => {
+          releaseBatch = resolve
+        }),
+    })
+
+    // Upload completed and invalidated the path before it was ever cached.
+    bumpPathInvalidationVersion('term-1', ['/workspace/new-upload-dir'])
+
+    releaseBatch({ listings: [staleFirst] })
+    const written = await batchPromise
+
+    expect(written).toBe(0)
+    expect(queries.getQueryData(['files', 'term-1', '/workspace/new-upload-dir'])).toBeUndefined()
   })
 })
