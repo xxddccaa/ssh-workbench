@@ -332,9 +332,10 @@ describe('WebglPool', () => {
     autoRecoverPool.destroy()
   })
 
-  it('releases all contexts after page stays hidden > 5s and restores them when visible again', () => {
+  it('releases all contexts after page stays hidden beyond the idle delay and restores them when visible again', () => {
     vi.useFakeTimers()
     let visibility: DocumentVisibilityState = 'visible'
+    let focused = true
     const hooks: { onVisChange?: () => void } = {}
 
     const pool = new WebglPool({
@@ -343,6 +344,7 @@ describe('WebglPool', () => {
         isWebgl2Supported: () => true,
         createBroadcastChannel: () => null,
         getVisibilityState: () => visibility,
+        hasDocumentFocus: () => focused,
         onVisibilityChange: (listener) => {
           hooks.onVisChange = listener
           return () => {
@@ -358,26 +360,27 @@ describe('WebglPool', () => {
     pool.acquire(t2.client)
     expect(pool.getStats().activeCount).toBe(2)
 
-    // Brief hide (< 5s) does not drop contexts.
+    // Brief hide (< DEFAULT_HIDE_RELEASE_DELAY_MS) does not drop contexts.
     visibility = 'hidden'
     hooks.onVisChange?.()
-    vi.advanceTimersByTime(4_999)
+    vi.advanceTimersByTime(DEFAULT_HIDE_RELEASE_DELAY_MS - 1)
     expect(pool.getStats().activeCount).toBe(2)
     visibility = 'visible'
     hooks.onVisChange?.()
     vi.advanceTimersByTime(10_000)
     expect(pool.getStats().activeCount).toBe(2)
 
-    // Hide >= 5s releases all active contexts explicitly.
+    // Hide >= DEFAULT_HIDE_RELEASE_DELAY_MS releases all active contexts explicitly.
     visibility = 'hidden'
+    focused = false
     hooks.onVisChange?.()
-    vi.advanceTimersByTime(5_000)
+    vi.advanceTimersByTime(DEFAULT_HIDE_RELEASE_DELAY_MS)
     expect(pool.getStats().activeCount).toBe(0)
     expect(pool.getStats().suspendedForHidden).toBe(true)
     expect(t1.addons[0].loseContext).toHaveBeenCalledTimes(1)
     expect(t2.addons[0].loseContext).toHaveBeenCalledTimes(1)
 
-    // Becoming visible immediately restores eligible clients.
+    // Becoming visible immediately restores eligible clients even before document focus arrives.
     visibility = 'visible'
     hooks.onVisChange?.()
     expect(pool.getStats().suspendedForHidden).toBe(false)
@@ -386,6 +389,69 @@ describe('WebglPool', () => {
     expect(t2.addons).toHaveLength(2)
 
     pool.destroy()
+  })
+
+  it('allows direct acquire() when suspendedForHidden becomes visible without focus, while keeping yieldedToPeer gated on focus', () => {
+    vi.useFakeTimers()
+    const bus = createChannelBus()
+    let visibility: DocumentVisibilityState = 'visible'
+    let focused = true
+    const hooks: { onVisChange?: () => void } = {}
+
+    const pool = new WebglPool({
+      tabId: 'tab-primary',
+      hideReleaseDelayMs: 1_000,
+      env: {
+        isWebgl2Supported: () => true,
+        getVisibilityState: () => visibility,
+        hasDocumentFocus: () => focused,
+        onVisibilityChange: (listener) => {
+          hooks.onVisChange = listener
+          return () => {
+            hooks.onVisChange = undefined
+          }
+        },
+        createBroadcastChannel: () => bus.createChannel(),
+      },
+    })
+
+    const peer = new WebglPool({
+      tabId: 'tab-peer',
+      env: {
+        isWebgl2Supported: () => true,
+        getVisibilityState: () => 'visible',
+        hasDocumentFocus: () => true,
+        createBroadcastChannel: () => bus.createChannel(),
+      },
+    })
+
+    const c1 = createClient('c1')
+    expect(pool.acquire(c1.client)).toBe(true)
+
+    // Hide long enough to set suspendedForHidden=true, then flip visibility without firing onVisChange.
+    visibility = 'hidden'
+    focused = false
+    hooks.onVisChange?.()
+    vi.advanceTimersByTime(1_000)
+    expect(pool.getStats().suspendedForHidden).toBe(true)
+
+    visibility = 'visible'
+    // Direct acquire() succeeds while visible even though focused is still false.
+    expect(pool.acquire(c1.client)).toBe(true)
+    expect(pool.getStats().suspendedForHidden).toBe(false)
+
+    // Now yield to peer while unfocused: direct acquire() must stay blocked until focused.
+    const peerClient = createClient('p1')
+    expect(peer.acquire(peerClient.client)).toBe(true)
+    expect(pool.getStats().yieldedToPeer).toBe(true)
+    expect(pool.acquire(c1.client)).toBe(false)
+
+    focused = true
+    expect(pool.acquire(c1.client)).toBe(true)
+    expect(pool.getStats().yieldedToPeer).toBe(false)
+
+    pool.destroy()
+    peer.destroy()
   })
 
   it('coordinates across browser tabs via BroadcastChannel and restores when refocused', () => {

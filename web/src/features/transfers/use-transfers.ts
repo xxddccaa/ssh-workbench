@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { ApiError, messageOf, uploadFile } from '../../shared/api/client'
 import { checkItems, type UploadItem } from '../../shared/lib/upload-items'
+import { invalidateDirectoryPaths } from '../files/use-file-sync'
 
 export type TransferStatus = 'queued' | 'uploading' | 'done' | 'error' | 'cancelled'
 export interface Transfer {
@@ -20,6 +21,7 @@ export type TransferJob = { transfer: Transfer; item?: UploadItem; abort?: Abort
 export interface TransferControllerDeps {
   upload: typeof uploadFile
   onFilesChanged: (terminalID: string) => void
+  onDirectoryChanged?: (terminalID: string, directory: string, relativePath: string) => void
   onChange: (transfers: Transfer[]) => void
   createID?: () => string
   now?: () => number
@@ -41,6 +43,22 @@ export interface TransferController {
 
 function isFinished(status: TransferStatus) {
   return status === 'done' || status === 'error' || status === 'cancelled'
+}
+
+/**
+ * Returns the target directory plus every intermediate subdirectory created or
+ * updated when uploading `relativePath` into `directory`.
+ */
+export function affectedUploadDirectories(directory: string, relativePath: string): string[] {
+  const normalized =
+    directory === '/' ? '/' : directory.replace(/\/+$/, '') || '/'
+  const result: string[] = [normalized]
+  const base = normalized === '/' ? '' : normalized
+  const segments = relativePath.split('/').filter(Boolean)
+  for (let index = 0; index < segments.length - 1; index++) {
+    result.push(`${base}/${segments.slice(0, index + 1).join('/')}`)
+  }
+  return result
 }
 
 export function createTransferController(deps: TransferControllerDeps): TransferController {
@@ -96,7 +114,10 @@ export function createTransferController(deps: TransferControllerDeps): Transfer
           transfer.status = 'done'
           transfer.percent = 100
           releaseJob(job)
-          if (!disposed) deps.onFilesChanged(transfer.terminalID)
+          if (!disposed) {
+            deps.onFilesChanged(transfer.terminalID)
+            deps.onDirectoryChanged?.(transfer.terminalID, transfer.directory, relativePath)
+          }
         })
         .catch((problem: unknown) => {
           const cancelled = problem instanceof ApiError && problem.code === 'upload_cancelled'
@@ -216,8 +237,13 @@ export function useTransfers() {
   const [controller] = useState(() =>
     createTransferController({
       upload: uploadFile,
-      onFilesChanged: (terminalID) => {
-        void queries.invalidateQueries({ queryKey: ['files', terminalID] })
+      onFilesChanged: () => undefined,
+      onDirectoryChanged: (terminalID, directory, relativePath) => {
+        invalidateDirectoryPaths(
+          queries,
+          terminalID,
+          affectedUploadDirectories(directory, relativePath),
+        )
       },
       onChange: setTransfers,
     }),

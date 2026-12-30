@@ -1,5 +1,5 @@
 export const DEFAULT_MAX_ACTIVE_WEBGL = 4
-export const DEFAULT_HIDE_RELEASE_DELAY_MS = 5_000
+export const DEFAULT_HIDE_RELEASE_DELAY_MS = 60_000
 export const DEFAULT_ATLAS_HIGH_WATER_PAGES = 8
 export const DEFAULT_ATLAS_CLEAR_COOLDOWN_MS = 5_000
 export const DEFAULT_MAX_RECOVERY_ATTEMPTS = 3
@@ -280,7 +280,10 @@ export class WebglPool {
     if (this.permanentlyUnsupported) return false
 
     if (this.suspendedForHidden || this.yieldedToPeer) {
-      if (this.getVisibilityState() === 'visible' && this.hasDocumentFocus()) {
+      const isVisible = this.getVisibilityState() === 'visible'
+      const canClearHidden = !this.suspendedForHidden || isVisible
+      const canClearPeer = !this.yieldedToPeer || (isVisible && this.hasDocumentFocus())
+      if (canClearHidden && canClearPeer) {
         this.suspendedForHidden = false
         this.yieldedToPeer = false
         this.clearHideTimer()

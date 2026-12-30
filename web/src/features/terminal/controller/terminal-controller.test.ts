@@ -602,4 +602,120 @@ describe('TerminalController reconnect & auto-reattach state machine', () => {
     expect(macCmdC.preventDefault).toHaveBeenCalled()
     expect(writeText).toHaveBeenCalledWith('world')
   })
+
+  it('repaints visible rows on WebGL attach/detach, visibility restore, window focus, and pageshow', () => {
+    const rafCallbacks: FrameRequestCallback[] = []
+    let nextRafId = 1
+    vi.stubGlobal(
+      'requestAnimationFrame',
+      vi.fn((cb: FrameRequestCallback) => {
+        rafCallbacks.push(cb)
+        return nextRafId++
+      }),
+    )
+
+    type CapturedWebglClient = {
+      onAttached?: () => void
+      onDetached?: (reason: string) => void
+    }
+    const captured: { client: CapturedWebglClient | null } = { client: null }
+    const pool = {
+      acquire: vi.fn((client: CapturedWebglClient) => {
+        captured.client = client
+        return true
+      }),
+      touch: vi.fn(() => true),
+      release: vi.fn(),
+      unregister: vi.fn(),
+      resetRecovery: vi.fn(),
+      isActive: vi.fn(() => true),
+      clearTextureAtlas: vi.fn(),
+    } as unknown as WebglPool
+
+    const controller = new TerminalController(
+      'term-repaint',
+      'example.internal',
+      {
+        directory: vi.fn(),
+        notice: vi.fn(),
+        shortcut: vi.fn(() => false),
+      },
+      'dark',
+      { fontSize: 14, scrollback: 2000, cursorStyle: 'block' },
+      false,
+      pool,
+    )
+    controllers.push(controller)
+
+    const container = document.createElement('div')
+    controller.mount(container)
+    const refreshSpy = vi.mocked(controller.terminal.refresh)
+    refreshSpy.mockClear()
+    rafCallbacks.length = 0
+
+    // WebGL attach repaints synchronously and schedules a post-frame repaint.
+    captured.client?.onAttached?.()
+    expect(refreshSpy).toHaveBeenCalledWith(0, 23)
+    expect(rafCallbacks).toHaveLength(1)
+    rafCallbacks.shift()!(16)
+    expect(refreshSpy).toHaveBeenCalledTimes(2)
+
+    // WebGL detach repaints DOM fallback immediately.
+    refreshSpy.mockClear()
+    captured.client?.onDetached?.('hidden')
+    expect(refreshSpy).toHaveBeenCalledWith(0, 23)
+    rafCallbacks.length = 0
+
+    // Switching back via visibilitychange, window focus, or pageshow schedules a repaint.
+    for (const trigger of [
+      () => {
+        emitVisibility('hidden')
+        emitVisibility('visible')
+      },
+      () => windowEvents.emit('focus'),
+      () => windowEvents.emit('pageshow'),
+    ]) {
+      refreshSpy.mockClear()
+      trigger()
+      expect(rafCallbacks).toHaveLength(1)
+      rafCallbacks.shift()!(32)
+      expect(refreshSpy).toHaveBeenCalledWith(0, 23)
+    }
+  })
+
+  it('notifies commandSubmitted on sendText with newline only when connected and sent', () => {
+    const commandSubmitted = vi.fn()
+    const controller = new TerminalController(
+      'term-cmd',
+      'example.internal',
+      {
+        directory: vi.fn(),
+        notice: vi.fn(),
+        shortcut: vi.fn(() => false),
+        commandSubmitted,
+      },
+      'dark',
+      { fontSize: 14, scrollback: 2000, cursorStyle: 'block' },
+      false,
+      createMockWebglPool(),
+    )
+    controllers.push(controller)
+    controller.ensureConnected()
+    const socket = MockWebSocket.instances[MockWebSocket.instances.length - 1]
+
+    // Not connected yet: sendText returns false and does not notify.
+    expect(controller.sendText('ls\r')).toBe(false)
+    expect(commandSubmitted).not.toHaveBeenCalled()
+
+    socket.emitOpen()
+    socket.emitHello(1)
+
+    // Without newline: sends input without notifying commandSubmitted.
+    expect(controller.sendText('echo hi')).toBe(true)
+    expect(commandSubmitted).not.toHaveBeenCalled()
+
+    // With CR/LF (snippet execute / broadcast): notifies commandSubmitted.
+    expect(controller.sendText('echo hi\r')).toBe(true)
+    expect(commandSubmitted).toHaveBeenCalledTimes(1)
+  })
 })

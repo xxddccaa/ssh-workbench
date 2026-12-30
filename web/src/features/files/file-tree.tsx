@@ -30,6 +30,11 @@ import { formatBytes, shortDate } from '../../shared/lib/format'
 import { REMOTE_PATH_MIME } from '../../shared/lib/remote-path'
 import { isRenderablePath } from '../peek/preview-kind'
 import { filterEntriesByGitChanges, resolveEntryGitDecoration } from './git-status'
+import {
+  FILE_LIST_STALE_MS,
+  HOVER_PREFETCH_DELAY_MS,
+  usePrefetchSubdirectories,
+} from './file-prefetch'
 
 export type SortKey = 'name' | 'size' | 'modified'
 
@@ -139,6 +144,7 @@ export interface FileTreeHandlers {
   onRename: (entry: FileEntry) => void
   onDelete: (entry: FileEntry) => void
   onContextMenu?: (entry: FileEntry, event: FileTreeContextMenuEvent) => void
+  onPrefetchDir?: (path: string) => void
   activePath?: string | null
   onActivatePath?: (path: string) => void
 }
@@ -174,9 +180,34 @@ function FileTreeRows({
     onRename,
     onDelete,
     onContextMenu,
+    onPrefetchDir,
     activePath,
     onActivatePath,
   } = handlers
+  const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(
+    () => () => {
+      if (hoverTimerRef.current !== null) {
+        clearTimeout(hoverTimerRef.current)
+        hoverTimerRef.current = null
+      }
+    },
+    [],
+  )
+  function cancelHoverPrefetch() {
+    if (hoverTimerRef.current !== null) {
+      clearTimeout(hoverTimerRef.current)
+      hoverTimerRef.current = null
+    }
+  }
+  function scheduleHoverPrefetch(dirPath: string) {
+    if (!onPrefetchDir || !dirPath) return
+    cancelHoverPrefetch()
+    hoverTimerRef.current = setTimeout(() => {
+      hoverTimerRef.current = null
+      onPrefetchDir(dirPath)
+    }, HOVER_PREFETCH_DELAY_MS)
+  }
 
   return (
     <>
@@ -219,7 +250,14 @@ function FileTreeRows({
               data-tree-path={entry.path}
               data-tree-directory={expandable ? 'true' : undefined}
               draggable={entry.accessible}
-              onFocus={() => onActivatePath?.(entry.path)}
+              onFocus={() => {
+                onActivatePath?.(entry.path)
+                if (expandable && !isExpanded) onPrefetchDir?.(entry.path)
+              }}
+              onMouseEnter={() => {
+                if (expandable && !isExpanded) scheduleHoverPrefetch(entry.path)
+              }}
+              onMouseLeave={cancelHoverPrefetch}
               onKeyDown={(event) => {
                 if (
                   event.target === event.currentTarget &&
@@ -583,10 +621,10 @@ function LazyFileTreeBranch({
 }) {
   const listing = useQuery({
     queryKey: ['files', handlers.terminalID, dirPath],
-    queryFn: ({ signal }) => api.files(handlers.terminalID, dirPath, signal),
+    queryFn: ({ signal }) => api.files(handlers.terminalID, dirPath, signal, { canonical: true }),
     enabled: Boolean(dirPath),
     retry: false,
-    staleTime: 15000,
+    staleTime: FILE_LIST_STALE_MS,
   })
 
   const entries = useMemo(() => {
@@ -613,6 +651,13 @@ function LazyFileTreeBranch({
     handlers.ascending,
   ])
 
+  usePrefetchSubdirectories(
+    handlers.terminalID,
+    entries,
+    handlers.hidden,
+    Boolean(listing.isSuccess && entries.length > 0),
+  )
+
   if (!dirPath) return null
   if (listing.isPending) {
     return (
@@ -622,23 +667,42 @@ function LazyFileTreeBranch({
       </div>
     )
   }
-  if (listing.isError) {
+  if (listing.isError && !listing.data) {
     return (
       <div className="file-tree-status error" style={{ paddingLeft: `${24 + level * 14}px` }}>
         <span>{messageOf(listing.error)}</span>
       </div>
     )
   }
+  const refreshErrorBanner =
+    listing.isError && listing.data ? (
+      <div
+        className="file-tree-status error"
+        role="alert"
+        style={{ paddingLeft: `${24 + level * 14}px` }}
+      >
+        <span>刷新失败：{messageOf(listing.error)}</span>
+      </div>
+    ) : null
+
   if (entries.length === 0) {
     return (
-      <div className="file-tree-status" style={{ paddingLeft: `${24 + level * 14}px` }}>
-        {handlers.onlyChanged
-          ? '无变更文件'
-          : handlers.search.trim()
-            ? '无匹配文件'
-            : '空目录'}
-      </div>
+      <>
+        {refreshErrorBanner}
+        <div className="file-tree-status" style={{ paddingLeft: `${24 + level * 14}px` }}>
+          {handlers.onlyChanged
+            ? '无变更文件'
+            : handlers.search.trim()
+              ? '无匹配文件'
+              : '空目录'}
+        </div>
+      </>
     )
   }
-  return <FileTreeRows entries={entries} level={level} handlers={handlers} />
+  return (
+    <>
+      {refreshErrorBanner}
+      <FileTreeRows entries={entries} level={level} handlers={handlers} />
+    </>
+  )
 }

@@ -57,6 +57,7 @@ import {
   supportsKeyboardLock,
 } from '../shared/lib/keyboard-lock'
 import { formatInsertedPath, openInVSCode } from '../shared/lib/remote-path'
+import { parentPath } from '../shared/lib/format'
 import {
   isProjectPinned,
   latestProjectPath,
@@ -94,6 +95,8 @@ import {
 } from '../features/terminal/controller/hibernation'
 import { TerminalPane } from '../features/terminal/ui/terminal-pane'
 import { FilePanel } from '../features/files/file-panel'
+import { clearTerminalPrefetchTracking } from '../features/files/file-prefetch'
+import { invalidateDirectoryPaths } from '../features/files/use-file-sync'
 import { useTransfers } from '../features/transfers/use-transfers'
 import { useDownloads } from '../features/transfers/use-downloads'
 import { TunnelBadgeButton } from '../features/tunnels/tunnel-badge-button'
@@ -321,6 +324,9 @@ export function Workbench({
   passthroughRef.current = passthrough
   const [directories, setDirectories] = useState<Record<string, string>>({})
   const [cwd, setCwd] = useState<Record<string, { path: string; at: number }>>({})
+  const [terminalActivity, setTerminalActivity] = useState(0)
+  const filesPanelActiveRef = useRef(false)
+  const activeTerminalIDRef = useRef<string | undefined>(undefined)
   const directoriesRef = useRef(directories)
   directoriesRef.current = directories
   // cwdRef always holds the latest OSC 7 timestamp without getting clobbered by
@@ -996,6 +1002,11 @@ export function Workbench({
             line: target.line,
           })
         },
+        commandSubmitted: () => {
+          if (filesPanelActiveRef.current && activeTerminalIDRef.current === info.id) {
+            setTerminalActivity((count) => count + 1)
+          }
+        },
       },
       theme,
       terminalOptions,
@@ -1099,6 +1110,8 @@ export function Workbench({
       return next
     })
     setFileReveal((current) => (current?.terminalID === terminalID ? null : current))
+    clearTerminalPrefetchTracking(terminalID)
+    void queries.cancelQueries({ queryKey: ['files', terminalID] })
     queries.removeQueries({ queryKey: ['files', terminalID] })
     queries.removeQueries({ queryKey: ['git-status', terminalID] })
     queries.removeQueries({ queryKey: ['sessionPorts', terminalID] })
@@ -1678,6 +1691,8 @@ export function Workbench({
     activeSSH && filesDock === 'left' ? sidebarView : 'hosts'
   const filesPanelActive =
     activeSSH && (filesDock === 'left' ? sidebar && sidebarView === 'files' : filesVisible)
+  filesPanelActiveRef.current = filesPanelActive
+  activeTerminalIDRef.current = activeSession?.info.id
   const splitEditor = Boolean(editor && editorLayout === 'split')
   const fullEditor = Boolean(editor && editorLayout === 'full')
 
@@ -2090,6 +2105,7 @@ export function Workbench({
         hostLabel={`${active.host.username}@${active.host.hostname}:${active.host.port}`}
         initialPath={activeDir}
         cwd={cwd[activeSession.info.id]?.path}
+        terminalActivity={terminalActivity}
         revealRequest={fileReveal?.terminalID === activeSession.info.id ? fileReveal : undefined}
         headerTabs={headerTabs}
         dock={dock}
@@ -2522,7 +2538,9 @@ export function Workbench({
                     onClose={clearEditor}
                     onDirtyChange={setDirty}
                     onSaved={() =>
-                      void queries.invalidateQueries({ queryKey: ['files', editor.terminalID] })
+                      invalidateDirectoryPaths(queries, editor.terminalID, [
+                        parentPath(editor.path),
+                      ])
                     }
                   />
                 </Suspense>

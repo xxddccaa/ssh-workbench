@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -63,6 +64,13 @@ import {
   planGitStatusCacheUpdate,
   rememberRepoRoot,
 } from './git-status'
+import {
+  bumpPathInvalidationVersion,
+  FILE_LIST_STALE_MS,
+  prefetchSingleDirectory,
+  usePrefetchSubdirectories,
+} from './file-prefetch'
+import { invalidateDirectoryPaths, useFileSync } from './use-file-sync'
 
 export { sortEntries }
 
@@ -95,6 +103,7 @@ export function FilePanel({
   hostLabel,
   initialPath,
   cwd,
+  terminalActivity,
   revealRequest,
   headerTabs,
   dock = 'left',
@@ -119,6 +128,7 @@ export function FilePanel({
   hostLabel: string
   initialPath: string
   cwd?: string
+  terminalActivity?: number
   revealRequest?: { path: string; serial: number }
   headerTabs?: ReactNode
   dock?: 'left' | 'right'
@@ -173,9 +183,40 @@ export function FilePanel({
     queryKey: ['files', terminalID, directory],
     queryFn: ({ signal }) => api.files(terminalID, directory, signal),
     retry: false,
-    staleTime: 15000,
+    staleTime: FILE_LIST_STALE_MS,
   })
   const currentDir = listing.data?.path
+  const handleDeletedWatchedPaths = useCallback((deletedPaths: string[]) => {
+    setExpanded((previous) => {
+      let changed = false
+      const next = new Set<string>()
+      for (const item of previous) {
+        const removed = deletedPaths.some((deleted) => {
+          const prefix = deleted.endsWith('/') ? deleted : `${deleted}/`
+          return item === deleted || item.startsWith(prefix)
+        })
+        if (removed) changed = true
+        else next.add(item)
+      }
+      return changed ? next : previous
+    })
+  }, [])
+  const { resetBaseline } = useFileSync({
+    terminalID,
+    currentDir,
+    expanded,
+    terminalActivity,
+    cwd,
+    enabled: Boolean(currentDir),
+    onDeletedPaths: handleDeletedWatchedPaths,
+  })
+  const prefetchDir = useCallback(
+    (dirPath: string) => {
+      if (!dirPath) return
+      void prefetchSingleDirectory({ queries, terminalID, dirPath })
+    },
+    [queries, terminalID],
+  )
   const matchedRepoRoot = useMemo(() => {
     if (!currentDir) return null
     return findMatchingRepoRoot(currentDir, knownRepoRoots[terminalID] ?? [])
@@ -479,7 +520,18 @@ export function FilePanel({
           return changed ? next : previous
         })
       }
-      await queries.invalidateQueries({ queryKey: ['files', terminalID] })
+      if (operation.kind === 'touch' || operation.kind === 'mkdir') {
+        invalidateDirectoryPaths(queries, terminalID, [operation.parentPath])
+      } else {
+        const affectedParent = parentPath(operation.entry.path)
+        const removed =
+          operation.kind === 'rename' || operation.kind === 'delete'
+            ? [operation.entry.path]
+            : undefined
+        invalidateDirectoryPaths(queries, terminalID, [affectedParent], {
+          removeSubtrees: removed,
+        })
+      }
       const shouldOpen = operation.kind === 'touch' && openAfterCreate
       const createdPath =
         operation.kind === 'touch' ? joinRemotePath(operation.parentPath, name) : ''
@@ -511,6 +563,12 @@ export function FilePanel({
     const gitFiltered = filterEntriesByGitChanges(matched, gitStatus, activeOnlyChanged)
     return sortEntries(gitFiltered, sortKey, ascending)
   }, [listing.data, hidden, search, expanded, gitStatus, activeOnlyChanged, sortKey, ascending])
+  usePrefetchSubdirectories(
+    terminalID,
+    entries,
+    hidden,
+    Boolean(listing.isSuccess && entries.length > 0),
+  )
   function sortButton(key: SortKey, label: string) {
     const selected = sortKey === key
     return (
@@ -851,8 +909,19 @@ export function FilePanel({
               className="icon-button"
               type="button"
               aria-label="刷新文件列表"
+              title="已开启自动变更同步（切回/终端操作/每10秒校验）· 点击立即全量刷新"
               disabled={listing.isFetching}
-              onClick={() => void queries.invalidateQueries({ queryKey: ['files', terminalID] })}
+              onClick={() => {
+                bumpPathInvalidationVersion(terminalID)
+                resetBaseline()
+                void queries.cancelQueries({
+                  predicate: (query) =>
+                    query.queryKey[0] === 'files' &&
+                    query.queryKey[1] === terminalID &&
+                    query.getObserversCount() === 0,
+                })
+                void queries.invalidateQueries({ queryKey: ['files', terminalID] })
+              }}
             >
               <RefreshCw size={12} className={listing.isFetching ? 'spin' : ''} />
             </button>
@@ -1012,7 +1081,7 @@ export function FilePanel({
             <p>正在读取远端目录…</p>
           </div>
         )}
-        {listing.isError && (
+        {listing.isError && !listing.data && (
           <div className="panel-empty">
             <Folder size={28} />
             <p>{messageOf(listing.error)}</p>
@@ -1021,7 +1090,12 @@ export function FilePanel({
             </button>
           </div>
         )}
-        {listing.isSuccess && entries.length === 0 && (
+        {listing.isError && listing.data && (
+          <div className="file-tree-status error" role="alert">
+            <span>刷新失败：{messageOf(listing.error)}</span>
+          </div>
+        )}
+        {listing.data && entries.length === 0 && (
           <div className="panel-empty">
             <Folder size={30} />
             <p>
@@ -1071,6 +1145,7 @@ export function FilePanel({
                 contextMenuTriggerRef.current = event.currentTarget ?? null
                 setContextMenu({ entry, x: event.clientX, y: event.clientY })
               },
+              onPrefetchDir: prefetchDir,
             }}
           />
         )}
