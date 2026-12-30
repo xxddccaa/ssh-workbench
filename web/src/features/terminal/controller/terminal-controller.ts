@@ -107,6 +107,7 @@ export class TerminalController {
   private resizeObserver?: ResizeObserver
   private resizeTimer = 0
   private resizeFrame = 0
+  private repaintFrame = 0
   private lastSentRows = 0
   private lastSentCols = 0
   private retryTimer = 0
@@ -151,6 +152,7 @@ export class TerminalController {
       shortcut: (event: KeyboardEvent) => boolean
       focused?: () => void
       openPath?: (target: PathTarget) => void
+      commandSubmitted?: () => void
     },
     theme: 'dark' | 'light',
     options: TerminalOptions,
@@ -171,6 +173,18 @@ export class TerminalController {
       getCanvases: () => this.surface.querySelectorAll('canvas'),
       onAttached: () => {
         this.alignCanvasPixels()
+        if (this.terminal.rows > 0) {
+          this.terminal.refresh(0, this.terminal.rows - 1)
+        }
+        this.scheduleVisibleRepaint()
+      },
+      onDetached: () => {
+        if (!this.disposed && this.opened && this.mounted && !this.renderingSuspended) {
+          if (this.terminal.rows > 0) {
+            this.terminal.refresh(0, this.terminal.rows - 1)
+          }
+          this.scheduleVisibleRepaint()
+        }
       },
     }
     this.surface.className = 'terminal-surface'
@@ -262,7 +276,12 @@ export class TerminalController {
       if (text !== null) void this.writeClipboard(text)
       return true
     })
-    this.terminal.onData((data) => this.send(this.encoder.encode(data)))
+    this.terminal.onData((data) => {
+      this.send(this.encoder.encode(data))
+      if (data.includes('\r') || data.includes('\n')) {
+        this.callbacks.commandSubmitted?.()
+      }
+    })
     this.terminal.onBinary((data) => this.send(binaryInput(data)))
     this.terminal.onResize(({ rows, cols }) => this.sendResize(rows, cols))
     this.terminal.attachCustomKeyEventHandler((event) => {
@@ -310,6 +329,8 @@ export class TerminalController {
       true,
     )
     document.addEventListener('visibilitychange', this.onVisibilityChange)
+    window.addEventListener('focus', this.onWindowFocus)
+    window.addEventListener('pageshow', this.onPageShow)
     window.addEventListener('online', this.onOnline)
   }
 
@@ -328,17 +349,63 @@ export class TerminalController {
    */
   private onVisibilityChange = () => {
     if (this.disposed) return
-    if (document.visibilityState !== 'visible' && this.flushFrame !== 0) {
-      cancelAnimationFrame(this.flushFrame)
-      this.flushFrame = 0
-      this.scheduleFlush(this.generation)
-    } else if (
-      document.visibilityState === 'visible' &&
-      this.canAutoReattach() &&
-      Date.now() - this.lastDisconnectAt >= 3000
-    ) {
+    if (document.visibilityState !== 'visible') {
+      if (this.flushFrame !== 0) {
+        cancelAnimationFrame(this.flushFrame)
+        this.flushFrame = 0
+        this.scheduleFlush(this.generation)
+      }
+      return
+    }
+    if (this.opened && this.mounted && !this.renderingSuspended) {
+      this.scheduleVisibleRepaint()
+    }
+    if (this.canAutoReattach() && Date.now() - this.lastDisconnectAt >= 3000) {
       this.reattach(false)
     }
+  }
+
+  private onWindowFocus = () => {
+    if (this.disposed || document.visibilityState !== 'visible') return
+    if (this.opened && this.mounted && !this.renderingSuspended) {
+      this.scheduleVisibleRepaint()
+    }
+  }
+
+  private onPageShow = () => {
+    if (this.disposed || document.visibilityState !== 'visible') return
+    if (this.opened && this.mounted && !this.renderingSuspended) {
+      this.scheduleVisibleRepaint()
+    }
+  }
+
+  private scheduleVisibleRepaint() {
+    if (this.disposed || !this.opened || !this.mounted || this.renderingSuspended) return
+    if (this.repaintFrame !== 0) {
+      cancelAnimationFrame(this.repaintFrame)
+      this.repaintFrame = 0
+    }
+    this.repaintFrame = requestAnimationFrame(() => {
+      this.repaintFrame = 0
+      if (
+        this.disposed ||
+        !this.opened ||
+        !this.mounted ||
+        this.renderingSuspended ||
+        document.visibilityState !== 'visible'
+      ) {
+        return
+      }
+      const currentDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
+      if (currentDpr !== this.lastDpr) {
+        this.fitNow(true)
+        return
+      }
+      this.alignCanvasPixels()
+      if (this.terminal.rows > 0) {
+        this.terminal.refresh(0, this.terminal.rows - 1)
+      }
+    })
   }
 
   private onOnline = () => {
@@ -518,6 +585,10 @@ export class TerminalController {
 
   unmount() {
     this.mounted = false
+    if (this.repaintFrame !== 0) {
+      cancelAnimationFrame(this.repaintFrame)
+      this.repaintFrame = 0
+    }
     this.hideHoverTooltip()
     this.unwatchDpr()
     this.resizeObserver?.disconnect()
@@ -1104,8 +1175,14 @@ export class TerminalController {
     this.snapshotTimer = 0
     this.restoring = false
     cancelAnimationFrame(this.resizeFrame)
+    if (this.repaintFrame !== 0) {
+      cancelAnimationFrame(this.repaintFrame)
+      this.repaintFrame = 0
+    }
     this.clearOutputQueue()
     document.removeEventListener('visibilitychange', this.onVisibilityChange)
+    window.removeEventListener('focus', this.onWindowFocus)
+    window.removeEventListener('pageshow', this.onPageShow)
     window.removeEventListener('online', this.onOnline)
     if (this.fontsListenerAttached && typeof document !== 'undefined' && document.fonts) {
       document.fonts.removeEventListener('loadingdone', this.onFontsLoaded)

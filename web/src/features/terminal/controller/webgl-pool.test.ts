@@ -332,9 +332,10 @@ describe('WebglPool', () => {
     autoRecoverPool.destroy()
   })
 
-  it('releases all contexts after page stays hidden > 5s and restores them when visible again', () => {
+  it('releases all contexts after page stays hidden beyond the idle delay and restores them when visible again', () => {
     vi.useFakeTimers()
     let visibility: DocumentVisibilityState = 'visible'
+    let focused = true
     const hooks: { onVisChange?: () => void } = {}
 
     const pool = new WebglPool({
@@ -343,6 +344,7 @@ describe('WebglPool', () => {
         isWebgl2Supported: () => true,
         createBroadcastChannel: () => null,
         getVisibilityState: () => visibility,
+        hasDocumentFocus: () => focused,
         onVisibilityChange: (listener) => {
           hooks.onVisChange = listener
           return () => {
@@ -358,26 +360,27 @@ describe('WebglPool', () => {
     pool.acquire(t2.client)
     expect(pool.getStats().activeCount).toBe(2)
 
-    // Brief hide (< 5s) does not drop contexts.
+    // Brief hide (< DEFAULT_HIDE_RELEASE_DELAY_MS) does not drop contexts.
     visibility = 'hidden'
     hooks.onVisChange?.()
-    vi.advanceTimersByTime(4_999)
+    vi.advanceTimersByTime(DEFAULT_HIDE_RELEASE_DELAY_MS - 1)
     expect(pool.getStats().activeCount).toBe(2)
     visibility = 'visible'
     hooks.onVisChange?.()
     vi.advanceTimersByTime(10_000)
     expect(pool.getStats().activeCount).toBe(2)
 
-    // Hide >= 5s releases all active contexts explicitly.
+    // Hide >= DEFAULT_HIDE_RELEASE_DELAY_MS releases all active contexts explicitly.
     visibility = 'hidden'
+    focused = false
     hooks.onVisChange?.()
-    vi.advanceTimersByTime(5_000)
+    vi.advanceTimersByTime(DEFAULT_HIDE_RELEASE_DELAY_MS)
     expect(pool.getStats().activeCount).toBe(0)
     expect(pool.getStats().suspendedForHidden).toBe(true)
     expect(t1.addons[0].loseContext).toHaveBeenCalledTimes(1)
     expect(t2.addons[0].loseContext).toHaveBeenCalledTimes(1)
 
-    // Becoming visible immediately restores eligible clients.
+    // Becoming visible immediately restores eligible clients even before document focus arrives.
     visibility = 'visible'
     hooks.onVisChange?.()
     expect(pool.getStats().suspendedForHidden).toBe(false)
