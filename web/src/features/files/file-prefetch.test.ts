@@ -3,9 +3,11 @@ import { describe, expect, it, vi } from 'vitest'
 import type { FileEntry, FileListing } from '../../shared/api/types'
 import {
   bumpPathInvalidationVersion,
+  consumePrefetchedPath,
   FILE_LIST_STALE_MS,
   HEAVY_DIRECTORY_NAMES,
   isDirectoryCacheFresh,
+  prefetchSingleDirectory,
   prefetchSubdirectories,
   selectPrefetchDirectories,
 } from './file-prefetch'
@@ -178,5 +180,39 @@ describe('file-prefetch', () => {
 
     expect(written).toBe(0)
     expect(queries.getQueryData(['files', 'term-1', '/workspace/new-upload-dir'])).toBeUndefined()
+  })
+
+  it('tags single hover/focus prefetch and skips writing when invalidated mid-flight', async () => {
+    const queries = new QueryClient()
+    const buildListing: FileListing = {
+      path: '/workspace/build',
+      entries: [makeEntry({ name: 'out.js', path: '/workspace/build/out.js', directory: false })],
+    }
+
+    const ok = await prefetchSingleDirectory({
+      queries,
+      terminalID: 'term-1',
+      dirPath: '/workspace/build',
+      fetchOne: async () => buildListing,
+    })
+    expect(ok).toBe(true)
+    expect(queries.getQueryData(['files', 'term-1', '/workspace/build'])).toEqual(buildListing)
+    expect(consumePrefetchedPath('term-1', '/workspace/build')).toBe(true)
+
+    // Invalidation while single prefetch is in flight discards stale response.
+    let releaseOne!: (listing: FileListing) => void
+    const pending = prefetchSingleDirectory({
+      queries,
+      terminalID: 'term-1',
+      dirPath: '/workspace/dist',
+      fetchOne: () =>
+        new Promise((resolve) => {
+          releaseOne = resolve
+        }),
+    })
+    bumpPathInvalidationVersion('term-1', ['/workspace/dist'])
+    releaseOne({ path: '/workspace/dist', entries: [] })
+    expect(await pending).toBe(false)
+    expect(queries.getQueryData(['files', 'term-1', '/workspace/dist'])).toBeUndefined()
   })
 })

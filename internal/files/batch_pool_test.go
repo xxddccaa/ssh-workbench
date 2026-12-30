@@ -590,6 +590,98 @@ func TestCancelStatDoesNotKillConcurrentMutateOnSharedControl(test *testing.T) {
 	}
 }
 
+func TestRetiredEntryClosesStuckStatOnceSiblingMutateCompletes(test *testing.T) {
+	remote := newCountingRemote()
+	remote.blockStat = make(chan struct{})
+	remote.mkdirDelay = 320 * time.Millisecond
+	remote.modTimes = map[string]time.Time{"/workspace": time.Now().UTC()}
+	connector := &gatedConnector{factory: func() *countingRemote { return remote }}
+	targets := &mockTargetSource{}
+	targets.alive.Store(true)
+	service := New(connector, targets)
+	defer service.Close()
+
+	// Warm up shared connection before blocking Stat.
+	close(remote.blockStat)
+	if _, err := service.StatDirs(context.Background(), "owner", "term-1", []string{"/workspace"}); err != nil {
+		test.Fatal(err)
+	}
+	remote.blockStat = make(chan struct{})
+
+	statCtx, cancelStat := context.WithCancel(context.Background())
+	statDone := make(chan error, 1)
+	mutateDone := make(chan error, 1)
+	go func() {
+		_, err := service.StatDirs(statCtx, "owner", "term-1", []string{"/workspace"})
+		statDone <- err
+	}()
+	go func() {
+		mutateDone <- service.Mutate(context.Background(), "owner", "term-1", Mutation{Operation: "mkdir", Path: "/workspace", Name: "safe"})
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	cancelStat()
+
+	select {
+	case err := <-mutateDone:
+		if err != nil {
+			test.Fatalf("sibling Mutate should succeed while canceled Stat is retiring: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		test.Fatal("sibling Mutate hung")
+	}
+
+	// Once Mutate finishes, the retired entry must immediately close and unblock the stuck Stat.
+	select {
+	case err := <-statDone:
+		if err == nil {
+			test.Fatal("expected canceled StatDirs to return error")
+		}
+	case <-time.After(2 * time.Second):
+		test.Fatal("stuck StatDirs was not unclosed after last healthy borrower finished")
+	}
+	if !remote.closed.Load() {
+		test.Fatal("expected retired remote to be closed")
+	}
+	if len(service.controlSlots) != 0 {
+		test.Fatalf("controlSlots leaked: %d", len(service.controlSlots))
+	}
+}
+
+func TestStatDirsOmitsPermissionDeniedWithoutReportingDeleted(test *testing.T) {
+	t1 := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	connector := &gatedConnector{
+		factory: func() *countingRemote {
+			r := newCountingRemote()
+			r.modTimes = map[string]time.Time{"/workspace": t1}
+			r.permDenied = map[string]bool{"/workspace/readable-no-stat": true}
+			return r
+		},
+	}
+	targets := &mockTargetSource{}
+	targets.alive.Store(true)
+	service := New(connector, targets)
+	defer service.Close()
+
+	res, err := service.StatDirs(context.Background(), "owner", "term-1", []string{
+		"/workspace",
+		"/workspace/readable-no-stat",
+		"/workspace/truly-missing",
+	})
+	if err != nil {
+		test.Fatal(err)
+	}
+	if !res.Stats["/workspace"].Exists {
+		test.Fatalf("expected /workspace exists=true, got %+v", res.Stats["/workspace"])
+	}
+	if _, present := res.Stats["/workspace/readable-no-stat"]; present {
+		test.Fatalf("expected permission-denied stat to be omitted, got %+v", res.Stats["/workspace/readable-no-stat"])
+	}
+	if stat, present := res.Stats["/workspace/truly-missing"]; !present || stat.Exists {
+		test.Fatalf("expected missing dir exists=false, got %+v (present=%v)", stat, present)
+	}
+}
+
 func TestBatchListRejectsRelativePathsAndCleanWrappedCancelPreservesPool(test *testing.T) {
 	remote := newCountingRemote()
 	remote.dirItems = map[string][]fs.FileInfo{"/workspace": {}}

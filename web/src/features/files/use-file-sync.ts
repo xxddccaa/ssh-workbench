@@ -320,11 +320,15 @@ export function useFileSync({
   }, [enabled, currentDir, watchedKey, baselineEpoch, runProbe])
 
   // Trigger 1: Window visibility restore & focus return (throttled).
+  // Also consumes any deferred command refresh that elapsed while hidden.
   useEffect(() => {
     if (!enabled || !currentDir) return
     const onVisibleOrFocus = () => {
-      if (document.visibilityState === 'visible') {
-        void runProbe({ minGapMs: FILE_SYNC_FOCUS_THROTTLE_MS })
+      if (document.visibilityState !== 'visible') return
+      void runProbe({ minGapMs: FILE_SYNC_FOCUS_THROTTLE_MS })
+      if (pendingCommandRefreshRef.current) {
+        pendingCommandRefreshRef.current = false
+        invalidateDirectoryPaths(queries, terminalID, [currentDir], { includeGitStatus: true })
       }
     }
     document.addEventListener('visibilitychange', onVisibleOrFocus)
@@ -333,11 +337,12 @@ export function useFileSync({
       document.removeEventListener('visibilitychange', onVisibleOrFocus)
       window.removeEventListener('focus', onVisibleOrFocus)
     }
-  }, [enabled, currentDir, runProbe])
+  }, [enabled, currentDir, terminalID, queries, runProbe])
 
   // Trigger 2: Terminal command Enter / OSC 7 directory report (debounced).
-  // Preserves pending command refresh across intervening OSC 7 cwd changes so
-  // e.g. `echo x >> file; cd sub` still refreshes currentDir and git-status.
+  // Preserves pending command refresh across intervening OSC 7 cwd changes,
+  // follow-mode currentDir switches, and brief tab backgrounding until the
+  // refresh actually runs while visible.
   const lastActivityRef = useRef(terminalActivity)
   const lastCwdRef = useRef(cwd)
   useEffect(() => {
@@ -346,7 +351,8 @@ export function useFileSync({
     lastActivityRef.current = terminalActivity
     lastCwdRef.current = cwd
     if (activityChanged) pendingCommandRefreshRef.current = true
-    if (!enabled || !currentDir || (!activityChanged && !cwdChanged)) return
+    const hasPendingCommand = pendingCommandRefreshRef.current
+    if (!enabled || !currentDir || (!activityChanged && !cwdChanged && !hasPendingCommand)) return
     const timer = window.setTimeout(() => {
       void runProbe({ minGapMs: 800 })
       if (pendingCommandRefreshRef.current && document.visibilityState === 'visible') {

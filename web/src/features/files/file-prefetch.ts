@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef } from 'react'
 import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { api } from '../../shared/api/client'
-import type { BatchListResponse, FileEntry } from '../../shared/api/types'
+import type { BatchListResponse, FileEntry, FileListing } from '../../shared/api/types'
 
 export const FILE_LIST_STALE_MS = 15_000
 export const PREFETCH_MAX_DIRS = 16
 export const HOVER_PREFETCH_DELAY_MS = 100
+const MAX_TRACKED_PREFETCH_TAGS_PER_TERMINAL = 256
 
 /**
  * Directories that frequently contain thousands of files and are skipped during
@@ -39,16 +40,31 @@ export const HEAVY_DIRECTORY_NAMES: ReadonlySet<string> = new Set([
 
 const terminalInvalidationVersions = new Map<string, number>()
 const pathInvalidationVersions = new Map<string, number>()
+const activePrefetchCounts = new Map<string, number>()
 const prefetchedPathsByTerminal = new Map<string, Set<string>>()
 
 function pathVersionKey(terminalID: string, dirPath: string): string {
   return `${terminalID}\0${dirPath}`
 }
 
+function retainPathTracking(terminalID: string, dirPath: string): () => void {
+  const key = pathVersionKey(terminalID, dirPath)
+  activePrefetchCounts.set(key, (activePrefetchCounts.get(key) ?? 0) + 1)
+  return () => {
+    const next = (activePrefetchCounts.get(key) ?? 1) - 1
+    if (next <= 0) {
+      activePrefetchCounts.delete(key)
+      pathInvalidationVersions.delete(key)
+    } else {
+      activePrefetchCounts.set(key, next)
+    }
+  }
+}
+
 /**
- * Bumps invalidation versions so an in-flight batch prefetch that started
- * before a mutation/upload/manual refresh cannot write stale data even when the
- * target path was not yet present in React Query cache.
+ * Bumps invalidation versions so any in-flight batch or hover/focus prefetch
+ * that started before a mutation/upload/manual refresh cannot write stale data
+ * even when the target path was not yet present in React Query cache.
  */
 export function bumpPathInvalidationVersion(
   terminalID: string,
@@ -67,7 +83,10 @@ export function bumpPathInvalidationVersion(
   for (const dirPath of dirPaths) {
     if (!dirPath) continue
     const key = pathVersionKey(terminalID, dirPath)
-    pathInvalidationVersions.set(key, (pathInvalidationVersions.get(key) ?? 0) + 1)
+    // Only record per-path version bumps when an in-flight prefetch is watching this key.
+    if (activePrefetchCounts.has(key)) {
+      pathInvalidationVersions.set(key, (pathInvalidationVersions.get(key) ?? 0) + 1)
+    }
     tagged?.delete(dirPath)
   }
 }
@@ -85,7 +104,14 @@ export function markPrefetchedPath(terminalID: string, dirPath: string): void {
     set = new Set()
     prefetchedPathsByTerminal.set(terminalID, set)
   }
+  // Refresh insertion order and cap tracked entries per terminal.
+  set.delete(dirPath)
   set.add(dirPath)
+  while (set.size > MAX_TRACKED_PREFETCH_TAGS_PER_TERMINAL) {
+    const oldest = set.values().next().value
+    if (oldest === undefined) break
+    set.delete(oldest)
+  }
 }
 
 export function consumePrefetchedPath(terminalID: string, dirPath: string): boolean {
@@ -102,6 +128,9 @@ export function clearTerminalPrefetchTracking(terminalID: string): void {
   const prefix = `${terminalID}\0`
   for (const key of Array.from(pathInvalidationVersions.keys())) {
     if (key.startsWith(prefix)) pathInvalidationVersions.delete(key)
+  }
+  for (const key of Array.from(activePrefetchCounts.keys())) {
+    if (key.startsWith(prefix)) activePrefetchCounts.delete(key)
   }
 }
 
@@ -141,6 +170,90 @@ export function selectPrefetchDirectories(
   return selected
 }
 
+interface CacheSnapshot {
+  updatedAt: number
+  updateCount: number
+  hadData: boolean
+  versionToken: string
+}
+
+function captureSnapshot(queries: QueryClient, terminalID: string, dirPath: string): CacheSnapshot {
+  const state = queries.getQueryState(['files', terminalID, dirPath])
+  return {
+    updatedAt: state?.dataUpdatedAt ?? 0,
+    updateCount: state?.dataUpdateCount ?? 0,
+    hadData: Boolean(state?.data),
+    versionToken: getPathInvalidationToken(terminalID, dirPath),
+  }
+}
+
+function commitPrefetchedListing(
+  queries: QueryClient,
+  terminalID: string,
+  listing: FileListing,
+  snapshot: CacheSnapshot | undefined,
+): boolean {
+  if (!listing.path) return false
+  if (snapshot && getPathInvalidationToken(terminalID, listing.path) !== snapshot.versionToken) {
+    return false
+  }
+  const current = queries.getQueryState(['files', terminalID, listing.path])
+  if (current) {
+    if (current.fetchStatus === 'fetching') return false
+    if (current.isInvalidated) return false
+    if (
+      snapshot &&
+      (current.dataUpdatedAt > snapshot.updatedAt ||
+        current.dataUpdateCount > snapshot.updateCount)
+    ) {
+      return false
+    }
+  } else if (snapshot?.hadData) {
+    // Cache entry was explicitly removed (e.g. deleted subtree) while prefetch was in flight.
+    return false
+  }
+  queries.setQueryData(['files', terminalID, listing.path], listing)
+  markPrefetchedPath(terminalID, listing.path)
+  return true
+}
+
+/**
+ * Single-directory hover/focus intent prefetch using the same invalidation
+ * version guard and prefetch-source tagging as batched second-level prefetch.
+ */
+export async function prefetchSingleDirectory({
+  queries,
+  terminalID,
+  dirPath,
+  signal,
+  fetchOne = (tid, path, sig) => api.files(tid, path, sig, { canonical: true }),
+}: {
+  queries: QueryClient
+  terminalID: string
+  dirPath: string
+  signal?: AbortSignal
+  fetchOne?: (
+    terminalID: string,
+    dirPath: string,
+    signal?: AbortSignal,
+  ) => Promise<FileListing>
+}): Promise<boolean> {
+  if (!terminalID || !dirPath || signal?.aborted) return false
+  if (isDirectoryCacheFresh(queries, terminalID, dirPath)) return false
+
+  const releaseTracking = retainPathTracking(terminalID, dirPath)
+  const snapshot = captureSnapshot(queries, terminalID, dirPath)
+  try {
+    const listing = await fetchOne(terminalID, dirPath, signal)
+    if (signal?.aborted) return false
+    return commitPrefetchedListing(queries, terminalID, listing, snapshot)
+  } catch {
+    return false
+  } finally {
+    releaseTracking()
+  }
+}
+
 export async function prefetchSubdirectories({
   queries,
   terminalID,
@@ -160,21 +273,10 @@ export async function prefetchSubdirectories({
 }): Promise<number> {
   if (paths.length === 0 || signal?.aborted) return 0
 
-  // Snapshot each path's cache generation and invalidation version before
-  // issuing the batch so a slow batch response never overwrites a newer
-  // explicit fetch, upload, mutation, or invalidation (even on first prefetch).
-  const before = new Map<
-    string,
-    { updatedAt: number; updateCount: number; hadData: boolean; versionToken: string }
-  >()
+  const releases = paths.map((dirPath) => retainPathTracking(terminalID, dirPath))
+  const before = new Map<string, CacheSnapshot>()
   for (const dirPath of paths) {
-    const state = queries.getQueryState(['files', terminalID, dirPath])
-    before.set(dirPath, {
-      updatedAt: state?.dataUpdatedAt ?? 0,
-      updateCount: state?.dataUpdateCount ?? 0,
-      hadData: Boolean(state?.data),
-      versionToken: getPathInvalidationToken(terminalID, dirPath),
-    })
+    before.set(dirPath, captureSnapshot(queries, terminalID, dirPath))
   }
 
   try {
@@ -182,34 +284,16 @@ export async function prefetchSubdirectories({
     if (signal?.aborted) return 0
     let written = 0
     for (const listing of result.listings) {
-      if (!listing.path) continue
-      const snapshot = before.get(listing.path)
-      if (snapshot && getPathInvalidationToken(terminalID, listing.path) !== snapshot.versionToken) {
-        continue
+      if (commitPrefetchedListing(queries, terminalID, listing, before.get(listing.path))) {
+        written++
       }
-      const current = queries.getQueryState(['files', terminalID, listing.path])
-      if (current) {
-        if (current.fetchStatus === 'fetching') continue
-        if (current.isInvalidated) continue
-        if (
-          snapshot &&
-          (current.dataUpdatedAt > snapshot.updatedAt ||
-            current.dataUpdateCount > snapshot.updateCount)
-        ) {
-          continue
-        }
-      } else if (snapshot?.hadData) {
-        // Cache entry was explicitly removed (e.g. deleted subtree) while batch was in flight.
-        continue
-      }
-      queries.setQueryData(['files', terminalID, listing.path], listing)
-      markPrefetchedPath(terminalID, listing.path)
-      written++
     }
     return written
   } catch {
     // Prefetch is strictly opportunistic; errors are surfaced only if the user explicitly expands the folder.
     return 0
+  } finally {
+    for (const release of releases) release()
   }
 }
 
@@ -237,9 +321,6 @@ export function usePrefetchSubdirectories(
   const inFlightRef = useRef<Map<string, number>>(new Map())
   const batchSeqRef = useRef(0)
 
-  // Derive a stable list of all expandable non-heavy directory paths so
-  // unrelated re-renders (e.g. gitStatus arriving) do not abort an active
-  // prefetch batch, and freshness filtering happens before applying the 16-dir cap.
   const allExpandablePaths = useMemo(() => {
     if (!enabled || !terminalID || entries.length === 0) return [] as string[]
     return selectPrefetchDirectories(entries, {

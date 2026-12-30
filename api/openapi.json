@@ -376,7 +376,7 @@
       ],
       "post": {
         "operationId": "batchListFiles",
-        "description": "Concurrently list multiple remote directories over a shared multiplexed SFTP control channel for second-level tree prefetching.",
+        "description": "Concurrently list multiple remote directories (canonical absolute paths starting with '/') over a shared multiplexed SFTP control channel for second-level tree prefetching. Returns 400 invalid_path for relative or non-canonical paths.",
         "responses": {
           "200": {
             "description": "Success",
@@ -2232,6 +2232,8 @@
             "maxItems": 24,
             "items": {
               "type": "string",
+              "description": "Cleaned canonical absolute remote path starting with '/' (e.g. '/workspace/src').",
+              "pattern": "^/",
               "minLength": 1,
               "maxLength": 4096
             }

@@ -67,7 +67,7 @@ import {
 import {
   bumpPathInvalidationVersion,
   FILE_LIST_STALE_MS,
-  isDirectoryCacheFresh,
+  prefetchSingleDirectory,
   usePrefetchSubdirectories,
 } from './file-prefetch'
 import { invalidateDirectoryPaths, useFileSync } from './use-file-sync'
@@ -212,12 +212,8 @@ export function FilePanel({
   })
   const prefetchDir = useCallback(
     (dirPath: string) => {
-      if (!dirPath || isDirectoryCacheFresh(queries, terminalID, dirPath)) return
-      void queries.prefetchQuery({
-        queryKey: ['files', terminalID, dirPath],
-        queryFn: ({ signal }) => api.files(terminalID, dirPath, signal, { canonical: true }),
-        staleTime: FILE_LIST_STALE_MS,
-      })
+      if (!dirPath) return
+      void prefetchSingleDirectory({ queries, terminalID, dirPath })
     },
     [queries, terminalID],
   )
