@@ -682,6 +682,49 @@ func TestStatDirsOmitsPermissionDeniedWithoutReportingDeleted(test *testing.T) {
 	}
 }
 
+func TestEvictedEntryWithHealthySiblingRegisteredInRetiredAndClosedOnEvictTerminal(test *testing.T) {
+	remote := newCountingRemote()
+	remote.dirItems = map[string][]fs.FileInfo{"/workspace": {}}
+	remote.mkdirDelay = 300 * time.Millisecond
+	connector := &gatedConnector{factory: func() *countingRemote { return remote }}
+	targets := &mockTargetSource{}
+	targets.alive.Store(true)
+	service := New(connector, targets)
+	defer service.Close()
+
+	// Warm up shared connection.
+	if _, err := service.ListWithOptions(context.Background(), "owner", "term-1", "/workspace", true); err != nil {
+		test.Fatal(err)
+	}
+
+	// Start a slow Mutate on the shared connection, then trigger an unhealthy error on a sibling call.
+	mutateDone := make(chan error, 1)
+	go func() {
+		mutateDone <- service.Mutate(context.Background(), "owner", "term-1", Mutation{Operation: "mkdir", Path: "/workspace", Name: "slow"})
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	// Sibling call returns an unhealthy transport error -> releaseSharedControl(false, false)
+	// removes entry from controls while Mutate is still active; entry must be tracked in retired.
+	_ = service.withControl(context.Background(), "owner", "term-1", false, func(_ Remote) error {
+		return io.EOF
+	})
+
+	// EvictTerminal must find and close the retired entry immediately.
+	service.EvictTerminal("term-1")
+	if !remote.closed.Load() {
+		test.Fatal("expected EvictTerminal to close retired entry while sibling borrower was active")
+	}
+	select {
+	case err := <-mutateDone:
+		if err == nil {
+			test.Fatal("expected Mutate to abort after EvictTerminal closed retired remote")
+		}
+	case <-time.After(1 * time.Second):
+		test.Fatal("Mutate did not exit after EvictTerminal closed retired remote")
+	}
+}
+
 func TestBatchListRejectsRelativePathsAndCleanWrappedCancelPreservesPool(test *testing.T) {
 	remote := newCountingRemote()
 	remote.dirItems = map[string][]fs.FileInfo{"/workspace": {}}

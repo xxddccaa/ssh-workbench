@@ -337,6 +337,11 @@ func (service *Service) releaseSharedControl(owner, terminalID string, entry *sh
 		} else {
 			checkLiveness = true
 		}
+	} else if entry.evicted && !entry.closed {
+		if service.retired == nil {
+			service.retired = make(map[*sharedControl]string)
+		}
+		service.retired[entry] = terminalID
 	}
 	service.poolMu.Unlock()
 
@@ -625,6 +630,11 @@ func (service *Service) borrowControl(ctx context.Context, owner, terminalID str
 				if existing.refs == 0 && !existing.closed {
 					existing.closed = true
 					closeStale = existing.remote
+				} else if !existing.closed {
+					if service.retired == nil {
+						service.retired = make(map[*sharedControl]string)
+					}
+					service.retired[existing] = terminalID
 				}
 			}
 			if inflight := service.dialing[terminalID]; inflight != nil && inflight.owner == owner && !inflight.evicted {
@@ -744,6 +754,11 @@ func (service *Service) borrowControl(ctx context.Context, owner, terminalID str
 				if existing.refs == 0 {
 					existing.closed = true
 					discardRemote = existing.remote
+				} else {
+					if service.retired == nil {
+						service.retired = make(map[*sharedControl]string)
+					}
+					service.retired[existing] = terminalID
 				}
 			}
 			service.controls[terminalID] = fresh

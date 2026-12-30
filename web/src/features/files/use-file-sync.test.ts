@@ -140,6 +140,20 @@ describe('use-file-sync helpers', () => {
       Date.now() + 2_000,
     )
     expect(later).toEqual(['/workspace'])
+
+    // Once marked inspected (e.g. STAT omitted due to permission denied), it is not re-fetched on subsequent heartbeats.
+    const inspected = new Set<string>(['/workspace'])
+    expect(
+      findUnbaselinedCachedPaths(
+        queries,
+        'term-1',
+        ['/workspace'],
+        known,
+        Date.now() + 20_000,
+        500,
+        inspected,
+      ),
+    ).toEqual([])
   })
 
   it('invalidates only targeted directory queries (including resolved "." alias) and removes deleted subtrees', () => {

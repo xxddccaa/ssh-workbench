@@ -94,10 +94,12 @@ export function diffDirectoryStats(
 }
 
 /**
- * Finds newly watched directories that do not yet have an mtime baseline and
- * are displaying a cached listing (either populated by background prefetch or
- * cached earlier under either its canonical key or a resolved "." alias), so
- * we silently revalidate them without losing instant cache expansion.
+ * Finds newly watched directories that have not yet been inspected in the
+ * current watch cycle and are displaying a cached listing (either populated by
+ * prefetch or cached earlier under its canonical key or a resolved "." alias).
+ * Directories whose server omits STAT (e.g. permission denied) are tracked in
+ * `inspectedPaths` so they are checked at most once per watch cycle rather than
+ * re-fetched on every 10s heartbeat.
  */
 export function findUnbaselinedCachedPaths(
   queries: QueryClient,
@@ -106,10 +108,13 @@ export function findUnbaselinedCachedPaths(
   knownModTimes: ReadonlyMap<string, string>,
   now = Date.now(),
   minAgeMs = FILE_SYNC_PREFETCH_REVALIDATE_AGE_MS,
+  inspectedPaths?: ReadonlySet<string>,
 ): string[] {
   const unbaselined = new Set<string>()
   for (const dirPath of watchedPaths) {
-    if (dirPath && !knownModTimes.has(dirPath)) unbaselined.add(dirPath)
+    if (dirPath && !knownModTimes.has(dirPath) && !inspectedPaths?.has(dirPath)) {
+      unbaselined.add(dirPath)
+    }
   }
   if (unbaselined.size === 0) return []
 
@@ -140,7 +145,8 @@ export function findUnbaselinedCachedPaths(
 
 /**
  * Invalidates only the specific directory listing queries that changed (plus
- * git-status), preserving unrelated expanded branches and cached prefetches.
+ * git-status), cancelling any in-flight prefetches for the affected targets and
+ * deleted subtrees while preserving unrelated expanded branches.
  */
 export function invalidateDirectoryPaths(
   queries: QueryClient,
@@ -157,35 +163,45 @@ export function invalidateDirectoryPaths(
     : []
 
   if (targetSet.size > 0 || removePrefixes.length > 0) {
-    bumpPathInvalidationVersion(terminalID, [...targetSet, ...removePrefixes])
+    bumpPathInvalidationVersion(
+      terminalID,
+      targetSet.size > 0 ? targetSet : undefined,
+      removePrefixes.length > 0 ? removePrefixes : undefined,
+    )
+  }
+
+  const matchesTarget = (query: { queryKey: readonly unknown[]; state: { data: unknown } }) => {
+    if (query.queryKey[0] !== 'files' || query.queryKey[1] !== terminalID) return false
+    const keyPath = query.queryKey[2]
+    if (typeof keyPath !== 'string' || keyPath === 'git-status') return false
+    if (targetSet.has(keyPath)) return true
+    const data = query.state.data as { path?: unknown } | undefined
+    return typeof data?.path === 'string' && targetSet.has(data.path)
+  }
+
+  const matchesSubtree = (query: { queryKey: readonly unknown[]; state: { data: unknown } }) => {
+    if (query.queryKey[0] !== 'files' || query.queryKey[1] !== terminalID) return false
+    const cachedPath = query.queryKey[2]
+    if (typeof cachedPath !== 'string' || cachedPath === 'git-status') return false
+    const data = query.state.data as { path?: unknown } | undefined
+    const resolved = typeof data?.path === 'string' ? data.path : cachedPath
+    return removePrefixes.some(
+      (prefix) => isSameOrChildPath(cachedPath, prefix) || isSameOrChildPath(resolved, prefix),
+    )
   }
 
   if (targetSet.size > 0) {
-    void queries.invalidateQueries({
-      predicate: (query) => {
-        if (query.queryKey[0] !== 'files' || query.queryKey[1] !== terminalID) return false
-        const keyPath = query.queryKey[2]
-        if (typeof keyPath !== 'string' || keyPath === 'git-status') return false
-        if (targetSet.has(keyPath)) return true
-        const data = query.state.data as { path?: unknown } | undefined
-        return typeof data?.path === 'string' && targetSet.has(data.path)
-      },
+    // Cancel in-flight inactive prefetches for these directories so stale
+    // pre-mutation responses cannot resolve over freshly invalidated targets.
+    void queries.cancelQueries({
+      predicate: (query) => matchesTarget(query) && query.getObserversCount() === 0,
     })
+    void queries.invalidateQueries({ predicate: matchesTarget })
   }
 
   if (removePrefixes.length > 0) {
-    queries.removeQueries({
-      predicate: (query) => {
-        if (query.queryKey[0] !== 'files' || query.queryKey[1] !== terminalID) return false
-        const cachedPath = query.queryKey[2]
-        if (typeof cachedPath !== 'string' || cachedPath === 'git-status') return false
-        const data = query.state.data as { path?: unknown } | undefined
-        const resolved = typeof data?.path === 'string' ? data.path : cachedPath
-        return removePrefixes.some(
-          (prefix) => isSameOrChildPath(cachedPath, prefix) || isSameOrChildPath(resolved, prefix),
-        )
-      },
-    })
+    void queries.cancelQueries({ predicate: matchesSubtree })
+    queries.removeQueries({ predicate: matchesSubtree })
   }
 
   if (options?.includeGitStatus !== false) {
@@ -213,9 +229,13 @@ export function useFileSync({
   const queries = useQueryClient()
   const [baselineEpoch, setBaselineEpoch] = useState(0)
   const knownModTimesRef = useRef<Map<string, string>>(new Map())
+  const inspectedPathsRef = useRef<Set<string>>(new Set())
   const inFlightRef = useRef<AbortController | null>(null)
   const pendingFollowUpRef = useRef(false)
-  const pendingCommandRefreshRef = useRef(false)
+  // Separate "debounce timer still running" from "debounce expired while hidden"
+  // so returning focus early never prematurely consumes an in-progress command debounce.
+  const pendingCommandDebounceRef = useRef(false)
+  const commandRefreshDueWhileHiddenRef = useRef(false)
   const lastProbeAtRef = useRef(0)
   const onDeletedRef = useRef(onDeletedPaths)
   onDeletedRef.current = onDeletedPaths
@@ -227,6 +247,7 @@ export function useFileSync({
 
   const resetBaseline = useCallback(() => {
     knownModTimesRef.current.clear()
+    inspectedPathsRef.current.clear()
     lastProbeAtRef.current = 0
     setBaselineEpoch((epoch) => epoch + 1)
   }, [])
@@ -234,9 +255,11 @@ export function useFileSync({
   // Clear tracked state when switching terminal sessions.
   useEffect(() => {
     knownModTimesRef.current.clear()
+    inspectedPathsRef.current.clear()
     lastProbeAtRef.current = 0
     pendingFollowUpRef.current = false
-    pendingCommandRefreshRef.current = false
+    pendingCommandDebounceRef.current = false
+    commandRefreshDueWhileHiddenRef.current = false
     return () => {
       inFlightRef.current?.abort()
       inFlightRef.current = null
@@ -258,12 +281,19 @@ export function useFileSync({
       }
       if (!options?.force && minGap > 0 && now - lastProbeAtRef.current < minGap) return
 
+      const watchedSet = new Set(paths)
+      for (const existing of Array.from(inspectedPathsRef.current)) {
+        if (!watchedSet.has(existing)) inspectedPathsRef.current.delete(existing)
+      }
+
       const unbaselinedStale = findUnbaselinedCachedPaths(
         queries,
         terminalID,
         paths,
         knownModTimesRef.current,
         now,
+        FILE_SYNC_PREFETCH_REVALIDATE_AGE_MS,
+        inspectedPathsRef.current,
       )
 
       const controller = new AbortController()
@@ -277,7 +307,13 @@ export function useFileSync({
           response.stats,
           knownModTimesRef.current,
         )
+        for (const dirPath of paths) {
+          inspectedPathsRef.current.add(dirPath)
+        }
         if (deletedPaths.length > 0) {
+          for (const deletedPath of deletedPaths) {
+            inspectedPathsRef.current.delete(deletedPath)
+          }
           onDeletedRef.current?.(deletedPaths)
         }
         const toInvalidate = new Set<string>(changedPaths)
@@ -309,10 +345,10 @@ export function useFileSync({
   // Already-baselined paths still compare normally so existing changes are never swallowed.
   useEffect(() => {
     if (!enabled || !currentDir) return
-    const missingBaseline = watchedPathsRef.current.some(
-      (dirPath) => !knownModTimesRef.current.has(dirPath),
+    const missingInspection = watchedPathsRef.current.some(
+      (dirPath) => !knownModTimesRef.current.has(dirPath) && !inspectedPathsRef.current.has(dirPath),
     )
-    if (!missingBaseline) return
+    if (!missingInspection) return
     const timer = window.setTimeout(() => {
       void runProbe({ force: true })
     }, FILE_SYNC_BASELINE_DELAY_MS)
@@ -320,14 +356,15 @@ export function useFileSync({
   }, [enabled, currentDir, watchedKey, baselineEpoch, runProbe])
 
   // Trigger 1: Window visibility restore & focus return (throttled).
-  // Also consumes any deferred command refresh that elapsed while hidden.
+  // Only consumes a command refresh whose debounce ALREADY expired while hidden,
+  // never prematurely consuming an active debounce timer.
   useEffect(() => {
     if (!enabled || !currentDir) return
     const onVisibleOrFocus = () => {
       if (document.visibilityState !== 'visible') return
       void runProbe({ minGapMs: FILE_SYNC_FOCUS_THROTTLE_MS })
-      if (pendingCommandRefreshRef.current) {
-        pendingCommandRefreshRef.current = false
+      if (commandRefreshDueWhileHiddenRef.current) {
+        commandRefreshDueWhileHiddenRef.current = false
         invalidateDirectoryPaths(queries, terminalID, [currentDir], { includeGitStatus: true })
       }
     }
@@ -341,8 +378,8 @@ export function useFileSync({
 
   // Trigger 2: Terminal command Enter / OSC 7 directory report (debounced).
   // Preserves pending command refresh across intervening OSC 7 cwd changes,
-  // follow-mode currentDir switches, and brief tab backgrounding until the
-  // refresh actually runs while visible.
+  // follow-mode currentDir switches, and tab backgrounding until the debounce
+  // actually completes while visible.
   const lastActivityRef = useRef(terminalActivity)
   const lastCwdRef = useRef(cwd)
   useEffect(() => {
@@ -350,14 +387,21 @@ export function useFileSync({
     const cwdChanged = cwd !== lastCwdRef.current
     lastActivityRef.current = terminalActivity
     lastCwdRef.current = cwd
-    if (activityChanged) pendingCommandRefreshRef.current = true
-    const hasPendingCommand = pendingCommandRefreshRef.current
-    if (!enabled || !currentDir || (!activityChanged && !cwdChanged && !hasPendingCommand)) return
+    if (activityChanged) {
+      pendingCommandDebounceRef.current = true
+      commandRefreshDueWhileHiddenRef.current = false
+    }
+    const hasPendingDebounce = pendingCommandDebounceRef.current
+    if (!enabled || !currentDir || (!activityChanged && !cwdChanged && !hasPendingDebounce)) return
     const timer = window.setTimeout(() => {
       void runProbe({ minGapMs: 800 })
-      if (pendingCommandRefreshRef.current && document.visibilityState === 'visible') {
-        pendingCommandRefreshRef.current = false
-        invalidateDirectoryPaths(queries, terminalID, [currentDir], { includeGitStatus: true })
+      if (pendingCommandDebounceRef.current) {
+        pendingCommandDebounceRef.current = false
+        if (document.visibilityState === 'visible') {
+          invalidateDirectoryPaths(queries, terminalID, [currentDir], { includeGitStatus: true })
+        } else {
+          commandRefreshDueWhileHiddenRef.current = true
+        }
       }
     }, FILE_SYNC_COMMAND_DEBOUNCE_MS)
     return () => window.clearTimeout(timer)

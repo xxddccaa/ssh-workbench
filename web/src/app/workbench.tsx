@@ -1110,8 +1110,9 @@ export function Workbench({
       return next
     })
     setFileReveal((current) => (current?.terminalID === terminalID ? null : current))
-    queries.removeQueries({ queryKey: ['files', terminalID] })
     clearTerminalPrefetchTracking(terminalID)
+    void queries.cancelQueries({ queryKey: ['files', terminalID] })
+    queries.removeQueries({ queryKey: ['files', terminalID] })
     queries.removeQueries({ queryKey: ['git-status', terminalID] })
     queries.removeQueries({ queryKey: ['sessionPorts', terminalID] })
     queries.removeQueries({ queryKey: ['peek', terminalID] })

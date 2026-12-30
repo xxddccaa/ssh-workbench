@@ -49,17 +49,7 @@ func openSharedFiles(ctx context.Context, shared *lease) (files.Remote, error) {
 	if err != nil {
 		return nil, unavailable
 	}
-	writer, writerError := session.StdinPipe()
-	reader, readerError := session.StdoutPipe()
-	if writerError != nil || readerError != nil || session.RequestSubsystem("sftp") != nil {
-		session.Close()
-		return nil, unavailable
-	}
 	pipeReader, pipeWriter := io.Pipe()
-	go func() {
-		_, copyErr := io.Copy(pipeWriter, reader)
-		_ = pipeWriter.CloseWithError(copyErr)
-	}()
 	var releaseOnce sync.Once
 	release := func() {
 		releaseOnce.Do(func() {
@@ -69,6 +59,16 @@ func openSharedFiles(ctx context.Context, shared *lease) (files.Remote, error) {
 	}
 	stop := context.AfterFunc(ctx, release)
 	defer stop()
+	writer, writerError := session.StdinPipe()
+	reader, readerError := session.StdoutPipe()
+	if writerError != nil || readerError != nil || session.RequestSubsystem("sftp") != nil {
+		release()
+		return nil, unavailable
+	}
+	go func() {
+		_, copyErr := io.Copy(pipeWriter, reader)
+		_ = pipeWriter.CloseWithError(copyErr)
+	}()
 	filesystem, err := sftp.NewClientPipe(pipeReader, writer)
 	if err != nil || ctx.Err() != nil {
 		release()

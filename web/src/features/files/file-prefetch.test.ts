@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { FileEntry, FileListing } from '../../shared/api/types'
 import {
   bumpPathInvalidationVersion,
+  clearTerminalPrefetchTracking,
   consumePrefetchedPath,
   FILE_LIST_STALE_MS,
   HEAVY_DIRECTORY_NAMES,
@@ -214,5 +215,93 @@ describe('file-prefetch', () => {
     releaseOne({ path: '/workspace/dist', entries: [] })
     expect(await pending).toBe(false)
     expect(queries.getQueryData(['files', 'term-1', '/workspace/dist'])).toBeUndefined()
+  })
+
+  it('deduplicates concurrent hover/focus prefetches, refreshes pre-invalidated entries, and blocks writes after terminal teardown or subtree delete', async () => {
+    const queries = new QueryClient()
+    let calls = 0
+    let releaseFirst!: (listing: FileListing) => void
+    const fetchOne = vi.fn(
+      () =>
+        new Promise<FileListing>((resolve) => {
+          calls++
+          releaseFirst = resolve
+        }),
+    )
+
+    // 1. Concurrent hover + focus share 1 in-flight request.
+    const p1 = prefetchSingleDirectory({
+      queries,
+      terminalID: 'term-1',
+      dirPath: '/workspace/build',
+      fetchOne,
+    })
+    const p2 = prefetchSingleDirectory({
+      queries,
+      terminalID: 'term-1',
+      dirPath: '/workspace/build',
+      fetchOne,
+    })
+    expect(calls).toBe(1)
+    const v1: FileListing = {
+      path: '/workspace/build',
+      entries: [makeEntry({ name: 'v1.js', path: '/workspace/build/v1.js', directory: false })],
+    }
+    releaseFirst(v1)
+    expect(await p1).toBe(true)
+    expect(await p2).toBe(false)
+    expect(queries.getQueryData(['files', 'term-1', '/workspace/build'])).toEqual(v1)
+
+    // 2. Previously invalidated entry can be re-warmed via single or batch prefetch.
+    await queries.invalidateQueries({ queryKey: ['files', 'term-1', '/workspace/build'] })
+    const v2: FileListing = {
+      path: '/workspace/build',
+      entries: [makeEntry({ name: 'v2.js', path: '/workspace/build/v2.js', directory: false })],
+    }
+    expect(
+      await prefetchSingleDirectory({
+        queries,
+        terminalID: 'term-1',
+        dirPath: '/workspace/build',
+        fetchOne: async () => v2,
+      }),
+    ).toBe(true)
+    expect(queries.getQueryData(['files', 'term-1', '/workspace/build'])).toEqual(v2)
+    expect(queries.getQueryState(['files', 'term-1', '/workspace/build'])?.isInvalidated).toBe(
+      false,
+    )
+
+    // 3. Terminal teardown during in-flight first prefetch blocks late write & tag.
+    let releaseClosed!: (listing: FileListing) => void
+    const pClosed = prefetchSingleDirectory({
+      queries,
+      terminalID: 'term-closed',
+      dirPath: '/workspace/late',
+      fetchOne: () =>
+        new Promise((resolve) => {
+          releaseClosed = resolve
+        }),
+    })
+    clearTerminalPrefetchTracking('term-closed')
+    releaseClosed({ path: '/workspace/late', entries: [] })
+    expect(await pClosed).toBe(false)
+    expect(queries.getQueryData(['files', 'term-closed', '/workspace/late'])).toBeUndefined()
+    expect(consumePrefetchedPath('term-closed', '/workspace/late')).toBe(false)
+
+    // 4. Parent subtree deletion during in-flight child prefetch blocks late write.
+    let releaseSubtree!: (listing: FileListing) => void
+    const pSub = prefetchSingleDirectory({
+      queries,
+      terminalID: 'term-1',
+      dirPath: '/workspace/src/build',
+      fetchOne: () =>
+        new Promise((resolve) => {
+          releaseSubtree = resolve
+        }),
+    })
+    bumpPathInvalidationVersion('term-1', ['/workspace'], ['/workspace/src'])
+    releaseSubtree({ path: '/workspace/src/build', entries: [] })
+    expect(await pSub).toBe(false)
+    expect(queries.getQueryData(['files', 'term-1', '/workspace/src/build'])).toBeUndefined()
   })
 })
