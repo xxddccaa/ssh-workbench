@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { ApiError } from '../../shared/api/client'
 import type { UploadItem } from '../../shared/lib/upload-items'
-import { createTransferController, type Transfer } from './use-transfers'
+import { affectedUploadDirectories, createTransferController, type Transfer } from './use-transfers'
 
 interface DeferredUpload {
   id: string
@@ -79,6 +79,16 @@ describe('createTransferController', () => {
     expect(job.abort).toBeUndefined()
     expect(h.onFilesChanged).toHaveBeenCalledWith('term-1')
     expect(h.controller.hasPending()).toBe(false)
+  })
+
+  it('collects every ancestor directory affected by nested folder uploads', () => {
+    expect(affectedUploadDirectories('/work/', 'a/b/file.txt')).toEqual([
+      '/work',
+      '/work/a',
+      '/work/a/b',
+    ])
+    expect(affectedUploadDirectories('/', 'a/file.txt')).toEqual(['/', '/a'])
+    expect(affectedUploadDirectories('/work', 'plain.txt')).toEqual(['/work'])
   })
 
   it('removes cancelled queued items from waiting synchronously and releases their Blob references', async () => {

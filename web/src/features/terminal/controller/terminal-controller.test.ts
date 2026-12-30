@@ -618,4 +618,40 @@ describe('TerminalController reconnect & auto-reattach state machine', () => {
       expect(refreshSpy).toHaveBeenCalledWith(0, 23)
     }
   })
+
+  it('notifies commandSubmitted on sendText with newline only when connected and sent', () => {
+    const commandSubmitted = vi.fn()
+    const controller = new TerminalController(
+      'term-cmd',
+      'example.internal',
+      {
+        directory: vi.fn(),
+        notice: vi.fn(),
+        shortcut: vi.fn(() => false),
+        commandSubmitted,
+      },
+      'dark',
+      { fontSize: 14, scrollback: 2000, cursorStyle: 'block' },
+      false,
+      createMockWebglPool(),
+    )
+    controllers.push(controller)
+    controller.ensureConnected()
+    const socket = MockWebSocket.instances[MockWebSocket.instances.length - 1]
+
+    // Not connected yet: sendText returns false and does not notify.
+    expect(controller.sendText('ls\r')).toBe(false)
+    expect(commandSubmitted).not.toHaveBeenCalled()
+
+    socket.emitOpen()
+    socket.emitHello(1)
+
+    // Without newline: sends input without notifying commandSubmitted.
+    expect(controller.sendText('echo hi')).toBe(true)
+    expect(commandSubmitted).not.toHaveBeenCalled()
+
+    // With CR/LF (snippet execute / broadcast): notifies commandSubmitted.
+    expect(controller.sendText('echo hi\r')).toBe(true)
+    expect(commandSubmitted).toHaveBeenCalledTimes(1)
+  })
 })

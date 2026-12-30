@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   collectWatchedPaths,
   diffDirectoryStats,
+  findUnbaselinedCachedPaths,
   invalidateDirectoryPaths,
 } from './use-file-sync'
 
@@ -36,7 +37,7 @@ describe('use-file-sync helpers', () => {
     const known = new Map<string, string>([['/stale/old', '2026-12-30T09:00:00Z']])
     const watched = ['/workspace', '/workspace/src']
 
-    // Initial baseline records mtimes without reporting changes.
+    // Initial probe records baselines without reporting spurious changes.
     const baseline = diffDirectoryStats(
       watched,
       {
@@ -44,17 +45,29 @@ describe('use-file-sync helpers', () => {
         '/workspace/src': { exists: true, modifiedAt: '2026-12-30T10:00:00Z' },
       },
       known,
-      { baselineOnly: true },
     )
     expect(baseline).toEqual({ changedPaths: [], deletedPaths: [] })
     expect(known.has('/stale/old')).toBe(false)
     expect(known.get('/workspace')).toBe('2026-12-30T10:00:00Z')
 
+    // Adding a newly expanded child dir still detects mtime changes on already-baselined root.
+    const withNewChild = diffDirectoryStats(
+      ['/workspace', '/workspace/src', '/workspace/docs'],
+      {
+        '/workspace': { exists: true, modifiedAt: '2026-12-30T10:01:00Z' },
+        '/workspace/src': { exists: true, modifiedAt: '2026-12-30T10:00:00Z' },
+        '/workspace/docs': { exists: true, modifiedAt: '2026-12-30T10:01:00Z' },
+      },
+      known,
+    )
+    expect(withNewChild).toEqual({ changedPaths: ['/workspace'], deletedPaths: [] })
+    expect(known.get('/workspace/docs')).toBe('2026-12-30T10:01:00Z')
+
     // Unchanged mtimes produce zero invalidations.
     const unchanged = diffDirectoryStats(
       watched,
       {
-        '/workspace': { exists: true, modifiedAt: '2026-12-30T10:00:00Z' },
+        '/workspace': { exists: true, modifiedAt: '2026-12-30T10:01:00Z' },
         '/workspace/src': { exists: true, modifiedAt: '2026-12-30T10:00:00Z' },
       },
       known,
@@ -65,7 +78,7 @@ describe('use-file-sync helpers', () => {
     const modified = diffDirectoryStats(
       watched,
       {
-        '/workspace': { exists: true, modifiedAt: '2026-12-30T10:00:00Z' },
+        '/workspace': { exists: true, modifiedAt: '2026-12-30T10:01:00Z' },
         '/workspace/src': { exists: true, modifiedAt: '2026-12-30T10:05:00Z' },
       },
       known,
@@ -76,13 +89,28 @@ describe('use-file-sync helpers', () => {
     const deleted = diffDirectoryStats(
       watched,
       {
-        '/workspace': { exists: true, modifiedAt: '2026-12-30T10:00:00Z' },
+        '/workspace': { exists: true, modifiedAt: '2026-12-30T10:01:00Z' },
         '/workspace/src': { exists: false },
       },
       known,
     )
     expect(deleted.deletedPaths).toEqual(['/workspace/src'])
     expect(deleted.changedPaths).toEqual(['/workspace/src', '/workspace'])
+  })
+
+  it('flags newly watched paths served from older prefetch cache for background revalidation', () => {
+    const queries = new QueryClient()
+    queries.setQueryData(['files', 'term-1', '/workspace'], { path: '/workspace', entries: [] })
+    queries.setQueryData(['files', 'term-1', '/workspace/src'], {
+      path: '/workspace/src',
+      entries: [],
+    })
+    const known = new Map<string, string>([['/workspace', '2026-12-30T10:00:00Z']])
+    const now = Date.now() + 2_000
+
+    expect(
+      findUnbaselinedCachedPaths(queries, 'term-1', ['/workspace', '/workspace/src'], known, now),
+    ).toEqual(['/workspace/src'])
   })
 
   it('invalidates only targeted directory queries (including resolved "." alias) and removes deleted subtrees', () => {

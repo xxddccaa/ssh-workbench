@@ -391,6 +391,69 @@ describe('WebglPool', () => {
     pool.destroy()
   })
 
+  it('allows direct acquire() when suspendedForHidden becomes visible without focus, while keeping yieldedToPeer gated on focus', () => {
+    vi.useFakeTimers()
+    const bus = createChannelBus()
+    let visibility: DocumentVisibilityState = 'visible'
+    let focused = true
+    const hooks: { onVisChange?: () => void } = {}
+
+    const pool = new WebglPool({
+      tabId: 'tab-primary',
+      hideReleaseDelayMs: 1_000,
+      env: {
+        isWebgl2Supported: () => true,
+        getVisibilityState: () => visibility,
+        hasDocumentFocus: () => focused,
+        onVisibilityChange: (listener) => {
+          hooks.onVisChange = listener
+          return () => {
+            hooks.onVisChange = undefined
+          }
+        },
+        createBroadcastChannel: () => bus.createChannel(),
+      },
+    })
+
+    const peer = new WebglPool({
+      tabId: 'tab-peer',
+      env: {
+        isWebgl2Supported: () => true,
+        getVisibilityState: () => 'visible',
+        hasDocumentFocus: () => true,
+        createBroadcastChannel: () => bus.createChannel(),
+      },
+    })
+
+    const c1 = createClient('c1')
+    expect(pool.acquire(c1.client)).toBe(true)
+
+    // Hide long enough to set suspendedForHidden=true, then flip visibility without firing onVisChange.
+    visibility = 'hidden'
+    focused = false
+    hooks.onVisChange?.()
+    vi.advanceTimersByTime(1_000)
+    expect(pool.getStats().suspendedForHidden).toBe(true)
+
+    visibility = 'visible'
+    // Direct acquire() succeeds while visible even though focused is still false.
+    expect(pool.acquire(c1.client)).toBe(true)
+    expect(pool.getStats().suspendedForHidden).toBe(false)
+
+    // Now yield to peer while unfocused: direct acquire() must stay blocked until focused.
+    const peerClient = createClient('p1')
+    expect(peer.acquire(peerClient.client)).toBe(true)
+    expect(pool.getStats().yieldedToPeer).toBe(true)
+    expect(pool.acquire(c1.client)).toBe(false)
+
+    focused = true
+    expect(pool.acquire(c1.client)).toBe(true)
+    expect(pool.getStats().yieldedToPeer).toBe(false)
+
+    pool.destroy()
+    peer.destroy()
+  })
+
   it('coordinates across browser tabs via BroadcastChannel and restores when refocused', () => {
     const bus = createChannelBus()
     let tab1Visible: DocumentVisibilityState = 'visible'

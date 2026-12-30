@@ -45,6 +45,22 @@ function isFinished(status: TransferStatus) {
   return status === 'done' || status === 'error' || status === 'cancelled'
 }
 
+/**
+ * Returns the target directory plus every intermediate subdirectory created or
+ * updated when uploading `relativePath` into `directory`.
+ */
+export function affectedUploadDirectories(directory: string, relativePath: string): string[] {
+  const normalized =
+    directory === '/' ? '/' : directory.replace(/\/+$/, '') || '/'
+  const result: string[] = [normalized]
+  const base = normalized === '/' ? '' : normalized
+  const segments = relativePath.split('/').filter(Boolean)
+  for (let index = 0; index < segments.length - 1; index++) {
+    result.push(`${base}/${segments.slice(0, index + 1).join('/')}`)
+  }
+  return result
+}
+
 export function createTransferController(deps: TransferControllerDeps): TransferController {
   const jobs = new Map<string, TransferJob>()
   const waiting: string[] = []
@@ -223,13 +239,11 @@ export function useTransfers() {
       upload: uploadFile,
       onFilesChanged: () => undefined,
       onDirectoryChanged: (terminalID, directory, relativePath) => {
-        const affected = [directory]
-        const slash = relativePath.lastIndexOf('/')
-        if (slash > 0) {
-          const base = directory === '/' ? '' : directory.replace(/\/+$/, '')
-          affected.push(`${base}/${relativePath.slice(0, slash)}`)
-        }
-        invalidateDirectoryPaths(queries, terminalID, affected)
+        invalidateDirectoryPaths(
+          queries,
+          terminalID,
+          affectedUploadDirectories(directory, relativePath),
+        )
       },
       onChange: setTransfers,
     }),

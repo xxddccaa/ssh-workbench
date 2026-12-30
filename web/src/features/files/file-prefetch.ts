@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { api } from '../../shared/api/client'
 import type { BatchListResponse, FileEntry } from '../../shared/api/types'
@@ -55,7 +55,7 @@ export function selectPrefetchDirectories(
     hidden: boolean
     limit?: number
     isFresh: (path: string) => boolean
-    inFlight?: ReadonlySet<string>
+    inFlight?: ReadonlySet<string> | ReadonlyMap<string, unknown>
   },
 ): string[] {
   const limit = Math.max(0, options.limit ?? PREFETCH_MAX_DIRS)
@@ -91,15 +91,45 @@ export async function prefetchSubdirectories({
   ) => Promise<BatchListResponse>
 }): Promise<number> {
   if (paths.length === 0 || signal?.aborted) return 0
+
+  // Snapshot each path's cache generation before issuing the batch so a slow
+  // batch response never overwrites a newer explicit fetch or invalidation.
+  const before = new Map<string, { updatedAt: number; updateCount: number; hadData: boolean }>()
+  for (const dirPath of paths) {
+    const state = queries.getQueryState(['files', terminalID, dirPath])
+    before.set(dirPath, {
+      updatedAt: state?.dataUpdatedAt ?? 0,
+      updateCount: state?.dataUpdateCount ?? 0,
+      hadData: Boolean(state?.data),
+    })
+  }
+
   try {
     const result = await fetchBatch(terminalID, paths, signal)
     if (signal?.aborted) return 0
+    let written = 0
     for (const listing of result.listings) {
-      if (listing.path) {
-        queries.setQueryData(['files', terminalID, listing.path], listing)
+      if (!listing.path) continue
+      const snapshot = before.get(listing.path)
+      const current = queries.getQueryState(['files', terminalID, listing.path])
+      if (current) {
+        if (current.fetchStatus === 'fetching') continue
+        if (current.isInvalidated) continue
+        if (
+          snapshot &&
+          (current.dataUpdatedAt > snapshot.updatedAt ||
+            current.dataUpdateCount > snapshot.updateCount)
+        ) {
+          continue
+        }
+      } else if (snapshot?.hadData) {
+        // Cache entry was explicitly removed (e.g. deleted subtree) while batch was in flight.
+        continue
       }
+      queries.setQueryData(['files', terminalID, listing.path], listing)
+      written++
     }
-    return result.listings.length
+    return written
   } catch {
     // Prefetch is strictly opportunistic; errors are surfaced only if the user explicitly expands the folder.
     return 0
@@ -127,19 +157,43 @@ export function usePrefetchSubdirectories(
   enabled: boolean,
 ) {
   const queries = useQueryClient()
-  const inFlightRef = useRef<Set<string>>(new Set())
+  const inFlightRef = useRef<Map<string, number>>(new Map())
+  const batchSeqRef = useRef(0)
 
-  useEffect(() => {
-    if (!enabled || !terminalID || entries.length === 0) return
-    const candidates = selectPrefetchDirectories(entries, {
+  // Derive a stable key of expandable non-heavy directory paths so unrelated
+  // re-renders (e.g. gitStatus arriving) do not abort an active prefetch batch.
+  const candidatePaths = useMemo(() => {
+    if (!enabled || !terminalID || entries.length === 0) return [] as string[]
+    return selectPrefetchDirectories(entries, {
       hidden,
       limit: PREFETCH_MAX_DIRS,
-      inFlight: inFlightRef.current,
-      isFresh: (dirPath) => isDirectoryCacheFresh(queries, terminalID, dirPath),
+      isFresh: () => false,
     })
+  }, [enabled, terminalID, entries, hidden])
+  const candidateKey = candidatePaths.join('\0')
+  const candidatePathsRef = useRef(candidatePaths)
+  candidatePathsRef.current = candidatePaths
+
+  useEffect(() => {
+    if (!enabled || !terminalID || !candidateKey) return
+    const candidates = candidatePathsRef.current.filter(
+      (dirPath) =>
+        !inFlightRef.current.has(dirPath) && !isDirectoryCacheFresh(queries, terminalID, dirPath),
+    )
     if (candidates.length === 0) return
 
     const controller = new AbortController()
+    const batchId = ++batchSeqRef.current
+    let claimedPaths: string[] = []
+
+    const releaseClaimed = () => {
+      for (const dirPath of claimedPaths) {
+        if (inFlightRef.current.get(dirPath) === batchId) {
+          inFlightRef.current.delete(dirPath)
+        }
+      }
+    }
+
     const cancelSchedule = scheduleIdle(() => {
       if (controller.signal.aborted) return
       const pending = candidates.filter(
@@ -147,20 +201,20 @@ export function usePrefetchSubdirectories(
           !inFlightRef.current.has(dirPath) && !isDirectoryCacheFresh(queries, terminalID, dirPath),
       )
       if (pending.length === 0) return
-      for (const dirPath of pending) inFlightRef.current.add(dirPath)
+      claimedPaths = pending
+      for (const dirPath of pending) inFlightRef.current.set(dirPath, batchId)
       void prefetchSubdirectories({
         queries,
         terminalID,
         paths: pending,
         signal: controller.signal,
-      }).finally(() => {
-        for (const dirPath of pending) inFlightRef.current.delete(dirPath)
-      })
+      }).finally(releaseClaimed)
     })
 
     return () => {
       cancelSchedule()
+      releaseClaimed()
       controller.abort()
     }
-  }, [queries, terminalID, entries, hidden, enabled])
+  }, [queries, terminalID, candidateKey, enabled])
 }

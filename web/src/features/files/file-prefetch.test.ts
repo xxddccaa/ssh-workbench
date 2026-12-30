@@ -113,4 +113,42 @@ describe('file-prefetch', () => {
     })
     expect(countErr).toBe(0)
   })
+
+  it('does not overwrite newer cache entries updated or invalidated while batch prefetch is in flight', async () => {
+    const queries = new QueryClient()
+    const oldSrc: FileListing = {
+      path: '/workspace/src',
+      entries: [makeEntry({ name: 'old.ts', path: '/workspace/src/old.ts', directory: false })],
+    }
+    const newerSrc: FileListing = {
+      path: '/workspace/src',
+      entries: [makeEntry({ name: 'new.ts', path: '/workspace/src/new.ts', directory: false })],
+    }
+    const docsListing: FileListing = {
+      path: '/workspace/docs',
+      entries: [makeEntry({ name: 'guide.md', path: '/workspace/docs/guide.md', directory: false })],
+    }
+    queries.setQueryData(['files', 'term-1', '/workspace/src'], oldSrc)
+
+    let releaseBatch!: (resp: { listings: FileListing[] }) => void
+    const batchPromise = prefetchSubdirectories({
+      queries,
+      terminalID: 'term-1',
+      paths: ['/workspace/src', '/workspace/docs'],
+      fetchBatch: () =>
+        new Promise((resolve) => {
+          releaseBatch = resolve
+        }),
+    })
+
+    // Simulate a faster explicit hover/click fetch updating /workspace/src while batch is in flight.
+    queries.setQueryData(['files', 'term-1', '/workspace/src'], newerSrc)
+
+    releaseBatch({ listings: [oldSrc, docsListing] })
+    const written = await batchPromise
+
+    expect(written).toBe(1)
+    expect(queries.getQueryData(['files', 'term-1', '/workspace/src'])).toEqual(newerSrc)
+    expect(queries.getQueryData(['files', 'term-1', '/workspace/docs'])).toEqual(docsListing)
+  })
 })

@@ -417,4 +417,21 @@ func TestFileBatchListStatDirsAndCanonicalList(test *testing.T) {
 	if statResp1.Stats["/missing"].Exists {
 		test.Fatalf("expected /missing exists=false, got %+v", statResp1.Stats["/missing"])
 	}
+
+	// 4. Boundary check: max valid path count with max-length paths and JSON quotes is accepted by decode.
+	maxStatPaths := make([]string, 64)
+	for i := range maxStatPaths {
+		maxStatPaths[i] = "/" + fmt.Sprintf("%02d-", i) + strings.Repeat("a", 4090)
+	}
+	fixture.call("POST", "/api/v1/terminals/"+terminal.ID+"/files/stat-dirs", map[string]any{
+		"paths": maxStatPaths,
+	}, 200)
+
+	maxBatchPaths := make([]string, 24)
+	for i := range maxBatchPaths {
+		maxBatchPaths[i] = "/" + fmt.Sprintf("%02d-", i) + strings.Repeat(`"`, 4090)
+	}
+	fixture.call("POST", "/api/v1/terminals/"+terminal.ID+"/files/batch-list", map[string]any{
+		"paths": maxBatchPaths,
+	}, 200)
 }

@@ -27,6 +27,7 @@ const ArchiveLimit = 4 * 1024 * 1024 * 1024
 const TreeEntryLimit = 10000
 const TreeDepthLimit = 32
 const controlIdleTTL = 60 * time.Second
+const controlCancelGrace = 250 * time.Millisecond
 const (
 	controlSlotLimit       = 12
 	gitStatusSlotLimit     = 4
@@ -94,6 +95,7 @@ type Usage struct {
 type sharedControl struct {
 	owner   string
 	remote  Remote
+	gen     uint64
 	refs    int
 	evicted bool
 	closed  bool
@@ -101,9 +103,11 @@ type sharedControl struct {
 }
 
 type controlDial struct {
-	owner string
-	done  chan struct{}
-	err   error
+	owner  string
+	gen    uint64
+	cancel context.CancelFunc
+	done   chan struct{}
+	err    error
 }
 
 type Service struct {
@@ -119,6 +123,7 @@ type Service struct {
 	poolMu         sync.Mutex
 	controls       map[string]*sharedControl
 	dialing        map[string]*controlDial
+	gen            map[string]uint64
 	closed         bool
 }
 
@@ -141,13 +146,22 @@ func NewWithGitProber(connector Connector, prober GitProber, targets TargetSourc
 		closeCancel:    closeCancel,
 		controls:       make(map[string]*sharedControl),
 		dialing:        make(map[string]*controlDial),
+		gen:            make(map[string]uint64),
 	}
 }
 
-// EvictTerminal closes and removes any cached SFTP control connection for
-// terminalID (called when the terminal session closes).
+// EvictTerminal closes and removes any cached or in-flight SFTP control
+// connection for terminalID (called when the terminal session closes).
 func (service *Service) EvictTerminal(terminalID string) {
 	service.poolMu.Lock()
+	if service.gen == nil {
+		service.gen = make(map[string]uint64)
+	}
+	service.gen[terminalID]++
+	if inflight := service.dialing[terminalID]; inflight != nil {
+		delete(service.dialing, terminalID)
+		inflight.cancel()
+	}
 	entry := service.controls[terminalID]
 	var toClose Remote
 	if entry != nil {
@@ -175,6 +189,10 @@ func (service *Service) Close() {
 	}
 	service.poolMu.Lock()
 	service.closed = true
+	for terminalID, inflight := range service.dialing {
+		delete(service.dialing, terminalID)
+		inflight.cancel()
+	}
 	entries := service.controls
 	service.controls = make(map[string]*sharedControl)
 	var toClose []Remote
@@ -195,13 +213,60 @@ func (service *Service) Close() {
 	}
 }
 
-func (service *Service) dialControlRemote(ctx context.Context, target connections.Target) (Remote, error) {
-	dialContext, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	if controlConn, ok := service.connector.(ControlConnector); ok {
-		return controlConn.OpenControlFiles(dialContext, target)
+func (service *Service) baseCloseCtx() context.Context {
+	if service.closeCtx != nil {
+		return service.closeCtx
 	}
-	return service.connector.OpenFiles(dialContext, target)
+	return context.Background()
+}
+
+// armIdleTimerLocked schedules idle cleanup for an unused control entry.
+// Caller must hold service.poolMu.
+func (service *Service) armIdleTimerLocked(terminalID string, entry *sharedControl) {
+	if entry.timer != nil {
+		entry.timer.Stop()
+	}
+	entry.timer = time.AfterFunc(controlIdleTTL, func() {
+		var expired Remote
+		service.poolMu.Lock()
+		if service.controls[terminalID] == entry && entry.refs == 0 {
+			delete(service.controls, terminalID)
+			entry.evicted = true
+			entry.timer = nil
+			if !entry.closed {
+				entry.closed = true
+				expired = entry.remote
+			}
+		}
+		service.poolMu.Unlock()
+		if expired != nil {
+			_ = expired.Close()
+		}
+	})
+}
+
+// evictControlEntry immediately removes and closes a specific control entry
+// (e.g. when a non-cancellable SFTP call stalls past deadline or hits a
+// transport error), without affecting any newer entry installed for terminalID.
+func (service *Service) evictControlEntry(terminalID string, entry *sharedControl) {
+	var toClose Remote
+	service.poolMu.Lock()
+	entry.evicted = true
+	if service.controls[terminalID] == entry {
+		delete(service.controls, terminalID)
+	}
+	if entry.timer != nil {
+		entry.timer.Stop()
+		entry.timer = nil
+	}
+	if !entry.closed {
+		entry.closed = true
+		toClose = entry.remote
+	}
+	service.poolMu.Unlock()
+	if toClose != nil {
+		_ = toClose.Close()
+	}
 }
 
 func (service *Service) releaseSharedControl(owner, terminalID string, entry *sharedControl, healthy bool) {
@@ -244,7 +309,7 @@ func (service *Service) releaseSharedControl(owner, terminalID string, entry *sh
 	}
 
 	if _, aliveErr := service.targets.Target(owner, terminalID); aliveErr != nil {
-		service.EvictTerminal(terminalID)
+		service.evictControlEntry(terminalID, entry)
 		return
 	}
 
@@ -262,33 +327,14 @@ func (service *Service) releaseSharedControl(owner, terminalID string, entry *sh
 		return
 	}
 	if entry.refs == 0 {
-		if entry.timer != nil {
-			entry.timer.Stop()
-		}
-		entry.timer = time.AfterFunc(controlIdleTTL, func() {
-			var expired Remote
-			service.poolMu.Lock()
-			if service.controls[terminalID] == entry && entry.refs == 0 {
-				delete(service.controls, terminalID)
-				entry.evicted = true
-				entry.timer = nil
-				if !entry.closed {
-					entry.closed = true
-					expired = entry.remote
-				}
-			}
-			service.poolMu.Unlock()
-			if expired != nil {
-				_ = expired.Close()
-			}
-		})
+		service.armIdleTimerLocked(terminalID, entry)
 	}
 	service.poolMu.Unlock()
 
 	// Re-check liveness after arming the idle timer to close any TOCTOU window
 	// with a concurrent EvictTerminal during terminal close/logout.
 	if _, stillAliveErr := service.targets.Target(owner, terminalID); stillAliveErr != nil {
-		service.EvictTerminal(terminalID)
+		service.evictControlEntry(terminalID, entry)
 	}
 }
 
@@ -306,18 +352,74 @@ func isTransportHealthy(err error) bool {
 	return false
 }
 
-// withControl borrows a per-terminal idle SFTP client (opening a fresh one on
-// miss) for short metadata/document operations so expanding file trees or
-// clicking Quick Peek does not re-handshake SSH on every call. Bulk transfers
-// (Download, Archive via open; Upload via openDedicated) continue using dedicated connections.
+// withControl borrows a per-terminal multiplexed SFTP control client (opening a
+// singleflight-deduplicated one on miss) for short metadata/document operations
+// so expanding file trees, batch prefetches, or Quick Peek do not re-handshake
+// SSH on every call. Bulk transfers (Download, Archive via open; Upload via
+// openDedicated) continue using dedicated connections.
 func (service *Service) withControl(ctx context.Context, owner, terminalID string, retryOnDrop bool, fn func(Remote) error) error {
 	for attempt := 0; attempt < 2; attempt++ {
-		remote, release, reused, err := service.openControl(ctx, owner, terminalID, attempt == 0)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Always pass allowReuse=true so concurrent retries after a shared
+		// drop coalesce through singleflight instead of redialing N times:
+		// the broken entry has already been evicted by release(false).
+		entry, release, reused, err := service.borrowControl(ctx, owner, terminalID, true)
 		if err != nil {
 			return err
 		}
-		err = fn(remote)
-		healthy := ctx.Err() == nil && isTransportHealthy(err)
+		if err := ctx.Err(); err != nil {
+			release(true)
+			return err
+		}
+
+		// Watch for deadline expiration or stuck non-cancellable SFTP calls
+		// (e.g. Stat / RealPath). Context-aware calls (ReadDirContext) exit
+		// promptly on cancel and keep the shared control connection alive;
+		// stalled calls are unblocked by evicting and closing the hung entry.
+		done := make(chan struct{})
+		watchdogDone := make(chan struct{})
+		var watchdogEvicted bool
+		go func() {
+			defer close(watchdogDone)
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				if errors.Is(ctx.Err(), context.Canceled) {
+					grace := time.NewTimer(controlCancelGrace)
+					defer grace.Stop()
+					select {
+					case <-done:
+						return
+					case <-grace.C:
+					}
+				}
+				watchdogEvicted = true
+				service.evictControlEntry(terminalID, entry)
+			}
+		}()
+
+		err = fn(entry.remote)
+		close(done)
+		<-watchdogDone
+
+		healthy := false
+		if !watchdogEvicted {
+			switch {
+			case err == nil:
+				healthy = true
+			case errors.Is(err, context.Canceled):
+				// Clean caller cancellation (e.g. aborted directory prefetch)
+				// does not indicate a broken SFTP transport.
+				healthy = true
+			case errors.Is(err, context.DeadlineExceeded):
+				healthy = false
+			default:
+				healthy = isTransportHealthy(err)
+			}
+		}
 		release(healthy)
 		if err == nil || !reused || !retryOnDrop || healthy || ctx.Err() != nil {
 			return err
@@ -407,6 +509,14 @@ func (service *Service) openDedicated(ctx context.Context, owner, terminalID str
 }
 
 func (service *Service) openControl(ctx context.Context, owner, terminalID string, allowReuse bool) (Remote, func(healthy bool), bool, error) {
+	entry, release, reused, err := service.borrowControl(ctx, owner, terminalID, allowReuse)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return entry.remote, release, reused, nil
+}
+
+func (service *Service) borrowControl(ctx context.Context, owner, terminalID string, allowReuse bool) (*sharedControl, func(healthy bool), bool, error) {
 	releaseSlot, err := acquireSlot(ctx, service.controlSlots)
 	if err != nil {
 		return nil, nil, false, err
@@ -421,9 +531,16 @@ func (service *Service) openControl(ctx context.Context, owner, terminalID strin
 	reused := false
 
 	for entry == nil {
+		if err := ctx.Err(); err != nil {
+			releaseSlot()
+			return nil, nil, false, err
+		}
+
 		var closeStale Remote
 		var waitDial *controlDial
-		var myDial *controlDial
+		var startDial *controlDial
+		var dialCtx context.Context
+		var directGen uint64
 
 		service.poolMu.Lock()
 		if service.closed {
@@ -437,6 +554,11 @@ func (service *Service) openControl(ctx context.Context, owner, terminalID strin
 		if service.dialing == nil {
 			service.dialing = make(map[string]*controlDial)
 		}
+		if service.gen == nil {
+			service.gen = make(map[string]uint64)
+		}
+		directGen = service.gen[terminalID]
+
 		if allowReuse {
 			if existing := service.controls[terminalID]; existing != nil && !existing.evicted && !existing.closed {
 				if existing.owner == owner {
@@ -465,8 +587,16 @@ func (service *Service) openControl(ctx context.Context, owner, terminalID strin
 			if inflight := service.dialing[terminalID]; inflight != nil && inflight.owner == owner {
 				waitDial = inflight
 			} else {
-				myDial = &controlDial{owner: owner, done: make(chan struct{})}
-				service.dialing[terminalID] = myDial
+				var dialCancel context.CancelFunc
+				dialCtx, dialCancel = context.WithTimeout(service.baseCloseCtx(), 20*time.Second)
+				startDial = &controlDial{
+					owner:  owner,
+					gen:    directGen,
+					cancel: dialCancel,
+					done:   make(chan struct{}),
+				}
+				service.dialing[terminalID] = startDial
+				waitDial = startDial
 			}
 		}
 		service.poolMu.Unlock()
@@ -475,9 +605,56 @@ func (service *Service) openControl(ctx context.Context, owner, terminalID strin
 			_ = closeStale.Close()
 		}
 
+		if startDial != nil {
+			go func(d *controlDial, dCtx context.Context) {
+				defer d.cancel()
+				remote, dialErr := service.dialRemote(dCtx, target)
+				targetAlive := false
+				if dialErr == nil {
+					_, aliveErr := service.targets.Target(owner, terminalID)
+					targetAlive = aliveErr == nil
+					if !targetAlive {
+						dialErr = aliveErr
+					}
+				}
+				var discard Remote
+				service.poolMu.Lock()
+				if service.dialing[terminalID] == d {
+					delete(service.dialing, terminalID)
+				}
+				if dialErr != nil {
+					d.err = dialErr
+					if remote != nil {
+						discard = remote
+					}
+				} else if service.closed {
+					d.err = fault.New(503, "service_closed", "文件服务已关闭。")
+					discard = remote
+				} else if service.gen[terminalID] != d.gen {
+					d.err = fault.New(409, "terminal_closed", "终端连接已关闭。")
+					discard = remote
+				} else if existing := service.controls[terminalID]; existing == nil || existing.evicted || existing.closed {
+					fresh := &sharedControl{owner: owner, remote: remote, gen: d.gen, refs: 0}
+					service.controls[terminalID] = fresh
+					service.armIdleTimerLocked(terminalID, fresh)
+				} else {
+					discard = remote
+				}
+				close(d.done)
+				service.poolMu.Unlock()
+				if discard != nil {
+					_ = discard.Close()
+				}
+			}(startDial, dialCtx)
+		}
+
 		if waitDial != nil {
 			select {
 			case <-waitDial.done:
+				if err := ctx.Err(); err != nil {
+					releaseSlot()
+					return nil, nil, false, err
+				}
 				if waitDial.err != nil {
 					releaseSlot()
 					return nil, nil, false, waitDial.err
@@ -489,84 +666,66 @@ func (service *Service) openControl(ctx context.Context, owner, terminalID strin
 			}
 		}
 
-		// Dial a fresh control SFTP connection. For shared singleflight dials,
-		// tie cancellation to the service lifecycle so one caller aborting does
-		// not poison concurrent waiters; for direct (!allowReuse) dials, bind
-		// directly to caller ctx.
-		dialBase := ctx
-		if myDial != nil && service.closeCtx != nil {
-			dialBase = service.closeCtx
-		}
-		remote, dialErr := service.dialControlRemote(dialBase, target)
+		// Direct (!allowReuse) dial path.
+		remote, dialErr := service.dialRemote(ctx, target)
 		if dialErr != nil {
-			if myDial != nil {
-				service.poolMu.Lock()
-				myDial.err = dialErr
-				if service.dialing[terminalID] == myDial {
-					delete(service.dialing, terminalID)
-				}
-				close(myDial.done)
-				service.poolMu.Unlock()
-			}
 			releaseSlot()
 			return nil, nil, false, dialErr
 		}
+		if err := ctx.Err(); err != nil {
+			_ = remote.Close()
+			releaseSlot()
+			return nil, nil, false, err
+		}
+		if _, aliveErr := service.targets.Target(owner, terminalID); aliveErr != nil {
+			_ = remote.Close()
+			releaseSlot()
+			return nil, nil, false, aliveErr
+		}
 
-		fresh := &sharedControl{owner: owner, remote: remote, refs: 1}
+		fresh := &sharedControl{owner: owner, remote: remote, gen: directGen, refs: 1}
 		var discardRemote Remote
+		rejectedErr := error(nil)
 		service.poolMu.Lock()
 		if service.closed {
 			fresh.evicted = true
 			fresh.closed = true
 			discardRemote = remote
-		} else if existing := service.controls[terminalID]; existing == nil || existing.evicted || existing.closed {
-			service.controls[terminalID] = fresh
-		} else if !allowReuse {
-			// Replace stale entry when caller explicitly requested a fresh dial.
-			existing.evicted = true
-			if existing.timer != nil {
-				existing.timer.Stop()
-				existing.timer = nil
-			}
-			if existing.refs == 0 && !existing.closed {
-				existing.closed = true
-				discardRemote = existing.remote
-			}
-			service.controls[terminalID] = fresh
-		} else {
-			// Another goroutine installed a healthy entry concurrently; use it.
-			if existing.timer != nil {
-				existing.timer.Stop()
-				existing.timer = nil
-			}
-			existing.refs++
-			entry = existing
-			reused = true
+			rejectedErr = fault.New(503, "service_closed", "文件服务已关闭。")
+		} else if service.gen[terminalID] != directGen {
+			fresh.evicted = true
+			fresh.closed = true
 			discardRemote = remote
-		}
-		if myDial != nil {
-			if service.dialing[terminalID] == myDial {
-				delete(service.dialing, terminalID)
+			rejectedErr = fault.New(409, "terminal_closed", "终端连接已关闭。")
+		} else {
+			if existing := service.controls[terminalID]; existing != nil && !existing.evicted && !existing.closed {
+				existing.evicted = true
+				if existing.timer != nil {
+					existing.timer.Stop()
+					existing.timer = nil
+				}
+				if existing.refs == 0 {
+					existing.closed = true
+					discardRemote = existing.remote
+				}
 			}
-			close(myDial.done)
+			service.controls[terminalID] = fresh
+			entry = fresh
+			reused = false
 		}
 		service.poolMu.Unlock()
 
 		if discardRemote != nil {
 			_ = discardRemote.Close()
 		}
-		if fresh.closed {
+		if rejectedErr != nil {
 			releaseSlot()
-			return nil, nil, false, fault.New(503, "service_closed", "文件服务已关闭。")
-		}
-		if entry == nil {
-			entry = fresh
-			reused = false
+			return nil, nil, false, rejectedErr
 		}
 	}
 
 	var once sync.Once
-	return entry.remote, func(healthy bool) {
+	return entry, func(healthy bool) {
 		once.Do(func() {
 			releaseSlot()
 			service.releaseSharedControl(owner, terminalID, entry, healthy)
@@ -619,6 +778,9 @@ func readDirectoryListing(ctx context.Context, remote Remote, directory string, 
 	}
 	items, err := remote.ReadDir(ctx, canonical)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return Listing{}, err
+		}
 		return Listing{}, FileError(err)
 	}
 	if len(items) > 10000 {
@@ -666,7 +828,10 @@ func (service *Service) ListWithOptions(ctx context.Context, owner, terminalID, 
 		listing = result
 		return nil
 	})
-	return listing, err
+	if err != nil {
+		return Listing{}, FileError(err)
+	}
+	return listing, nil
 }
 
 func normalizeUniquePaths(paths []string, limit int) ([]string, error) {
@@ -715,23 +880,23 @@ func (service *Service) BatchList(ctx context.Context, owner, terminalID string,
 		batchCtx, cancelBatch := context.WithCancel(ctx)
 		defer cancelBatch()
 
+	dispatchBatch:
 		for index, targetPath := range unique {
 			if batchCtx.Err() != nil {
-				break
+				break dispatchBatch
 			}
 			select {
 			case sem <- struct{}{}:
 			case <-batchCtx.Done():
-				break
-			}
-			if batchCtx.Err() != nil {
-				<-sem
-				break
+				break dispatchBatch
 			}
 			wg.Add(1)
 			go func(idx int, dir string) {
 				defer wg.Done()
 				defer func() { <-sem }()
+				if batchCtx.Err() != nil {
+					return
+				}
 				dirCtx, cancelDir := context.WithTimeout(batchCtx, batchListPerDirTimeout)
 				defer cancelDir()
 
@@ -744,7 +909,7 @@ func (service *Service) BatchList(ctx context.Context, owner, terminalID string,
 				if batchCtx.Err() != nil {
 					return
 				}
-				if errors.Is(listErr, context.DeadlineExceeded) && ctx.Err() == nil {
+				if errors.Is(listErr, context.DeadlineExceeded) || errors.Is(dirCtx.Err(), context.DeadlineExceeded) {
 					outcomes[idx] = itemResult{errMsg: "目录读取超时"}
 					return
 				}
@@ -782,7 +947,7 @@ func (service *Service) BatchList(ctx context.Context, owner, terminalID string,
 		return nil
 	})
 	if err != nil {
-		return BatchListResult{}, err
+		return BatchListResult{}, FileError(err)
 	}
 	return result, nil
 }
@@ -806,23 +971,23 @@ func (service *Service) StatDirs(ctx context.Context, owner, terminalID string, 
 		batchCtx, cancelBatch := context.WithCancel(ctx)
 		defer cancelBatch()
 
+	dispatchStat:
 		for _, targetPath := range unique {
 			if batchCtx.Err() != nil {
-				break
+				break dispatchStat
 			}
 			select {
 			case sem <- struct{}{}:
 			case <-batchCtx.Done():
-				break
-			}
-			if batchCtx.Err() != nil {
-				<-sem
-				break
+				break dispatchStat
 			}
 			wg.Add(1)
 			go func(dir string) {
 				defer wg.Done()
 				defer func() { <-sem }()
+				if batchCtx.Err() != nil {
+					return
+				}
 				info, statErr := remote.Stat(dir)
 				if statErr == nil {
 					var entry DirStat
@@ -861,7 +1026,7 @@ func (service *Service) StatDirs(ctx context.Context, owner, terminalID string, 
 		return nil
 	})
 	if err != nil {
-		return StatDirsResult{}, err
+		return StatDirsResult{}, FileError(err)
 	}
 	return result, nil
 }

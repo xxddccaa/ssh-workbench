@@ -29,14 +29,6 @@ type Connector interface {
 	OpenFiles(context.Context, connections.Target) (Remote, error)
 }
 
-// ControlConnector is an optional interface implemented by transports that can
-// open a lightweight multiplexed SFTP control channel on an existing terminal
-// SSH connection without re-handshaking TCP/SSH. Bulk transfers continue using
-// Connector.OpenFiles on dedicated connections.
-type ControlConnector interface {
-	OpenControlFiles(context.Context, connections.Target) (Remote, error)
-}
-
 type GitProbeResult struct {
 	IsRepo    bool
 	RepoRoot  string

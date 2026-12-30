@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { api } from '../../shared/api/client'
 import type { DirStat } from '../../shared/api/types'
@@ -8,6 +8,7 @@ export const FILE_SYNC_HEARTBEAT_MS = 10_000
 export const FILE_SYNC_FOCUS_THROTTLE_MS = 3_000
 export const FILE_SYNC_COMMAND_DEBOUNCE_MS = 1_200
 export const FILE_SYNC_BASELINE_DELAY_MS = 350
+export const FILE_SYNC_PREFETCH_REVALIDATE_AGE_MS = 500
 export const FILE_SYNC_MAX_WATCHED_DIRS = 64
 
 function isSameOrChildPath(candidate: string, root: string): boolean {
@@ -43,13 +44,14 @@ export function collectWatchedPaths(
 /**
  * Compares freshly fetched directory mtimes against the last known snapshot and
  * returns only paths whose mtime changed (or disappeared), mutating
- * `knownModTimes` in place and pruning unwatched keys.
+ * `knownModTimes` in place and pruning unwatched keys. Paths without a prior
+ * baseline record their first signature without reporting a spurious change,
+ * while already-baselined paths are always compared.
  */
 export function diffDirectoryStats(
   watchedPaths: readonly string[],
   stats: Record<string, DirStat>,
   knownModTimes: Map<string, string>,
-  options?: { baselineOnly?: boolean },
 ): { changedPaths: string[]; deletedPaths: string[] } {
   const watchedSet = new Set(watchedPaths)
   for (const existingKey of Array.from(knownModTimes.keys())) {
@@ -58,7 +60,6 @@ export function diffDirectoryStats(
 
   const changed = new Set<string>()
   const deleted: string[] = []
-  const baselineOnly = Boolean(options?.baselineOnly)
 
   for (const dirPath of watchedPaths) {
     const stat = stats[dirPath]
@@ -67,7 +68,7 @@ export function diffDirectoryStats(
     const prevSignature = knownModTimes.get(dirPath)
     knownModTimes.set(dirPath, nextSignature)
 
-    if (baselineOnly || prevSignature === undefined) continue
+    if (prevSignature === undefined) continue
     if (prevSignature !== nextSignature) {
       changed.add(dirPath)
       if (!stat.exists) {
@@ -81,6 +82,32 @@ export function diffDirectoryStats(
   }
 
   return { changedPaths: Array.from(changed), deletedPaths: deleted }
+}
+
+/**
+ * Finds newly watched directories that do not yet have an mtime baseline and
+ * are displaying a cached listing fetched earlier (e.g. from background
+ * second-level prefetch), so we can silently revalidate them in the background
+ * without losing instant cache expansion.
+ */
+export function findUnbaselinedCachedPaths(
+  queries: QueryClient,
+  terminalID: string,
+  watchedPaths: readonly string[],
+  knownModTimes: ReadonlyMap<string, string>,
+  now = Date.now(),
+  minAgeMs = FILE_SYNC_PREFETCH_REVALIDATE_AGE_MS,
+): string[] {
+  const toRevalidate: string[] = []
+  for (const dirPath of watchedPaths) {
+    if (knownModTimes.has(dirPath)) continue
+    const state = queries.getQueryState(['files', terminalID, dirPath])
+    if (!state?.data || state.fetchStatus === 'fetching') continue
+    if (now - state.dataUpdatedAt >= minAgeMs) {
+      toRevalidate.push(dirPath)
+    }
+  }
+  return toRevalidate
 }
 
 /**
@@ -152,6 +179,7 @@ export function useFileSync({
   onDeletedPaths?: (paths: string[]) => void
 }) {
   const queries = useQueryClient()
+  const [baselineEpoch, setBaselineEpoch] = useState(0)
   const knownModTimesRef = useRef<Map<string, string>>(new Map())
   const inFlightRef = useRef<AbortController | null>(null)
   const lastProbeAtRef = useRef(0)
@@ -166,6 +194,7 @@ export function useFileSync({
   const resetBaseline = useCallback(() => {
     knownModTimesRef.current.clear()
     lastProbeAtRef.current = 0
+    setBaselineEpoch((epoch) => epoch + 1)
   }, [])
 
   // Clear tracked mtimes when switching terminal sessions.
@@ -179,7 +208,7 @@ export function useFileSync({
   }, [terminalID])
 
   const runProbe = useCallback(
-    async (options?: { baselineOnly?: boolean; minGapMs?: number; force?: boolean }) => {
+    async (options?: { minGapMs?: number; force?: boolean; revalidateUnbaselined?: boolean }) => {
       if (!enabled || !terminalID) return
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
       const paths = watchedPathsRef.current
@@ -189,6 +218,10 @@ export function useFileSync({
       const minGap = options?.minGapMs ?? 0
       if (!options?.force && minGap > 0 && now - lastProbeAtRef.current < minGap) return
       if (inFlightRef.current) return
+
+      const unbaselinedStale = options?.revalidateUnbaselined
+        ? findUnbaselinedCachedPaths(queries, terminalID, paths, knownModTimesRef.current, now)
+        : []
 
       const controller = new AbortController()
       inFlightRef.current = controller
@@ -200,15 +233,18 @@ export function useFileSync({
           paths,
           response.stats,
           knownModTimesRef.current,
-          { baselineOnly: options?.baselineOnly },
         )
         if (deletedPaths.length > 0) {
           onDeletedRef.current?.(deletedPaths)
         }
-        if (changedPaths.length > 0) {
-          invalidateDirectoryPaths(queries, terminalID, changedPaths, {
+        const toInvalidate = new Set<string>(changedPaths)
+        for (const stalePath of unbaselinedStale) {
+          if (!deletedPaths.includes(stalePath)) toInvalidate.add(stalePath)
+        }
+        if (toInvalidate.size > 0) {
+          invalidateDirectoryPaths(queries, terminalID, toInvalidate, {
             removeSubtrees: deletedPaths,
-            includeGitStatus: true,
+            includeGitStatus: changedPaths.length > 0,
           })
         }
       } catch {
@@ -222,7 +258,8 @@ export function useFileSync({
     [enabled, terminalID, queries],
   )
 
-  // Seed baseline mtimes shortly after root loads or new branches expand.
+  // Seed baseline mtimes shortly after root loads, new branches expand, or manual refresh resets baselines.
+  // Already-baselined paths still compare normally so existing changes are never swallowed.
   useEffect(() => {
     if (!enabled || !currentDir) return
     const missingBaseline = watchedPathsRef.current.some(
@@ -230,10 +267,10 @@ export function useFileSync({
     )
     if (!missingBaseline) return
     const timer = window.setTimeout(() => {
-      void runProbe({ baselineOnly: true, force: true })
+      void runProbe({ force: true, revalidateUnbaselined: true })
     }, FILE_SYNC_BASELINE_DELAY_MS)
     return () => window.clearTimeout(timer)
-  }, [enabled, currentDir, watchedKey, runProbe])
+  }, [enabled, currentDir, watchedKey, baselineEpoch, runProbe])
 
   // Trigger 1: Window visibility restore & focus return (throttled).
   useEffect(() => {
@@ -252,6 +289,8 @@ export function useFileSync({
   }, [enabled, currentDir, runProbe])
 
   // Trigger 2: Terminal command Enter / OSC 7 directory report (debounced).
+  // Also refreshes current root & git-status on command submission so in-place
+  // file edits or git index changes that leave directory mtime intact still update.
   const lastActivityRef = useRef(terminalActivity)
   const lastCwdRef = useRef(cwd)
   useEffect(() => {
@@ -262,9 +301,12 @@ export function useFileSync({
     if (!enabled || !currentDir || (!activityChanged && !cwdChanged)) return
     const timer = window.setTimeout(() => {
       void runProbe({ minGapMs: 800 })
+      if (activityChanged && document.visibilityState === 'visible') {
+        invalidateDirectoryPaths(queries, terminalID, [currentDir], { includeGitStatus: true })
+      }
     }, FILE_SYNC_COMMAND_DEBOUNCE_MS)
     return () => window.clearTimeout(timer)
-  }, [enabled, currentDir, terminalActivity, cwd, runProbe])
+  }, [enabled, currentDir, terminalID, queries, terminalActivity, cwd, runProbe])
 
   // Trigger 3: Low-frequency foreground mtime heartbeat (pauses in background).
   useEffect(() => {

@@ -278,9 +278,6 @@ export class TerminalController {
     })
     this.terminal.onData((data) => {
       this.send(this.encoder.encode(data))
-      if (data.includes('\r') || data.includes('\n')) {
-        this.callbacks.commandSubmitted?.()
-      }
     })
     this.terminal.onBinary((data) => this.send(binaryInput(data)))
     this.terminal.onResize(({ rows, cols }) => this.sendResize(rows, cols))
@@ -758,6 +755,7 @@ export class TerminalController {
     const bytes = this.encoder.encode(text)
     if (bytes.length + (this.socket?.bufferedAmount ?? 0) > 1024 * 1024) return false
     for (const frame of inputFrames(bytes)) this.socket?.send(frame)
+    this.notifyIfCommandSubmitted(bytes)
     return true
   }
   searchText(text: string, backwards = false) {
@@ -813,19 +811,27 @@ export class TerminalController {
     this.focus()
   }
 
-  private send(bytes: Uint8Array) {
+  private notifyIfCommandSubmitted(bytes: Uint8Array) {
+    if (bytes.includes(13) || bytes.includes(10)) {
+      this.callbacks.commandSubmitted?.()
+    }
+  }
+
+  private send(bytes: Uint8Array): boolean {
     if (this.socket?.readyState !== WebSocket.OPEN || this.status !== 'connected') {
       if (Date.now() - this.lastInputNotice > 3000) {
         this.lastInputNotice = Date.now()
         this.callbacks.notice('连接尚未就绪，本次输入未发送，也不会自动重放。')
       }
-      return
+      return false
     }
     if (bytes.length + this.socket.bufferedAmount > 1024 * 1024) {
       this.callbacks.notice('输入缓冲已满或粘贴超过 1 MiB，请稍后分批输入。')
-      return
+      return false
     }
     for (const frame of inputFrames(bytes)) this.socket.send(frame)
+    this.notifyIfCommandSubmitted(bytes)
+    return true
   }
 
   private control(message: object) {

@@ -112,7 +112,7 @@ func (server *Server) listFiles(response http.ResponseWriter, request *http.Requ
 
 func (server *Server) batchListFiles(response http.ResponseWriter, request *http.Request) {
 	var input contract.BatchListRequest
-	if !decode(response, request, &input, 128*1024) {
+	if !decode(response, request, &input, 640*1024) {
 		return
 	}
 	result, err := server.Files.BatchList(request.Context(), owner(request), request.PathValue("terminalID"), input.Paths)
@@ -125,7 +125,7 @@ func (server *Server) batchListFiles(response http.ResponseWriter, request *http
 
 func (server *Server) statDirs(response http.ResponseWriter, request *http.Request) {
 	var input contract.StatDirsRequest
-	if !decode(response, request, &input, 256*1024) {
+	if !decode(response, request, &input, 1600*1024) {
 		return
 	}
 	result, err := server.Files.StatDirs(request.Context(), owner(request), request.PathValue("terminalID"), input.Paths)
