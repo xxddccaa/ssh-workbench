@@ -674,16 +674,35 @@ function LazyFileTreeBranch({
       </div>
     )
   }
+  const refreshErrorBanner =
+    listing.isError && listing.data ? (
+      <div
+        className="file-tree-status error"
+        role="alert"
+        style={{ paddingLeft: `${24 + level * 14}px` }}
+      >
+        <span>刷新失败：{messageOf(listing.error)}</span>
+      </div>
+    ) : null
+
   if (entries.length === 0) {
     return (
-      <div className="file-tree-status" style={{ paddingLeft: `${24 + level * 14}px` }}>
-        {handlers.onlyChanged
-          ? '无变更文件'
-          : handlers.search.trim()
-            ? '无匹配文件'
-            : '空目录'}
-      </div>
+      <>
+        {refreshErrorBanner}
+        <div className="file-tree-status" style={{ paddingLeft: `${24 + level * 14}px` }}>
+          {handlers.onlyChanged
+            ? '无变更文件'
+            : handlers.search.trim()
+              ? '无匹配文件'
+              : '空目录'}
+        </div>
+      </>
     )
   }
-  return <FileTreeRows entries={entries} level={level} handlers={handlers} />
+  return (
+    <>
+      {refreshErrorBanner}
+      <FileTreeRows entries={entries} level={level} handlers={handlers} />
+    </>
+  )
 }

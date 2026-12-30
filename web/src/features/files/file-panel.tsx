@@ -1090,7 +1090,12 @@ export function FilePanel({
             </button>
           </div>
         )}
-        {listing.isSuccess && entries.length === 0 && (
+        {listing.isError && listing.data && (
+          <div className="file-tree-status error" role="alert">
+            <span>刷新失败：{messageOf(listing.error)}</span>
+          </div>
+        )}
+        {listing.data && entries.length === 0 && (
           <div className="panel-empty">
             <Folder size={30} />
             <p>
