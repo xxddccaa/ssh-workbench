@@ -25,7 +25,7 @@ import (
 	"sshworkbench/internal/terminals"
 )
 
-var version = "0.7.3"
+var version = "0.8.0"
 
 func main() {
 	logging.Install(os.Stderr)
