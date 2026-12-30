@@ -29,7 +29,8 @@ type countingRemote struct {
 	blockStat     chan struct{}
 	readDirBarrier *sync.WaitGroup
 	readDirRelease chan struct{}
-	closeCh       chan struct{}
+	mkdirStart     chan struct{}
+	closeCh        chan struct{}
 	closeOnce     sync.Once
 }
 
@@ -48,6 +49,12 @@ func (r *countingRemote) Close() error {
 
 func (r *countingRemote) Mkdir(directory string) error {
 	r.mkdirCalls.Add(1)
+	if r.mkdirStart != nil {
+		select {
+		case r.mkdirStart <- struct{}{}:
+		default:
+		}
+	}
 	if r.mkdirDelay > 0 {
 		select {
 		case <-time.After(r.mkdirDelay):
@@ -686,6 +693,7 @@ func TestEvictedEntryWithHealthySiblingRegisteredInRetiredAndClosedOnEvictTermin
 	remote := newCountingRemote()
 	remote.dirItems = map[string][]fs.FileInfo{"/workspace": {}}
 	remote.mkdirDelay = 300 * time.Millisecond
+	remote.mkdirStart = make(chan struct{}, 1)
 	connector := &gatedConnector{factory: func() *countingRemote { return remote }}
 	targets := &mockTargetSource{}
 	targets.alive.Store(true)
@@ -697,18 +705,25 @@ func TestEvictedEntryWithHealthySiblingRegisteredInRetiredAndClosedOnEvictTermin
 		test.Fatal(err)
 	}
 
-	// Start a slow Mutate on the shared connection, then trigger an unhealthy error on a sibling call.
+	// Start a slow Mutate on the shared connection and wait deterministically until Mkdir has entered.
 	mutateDone := make(chan error, 1)
 	go func() {
 		mutateDone <- service.Mutate(context.Background(), "owner", "term-1", Mutation{Operation: "mkdir", Path: "/workspace", Name: "slow"})
 	}()
-	time.Sleep(25 * time.Millisecond)
+	<-remote.mkdirStart
 
 	// Sibling call returns an unhealthy transport error -> releaseSharedControl(false, false)
 	// removes entry from controls while Mutate is still active; entry must be tracked in retired.
 	_ = service.withControl(context.Background(), "owner", "term-1", false, func(_ Remote) error {
 		return io.EOF
 	})
+
+	service.poolMu.Lock()
+	retiredCount := len(service.retired)
+	service.poolMu.Unlock()
+	if retiredCount != 1 {
+		test.Fatalf("expected evicted entry with active sibling to be tracked in retired (1), got %d", retiredCount)
+	}
 
 	// EvictTerminal must find and close the retired entry immediately.
 	service.EvictTerminal("term-1")

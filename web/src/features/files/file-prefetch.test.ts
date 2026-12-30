@@ -1,4 +1,4 @@
-import { QueryClient } from '@tanstack/react-query'
+import { QueryClient, QueryObserver } from '@tanstack/react-query'
 import { describe, expect, it, vi } from 'vitest'
 import type { FileEntry, FileListing } from '../../shared/api/types'
 import {
@@ -303,5 +303,76 @@ describe('file-prefetch', () => {
     releaseSubtree({ path: '/workspace/src/build', entries: [] })
     expect(await pSub).toBe(false)
     expect(queries.getQueryData(['files', 'term-1', '/workspace/src/build'])).toBeUndefined()
+  })
+
+  it('refetches cleanly for active observers invalidated mid-prefetch and revalidates reused in-flight prefetches', async () => {
+    const queries = new QueryClient()
+
+    // 1. Active observer attaches to an in-flight prefetch, then manual refresh invalidates it -> refetches cleanly (no AbortError in UI).
+    let callCount = 0
+    let releaseFirst!: (listing: FileListing) => void
+    const freshListing: FileListing = {
+      path: '/workspace/active',
+      entries: [makeEntry({ name: 'fresh.ts', path: '/workspace/active/fresh.ts', directory: false })],
+    }
+    const prefetch1 = prefetchSingleDirectory({
+      queries,
+      terminalID: 'term-1',
+      dirPath: '/workspace/active',
+      fetchOne: async () => {
+        callCount++
+        if (callCount === 1) {
+          return new Promise<FileListing>((resolve) => {
+            releaseFirst = resolve
+          })
+        }
+        return freshListing
+      },
+    })
+    const observer1 = new QueryObserver<FileListing>(queries, {
+      queryKey: ['files', 'term-1', '/workspace/active'],
+      queryFn: async () => freshListing,
+    })
+    const unsub1 = observer1.subscribe(() => undefined)
+    bumpPathInvalidationVersion('term-1', ['/workspace/active'])
+    releaseFirst({ path: '/workspace/active', entries: [] })
+    expect(await prefetch1).toBe(true)
+    expect(observer1.getCurrentResult().isError).toBe(false)
+    expect(observer1.getCurrentResult().data).toEqual(freshListing)
+    expect(callCount).toBe(2)
+    unsub1()
+
+    // 2. Active observer reuses a non-invalidated in-flight prefetch -> triggers one background revalidation.
+    let releaseSecond!: (listing: FileListing) => void
+    const staleSnap: FileListing = {
+      path: '/workspace/reused',
+      entries: [makeEntry({ name: 'old.ts', path: '/workspace/reused/old.ts', directory: false })],
+    }
+    const updatedSnap: FileListing = {
+      path: '/workspace/reused',
+      entries: [makeEntry({ name: 'new.ts', path: '/workspace/reused/new.ts', directory: false })],
+    }
+    const revalidateFetch = vi.fn(async () => updatedSnap)
+    const prefetch2 = prefetchSingleDirectory({
+      queries,
+      terminalID: 'term-1',
+      dirPath: '/workspace/reused',
+      fetchOne: () =>
+        new Promise<FileListing>((resolve) => {
+          releaseSecond = resolve
+        }),
+    })
+    const observer2 = new QueryObserver<FileListing>(queries, {
+      queryKey: ['files', 'term-1', '/workspace/reused'],
+      queryFn: revalidateFetch,
+    })
+    const unsub2 = observer2.subscribe(() => undefined)
+    releaseSecond(staleSnap)
+    expect(await prefetch2).toBe(true)
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(revalidateFetch).toHaveBeenCalledTimes(1)
+    expect(observer2.getCurrentResult().data).toEqual(updatedSnap)
+    unsub2()
   })
 })

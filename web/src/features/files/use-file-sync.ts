@@ -266,6 +266,18 @@ export function useFileSync({
     }
   }, [terminalID])
 
+  // Immediately prune inspection & baseline tracking for collapsed/unwatched
+  // paths so collapsing and quickly re-expanding starts a fresh watch cycle.
+  useEffect(() => {
+    const watchedSet = new Set(watchedPathsRef.current)
+    for (const existing of Array.from(inspectedPathsRef.current)) {
+      if (!watchedSet.has(existing)) inspectedPathsRef.current.delete(existing)
+    }
+    for (const existing of Array.from(knownModTimesRef.current.keys())) {
+      if (!watchedSet.has(existing)) knownModTimesRef.current.delete(existing)
+    }
+  }, [watchedKey])
+
   const runProbe = useCallback(
     async (options?: { minGapMs?: number; force?: boolean }) => {
       if (!enabled || !terminalID) return
@@ -307,8 +319,11 @@ export function useFileSync({
           response.stats,
           knownModTimesRef.current,
         )
+        const currentWatchedSet = new Set(watchedPathsRef.current)
         for (const dirPath of paths) {
-          inspectedPathsRef.current.add(dirPath)
+          if (currentWatchedSet.has(dirPath)) {
+            inspectedPathsRef.current.add(dirPath)
+          }
         }
         if (deletedPaths.length > 0) {
           for (const deletedPath of deletedPaths) {

@@ -302,6 +302,7 @@ export async function prefetchSingleDirectory({
   if (existing?.fetchStatus === 'fetching') return false
 
   let wrote = false
+  let refetchedAfterInvalidation = false
   await queries.prefetchQuery({
     queryKey,
     staleTime: FILE_LIST_STALE_MS,
@@ -310,7 +311,25 @@ export async function prefetchSingleDirectory({
       const startToken = getPathInvalidationToken(terminalID, dirPath)
       try {
         const listing = await fetchOne(terminalID, dirPath, signal)
-        if (signal.aborted || getPathInvalidationToken(terminalID, dirPath) !== startToken) {
+        if (signal.aborted) {
+          throw new DOMException('Prefetch aborted', 'AbortError')
+        }
+        if (getPathInvalidationToken(terminalID, dirPath) !== startToken) {
+          // If an expanded tree branch attached as an active observer while
+          // this prefetch was in flight, re-fetch fresh data instead of
+          // surfacing an internal invalidation abort error in the UI.
+          const currentQuery = queries.getQueryCache().find({ queryKey, exact: true })
+          if (currentQuery && currentQuery.getObserversCount() > 0) {
+            const freshToken = getPathInvalidationToken(terminalID, dirPath)
+            const freshListing = await fetchOne(terminalID, dirPath, signal)
+            if (signal.aborted) {
+              throw new DOMException('Prefetch aborted', 'AbortError')
+            }
+            refetchedAfterInvalidation =
+              getPathInvalidationToken(terminalID, dirPath) === freshToken
+            wrote = true
+            return freshListing
+          }
           throw new DOMException('Prefetch invalidated', 'AbortError')
         }
         wrote = true
@@ -322,10 +341,15 @@ export async function prefetchSingleDirectory({
   })
 
   if (!wrote) return false
-  // Tag as prefetched only when it is still an unmounted/background prefetch cache entry.
   const query = queries.getQueryCache().find({ queryKey, exact: true })
-  if (query && !query.state.isInvalidated && query.getObserversCount() === 0) {
+  if (!query || query.state.isInvalidated) return false
+  if (query.getObserversCount() === 0) {
     markPrefetchedPath(terminalID, dirPath)
+  } else if (!refetchedAfterInvalidation) {
+    // An expanded branch reused this in-flight hover/focus prefetch: keep the
+    // immediate paint and run one bounded background revalidation so changes
+    // between prefetch start and expand are never masked by an initial mtime baseline.
+    void queries.invalidateQueries({ queryKey, exact: true })
   }
   return true
 }

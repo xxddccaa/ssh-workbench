@@ -914,6 +914,12 @@ export function FilePanel({
               onClick={() => {
                 bumpPathInvalidationVersion(terminalID)
                 resetBaseline()
+                void queries.cancelQueries({
+                  predicate: (query) =>
+                    query.queryKey[0] === 'files' &&
+                    query.queryKey[1] === terminalID &&
+                    query.getObserversCount() === 0,
+                })
                 void queries.invalidateQueries({ queryKey: ['files', terminalID] })
               }}
             >
