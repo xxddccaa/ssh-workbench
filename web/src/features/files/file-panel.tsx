@@ -1081,7 +1081,7 @@ export function FilePanel({
             <p>正在读取远端目录…</p>
           </div>
         )}
-        {listing.isError && (
+        {listing.isError && !listing.data && (
           <div className="panel-empty">
             <Folder size={28} />
             <p>{messageOf(listing.error)}</p>

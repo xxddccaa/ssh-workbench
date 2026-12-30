@@ -374,5 +374,39 @@ describe('file-prefetch', () => {
     expect(revalidateFetch).toHaveBeenCalledTimes(1)
     expect(observer2.getCurrentResult().data).toEqual(updatedSnap)
     unsub2()
+
+    // 3. Failed pre-invalidation prefetch (e.g. transient 404 before dir recreated) refetches cleanly when active observer refreshes.
+    let errCalls = 0
+    let rejectFirst!: (reason: Error) => void
+    const recreated: FileListing = {
+      path: '/workspace/recreated',
+      entries: [makeEntry({ name: 'born.ts', path: '/workspace/recreated/born.ts', directory: false })],
+    }
+    const prefetch3 = prefetchSingleDirectory({
+      queries,
+      terminalID: 'term-1',
+      dirPath: '/workspace/recreated',
+      fetchOne: async () => {
+        errCalls++
+        if (errCalls === 1) {
+          return new Promise<FileListing>((_resolve, reject) => {
+            rejectFirst = reject
+          })
+        }
+        return recreated
+      },
+    })
+    const observer3 = new QueryObserver<FileListing>(queries, {
+      queryKey: ['files', 'term-1', '/workspace/recreated'],
+      queryFn: async () => recreated,
+    })
+    const unsub3 = observer3.subscribe(() => undefined)
+    bumpPathInvalidationVersion('term-1', ['/workspace/recreated'])
+    rejectFirst(new Error('远端文件或目录不存在'))
+    expect(await prefetch3).toBe(true)
+    expect(observer3.getCurrentResult().isError).toBe(false)
+    expect(observer3.getCurrentResult().data).toEqual(recreated)
+    expect(errCalls).toBe(2)
+    unsub3()
   })
 })

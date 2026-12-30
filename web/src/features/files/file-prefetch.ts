@@ -309,28 +309,37 @@ export async function prefetchSingleDirectory({
     queryFn: async ({ signal }) => {
       const releaseTracking = retainPathTracking(terminalID, dirPath)
       const startToken = getPathInvalidationToken(terminalID, dirPath)
+      const refetchForActiveObserver = async (): Promise<FileListing> => {
+        const currentQuery = queries.getQueryCache().find({ queryKey, exact: true })
+        if (currentQuery && currentQuery.getObserversCount() > 0) {
+          const freshToken = getPathInvalidationToken(terminalID, dirPath)
+          const freshListing = await fetchOne(terminalID, dirPath, signal)
+          if (signal.aborted) {
+            throw new DOMException('Prefetch aborted', 'AbortError')
+          }
+          refetchedAfterInvalidation =
+            getPathInvalidationToken(terminalID, dirPath) === freshToken
+          wrote = true
+          return freshListing
+        }
+        throw new DOMException('Prefetch invalidated', 'AbortError')
+      }
       try {
-        const listing = await fetchOne(terminalID, dirPath, signal)
+        let listing: FileListing
+        try {
+          listing = await fetchOne(terminalID, dirPath, signal)
+        } catch (error) {
+          if (signal.aborted) throw error
+          if (getPathInvalidationToken(terminalID, dirPath) !== startToken) {
+            return await refetchForActiveObserver()
+          }
+          throw error
+        }
         if (signal.aborted) {
           throw new DOMException('Prefetch aborted', 'AbortError')
         }
         if (getPathInvalidationToken(terminalID, dirPath) !== startToken) {
-          // If an expanded tree branch attached as an active observer while
-          // this prefetch was in flight, re-fetch fresh data instead of
-          // surfacing an internal invalidation abort error in the UI.
-          const currentQuery = queries.getQueryCache().find({ queryKey, exact: true })
-          if (currentQuery && currentQuery.getObserversCount() > 0) {
-            const freshToken = getPathInvalidationToken(terminalID, dirPath)
-            const freshListing = await fetchOne(terminalID, dirPath, signal)
-            if (signal.aborted) {
-              throw new DOMException('Prefetch aborted', 'AbortError')
-            }
-            refetchedAfterInvalidation =
-              getPathInvalidationToken(terminalID, dirPath) === freshToken
-            wrote = true
-            return freshListing
-          }
-          throw new DOMException('Prefetch invalidated', 'AbortError')
+          return await refetchForActiveObserver()
         }
         wrote = true
         return listing

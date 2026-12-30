@@ -667,7 +667,7 @@ function LazyFileTreeBranch({
       </div>
     )
   }
-  if (listing.isError) {
+  if (listing.isError && !listing.data) {
     return (
       <div className="file-tree-status error" style={{ paddingLeft: `${24 + level * 14}px` }}>
         <span>{messageOf(listing.error)}</span>

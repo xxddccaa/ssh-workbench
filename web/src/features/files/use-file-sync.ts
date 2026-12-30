@@ -230,6 +230,7 @@ export function useFileSync({
   const [baselineEpoch, setBaselineEpoch] = useState(0)
   const knownModTimesRef = useRef<Map<string, string>>(new Map())
   const inspectedPathsRef = useRef<Set<string>>(new Set())
+  const watchGenerationRef = useRef(0)
   const inFlightRef = useRef<AbortController | null>(null)
   const pendingFollowUpRef = useRef(false)
   // Separate "debounce timer still running" from "debounce expired while hidden"
@@ -267,8 +268,12 @@ export function useFileSync({
   }, [terminalID])
 
   // Immediately prune inspection & baseline tracking for collapsed/unwatched
-  // paths so collapsing and quickly re-expanding starts a fresh watch cycle.
+  // paths and advance watchGeneration so an older in-flight probe from before
+  // a collapse/re-expand cannot pollute the new watch cycle.
   useEffect(() => {
+    watchGenerationRef.current++
+    inFlightRef.current?.abort()
+    inFlightRef.current = null
     const watchedSet = new Set(watchedPathsRef.current)
     for (const existing of Array.from(inspectedPathsRef.current)) {
       if (!watchedSet.has(existing)) inspectedPathsRef.current.delete(existing)
@@ -309,11 +314,12 @@ export function useFileSync({
       )
 
       const controller = new AbortController()
+      const probeGen = watchGenerationRef.current
       inFlightRef.current = controller
       lastProbeAtRef.current = now
       try {
         const response = await api.statDirs(terminalID, paths, controller.signal)
-        if (controller.signal.aborted) return
+        if (controller.signal.aborted || probeGen !== watchGenerationRef.current) return
         const { changedPaths, deletedPaths } = diffDirectoryStats(
           paths,
           response.stats,
