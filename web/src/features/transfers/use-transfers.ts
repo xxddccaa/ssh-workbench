@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { ApiError, messageOf, uploadFile } from '../../shared/api/client'
 import { checkItems, type UploadItem } from '../../shared/lib/upload-items'
+import { invalidateDirectoryPaths } from '../files/use-file-sync'
 
 export type TransferStatus = 'queued' | 'uploading' | 'done' | 'error' | 'cancelled'
 export interface Transfer {
@@ -20,6 +21,7 @@ export type TransferJob = { transfer: Transfer; item?: UploadItem; abort?: Abort
 export interface TransferControllerDeps {
   upload: typeof uploadFile
   onFilesChanged: (terminalID: string) => void
+  onDirectoryChanged?: (terminalID: string, directory: string, relativePath: string) => void
   onChange: (transfers: Transfer[]) => void
   createID?: () => string
   now?: () => number
@@ -96,7 +98,10 @@ export function createTransferController(deps: TransferControllerDeps): Transfer
           transfer.status = 'done'
           transfer.percent = 100
           releaseJob(job)
-          if (!disposed) deps.onFilesChanged(transfer.terminalID)
+          if (!disposed) {
+            deps.onFilesChanged(transfer.terminalID)
+            deps.onDirectoryChanged?.(transfer.terminalID, transfer.directory, relativePath)
+          }
         })
         .catch((problem: unknown) => {
           const cancelled = problem instanceof ApiError && problem.code === 'upload_cancelled'
@@ -216,8 +221,15 @@ export function useTransfers() {
   const [controller] = useState(() =>
     createTransferController({
       upload: uploadFile,
-      onFilesChanged: (terminalID) => {
-        void queries.invalidateQueries({ queryKey: ['files', terminalID] })
+      onFilesChanged: () => undefined,
+      onDirectoryChanged: (terminalID, directory, relativePath) => {
+        const affected = [directory]
+        const slash = relativePath.lastIndexOf('/')
+        if (slash > 0) {
+          const base = directory === '/' ? '' : directory.replace(/\/+$/, '')
+          affected.push(`${base}/${relativePath.slice(0, slash)}`)
+        }
+        invalidateDirectoryPaths(queries, terminalID, affected)
       },
       onChange: setTransfers,
     }),
