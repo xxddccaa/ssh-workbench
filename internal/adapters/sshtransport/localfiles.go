@@ -428,6 +428,7 @@ func runLocalCommandLimited(ctx context.Context, limit int64, env []string, name
 	cmdCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(cmdCtx, name, args...)
+	configureHiddenChild(cmd)
 	if env != nil {
 		cmd.Env = env
 	}

@@ -12,6 +12,8 @@ func configureChildProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
+func configureHiddenChild(_ *exec.Cmd) {}
+
 func signalProcessGroupTerm(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
 		return

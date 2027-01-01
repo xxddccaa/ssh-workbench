@@ -4,10 +4,31 @@ package sshtransport
 
 import (
 	"os/exec"
+	"syscall"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
-func configureChildProcessGroup(_ *exec.Cmd) {}
+func configureChildProcessGroup(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CreationFlags: windows.CREATE_NO_WINDOW | windows.CREATE_NEW_PROCESS_GROUP,
+		HideWindow:    true,
+	}
+}
+
+func configureHiddenChild(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CreationFlags: windows.CREATE_NO_WINDOW,
+		HideWindow:    true,
+	}
+}
 
 func signalProcessGroupTerm(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {

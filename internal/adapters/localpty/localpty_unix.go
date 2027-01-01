@@ -57,15 +57,7 @@ func shellArgs(shellPath string) []string {
 }
 
 func localEnv() []string {
-	raw := os.Environ()
-	env := make([]string, 0, len(raw)+2)
-	for _, entry := range raw {
-		if strings.HasPrefix(entry, "TERM=") || strings.HasPrefix(entry, "COLORTERM=") {
-			continue
-		}
-		env = append(env, entry)
-	}
-	return append(env, "TERM=xterm-256color", "COLORTERM=truecolor")
+	return buildLocalEnv(os.Environ(), false)
 }
 
 // Open spawns an interactive local shell attached to a new pseudo-terminal.
@@ -105,10 +97,6 @@ func OpenCommand(ctx context.Context, name string, args []string, rows, cols int
 	}
 	return shell, nil
 }
-
-type eofReader struct{}
-
-func (eofReader) Read([]byte) (int, error) { return 0, io.EOF }
 
 type unixShell struct {
 	cmd       *exec.Cmd

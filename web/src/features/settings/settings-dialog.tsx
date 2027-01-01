@@ -348,7 +348,7 @@ function SecuritySection({
       </Capability>
       <Capability icon={SquareTerminal} title="本机终端 (PTY)" enabled={capabilities?.localTerminal}>
         {capabilities?.localTerminal
-          ? '支持在工作区直接打开运行本机默认 Shell（macOS / Linux PTY）的终端标签页。'
+          ? '支持在工作区直接打开运行本机默认 Shell（macOS / Linux PTY · Windows ConPTY）的终端标签页。'
           : auth.remote
             ? '远程模式已禁用本机终端，防止通过浏览器直接执行服务端本机 Shell。'
             : '当前运行环境或操作系统暂不支持内置本地终端。'}
