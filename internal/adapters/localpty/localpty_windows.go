@@ -137,6 +137,10 @@ func OpenCommand(ctx context.Context, name string, args []string, rows, cols int
 
 	var siEx windows.StartupInfoEx
 	siEx.Cb = uint32(unsafe.Sizeof(siEx))
+	// Setting STARTF_USESTDHANDLES with zero handles prevents CreateProcess from
+	// copying redirected parent stdin/stdout/stderr (such as the daemon log file
+	// or NUL) into the child, ensuring standard handles bind to the ConPTY.
+	siEx.Flags = windows.STARTF_USESTDHANDLES
 	siEx.ProcThreadAttributeList = attrList.List()
 
 	cmdArgs := make([]string, 0, 1+len(args))
